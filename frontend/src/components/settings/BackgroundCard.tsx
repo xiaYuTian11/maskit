@@ -24,7 +24,6 @@ import {
   PRESET_OPACITY,
   DEFAULT_BLUR,
   DEFAULT_CARD_OPACITY,
-  DEFAULT_WALLPAPER_DATA_URL,
   getStoredWallpaperConfig,
 } from '@/lib/wallpaper'
 
@@ -116,8 +115,8 @@ export function BackgroundCard() {
   }
 
   const handleResetDefault = () => {
-    // 恢复默认外观 = 恢复到系统推荐的星云流光默认预设
-    applyImage(DEFAULT_WALLPAPER_DATA_URL)
+    // 恢复默认外观 = 回到干净实底（无壁纸/无模糊）
+    applyImage('')
     applyOpacity(DEFAULT_OPACITY)
     applyBlur(DEFAULT_BLUR)
     applyCardOpacity(DEFAULT_CARD_OPACITY)
@@ -165,7 +164,7 @@ export function BackgroundCard() {
             <ImageIcon className="h-4 w-4 text-muted-foreground" />
             {t('settings.bg.title')}
           </CardTitle>
-          {(bgImage !== DEFAULT_WALLPAPER_DATA_URL || opacity !== DEFAULT_OPACITY || cardOpacity !== DEFAULT_CARD_OPACITY || bgBlur !== DEFAULT_BLUR) && (
+          {(bgImage !== '' || opacity !== DEFAULT_OPACITY || cardOpacity !== DEFAULT_CARD_OPACITY || bgBlur !== DEFAULT_BLUR) && (
             <Button
               variant="ghost"
               size="sm"

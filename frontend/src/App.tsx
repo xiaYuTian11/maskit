@@ -5,6 +5,7 @@ import { AppLayout } from '@/components/layout/AppLayout'
 import { useAuthStore } from '@/stores/authStore'
 import { getShieldToken, getEngineState, setTrayLanguage } from '@/lib/tauri'
 import { isTauri, initEnginePort, readBrowserToken, saveBrowserToken } from '@/lib/shield-fetch'
+import { syncDocumentVisibilityClass } from '@/lib/useVisibility'
 import { TokenGate } from '@/components/common/TokenGate'
 
 // 路由懒加载：将 779KB 单 chunk 拆为按页面按需加载
@@ -27,6 +28,20 @@ function App() {
     if (!isTauri()) return
     void setTrayLanguage(lang).catch(() => {})
   }, [lang])
+
+  // 全局可见性类同步（含 Docker 未登录的 TokenGate 页），隐藏时冻结 CSS 动画与过渡
+  useEffect(() => {
+    const sync = () => {
+      syncDocumentVisibilityClass()
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    window.addEventListener('pageshow', sync)
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+      window.removeEventListener('pageshow', sync)
+    }
+  }, [])
 
   // 启动初始化：Tauri 下经 IPC 取 token + 引擎就绪状态（方案 §4.2/§4.7）
   useEffect(() => {
@@ -85,11 +100,24 @@ function App() {
     // false 推成 true（启动竞态），崩溃 watchdog 还会自动重启后再变 true。
     // 快照早于它就永远 false，顶栏「启动代理」被 disabled=!engineReady 定格——
     // 而页面能加载本身说明 panel API 已可访问，越显矛盾。
-    // 这里短间隔轮询直到 ready，之后降频到低频同步，以覆盖崩溃恢复 + 错误清空。
+    // 这里短间隔轮询直到就绪或进入稳定报错态，之后降频到 10s 并在页面隐藏时暂停，
+    // 窗口重新可见时立即刷新一次。
     let cancelled = false
-    let timer = 0 as number | ReturnType<typeof setTimeout>
-    let fast = true
-    const schedule = () => { timer = setTimeout(run, fast ? 120 : 10000) }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let settled = false
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+    const schedule = () => {
+      clearTimer()
+      if (cancelled) return
+      if (settled && document.hidden) return
+      const delay = !settled ? (document.hidden ? 1000 : 120) : 10000
+      timer = setTimeout(run, delay)
+    }
     const run = async () => {
       if (cancelled) return
       try {
@@ -100,14 +128,32 @@ function App() {
         // 引擎一旦就绪即视为健康，立即清空过期的瞬时错误；未就绪时才保留 last_error。
         // 杜绝引擎已就绪但因 Rust 历史残留 last_error 导致顶栏被误定格在红灯的问题。
         setEngineError(s.ready ? null : (s.last_error ?? null))
-        if (s.ready) fast = false
+        if (s.ready || s.last_error) settled = true
       } catch {
-        if (!cancelled) setEngineError(ttf('app.engineError'))
+        if (!cancelled) {
+          setEngineError(ttf('app.engineError'))
+          settled = true
+        }
       }
-      if (!cancelled) schedule()
+      schedule()
     }
-    run()
-    return () => { cancelled = true; clearTimeout(timer) }
+    const onVisChange = () => {
+      if (document.hidden) {
+        if (settled) clearTimer()
+        return
+      }
+      if (!cancelled) {
+        clearTimer()
+        void run()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisChange)
+    void run()
+    return () => {
+      cancelled = true
+      clearTimer()
+      document.removeEventListener('visibilitychange', onVisChange)
+    }
   }, [setToken, setEngineReady, setEngineError])
 
   if (!isTauri() && !token) {

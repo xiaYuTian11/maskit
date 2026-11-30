@@ -158,5 +158,14 @@ elif name == "node":
             self.assertIn("缺少", result.stdout + result.stderr)
 
 
+class NsisHookTests(unittest.TestCase):
+    def test_preinstall_cleans_stale_web_dist(self):
+        """NSIS 覆盖升级前清理旧版 web_dist，避免带 hash 的历史静态资源无限堆积。"""
+        hooks = (ROOT / "src-tauri" / "windows" / "hooks.nsh").read_text(encoding="utf-8")
+        pre = hooks.split("!macro NSIS_HOOK_PREINSTALL", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("MASKIT_KILL_BY_INSTALLROOT", pre)
+        self.assertIn(r'RMDir /r "$INSTDIR\resources\engine\_internal\web_dist"', pre)
+
+
 if __name__ == "__main__":
     unittest.main()

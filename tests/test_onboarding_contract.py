@@ -174,5 +174,106 @@ class ProxyEvidenceTests(_ProxyHarness):
         self.assertNotIn(marker, json.dumps(self.events))
 
 
+class UiHintsTests(unittest.TestCase):
+    """新功能与首次引导已读状态的后端持久化与鉴权契约（跨桌面端 / WebUI / Docker 同步）。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(panel, 'DATA_ROOT', Path(tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = panel.app.test_client()
+        self.headers = {'X-Shield-Token': panel.API_TOKEN}
+
+    def test_ui_hints_guarded_monotonic_merge_and_status_exposure(self):
+        url = '/api/onboarding/hints'
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(url, json={'onboarding_completed': True}).status_code, 403)
+
+        init_get = self.client.get(url, headers=self.headers)
+        self.assertEqual(init_get.status_code, 200)
+        self.assertEqual(init_get.get_json()['ui_hints'], {
+            'whats_new_seen_version': '',
+            'whats_new_seen_features': [],
+            'onboarding_completed': False,
+        })
+
+        # 类型非法拦截
+        for bad in ([], {'whats_new_seen_version': 123}, {'whats_new_seen_features': ['ok', 9]},
+                    {'onboarding_completed': 'yes'}):
+            self.assertEqual(self.client.post(url, json=bad, headers=self.headers).status_code, 400)
+
+        # 增量合并：已点特征取并集、版本号只升不降
+        r1 = self.client.post(url, json={
+            'whats_new_seen_version': '0.22.0',
+            'whats_new_seen_features': ['files-workbench'],
+            'onboarding_completed': True,
+        }, headers=self.headers)
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.get_json()['ui_hints'], {
+            'whats_new_seen_version': '0.22.0',
+            'whats_new_seen_features': ['files-workbench'],
+            'onboarding_completed': True,
+        })
+
+        r2 = self.client.post(url, json={
+            'whats_new_seen_version': '0.21.0',
+            'whats_new_seen_features': ['visual-masking', 'files-workbench'],
+        }, headers=self.headers)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()['ui_hints'], {
+            'whats_new_seen_version': '0.22.0',
+            'whats_new_seen_features': ['files-workbench', 'visual-masking'],
+            'onboarding_completed': True,
+        })
+
+        # 帮助中心重看引导允许把 onboarding_completed 置回 False，但不回退已点新功能
+        r3 = self.client.post(url, json={'onboarding_completed': False}, headers=self.headers)
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(r3.get_json()['ui_hints']['onboarding_completed'], False)
+        self.assertEqual(r3.get_json()['ui_hints']['whats_new_seen_features'], ['files-workbench', 'visual-masking'])
+
+        # /api/status 同步暴露 ui_hints
+        st = self.client.get('/api/status', headers=self.headers)
+        self.assertEqual(st.status_code, 200)
+        self.assertEqual(st.get_json()['ui_hints'], {
+            'whats_new_seen_version': '0.22.0',
+            'whats_new_seen_features': ['files-workbench', 'visual-masking'],
+            'onboarding_completed': False,
+        })
+
+    def test_ui_hints_semver_prerelease_and_corrupt_or_readonly_fallback(self):
+        url = '/api/onboarding/hints'
+        # 四段式与 prerelease 版本单调比较：0.22.0-beta.1 < 0.22.0-beta.2 < 0.22.0 < 0.22.0.1
+        self.client.post(url, json={'whats_new_seen_version': '0.22.0-beta.2'}, headers=self.headers)
+        r_low = self.client.post(url, json={'whats_new_seen_version': '0.22.0-beta.1'}, headers=self.headers)
+        self.assertEqual(r_low.get_json()['ui_hints']['whats_new_seen_version'], '0.22.0-beta.2')
+
+        r_rel = self.client.post(url, json={'whats_new_seen_version': '0.22.0'}, headers=self.headers)
+        self.assertEqual(r_rel.get_json()['ui_hints']['whats_new_seen_version'], '0.22.0')
+
+        r_four = self.client.post(url, json={'whats_new_seen_version': '0.22.0.1'}, headers=self.headers)
+        self.assertEqual(r_four.get_json()['ui_hints']['whats_new_seen_version'], '0.22.0.1')
+
+        # 磁盘 JSON 损坏时不崩溃，安全回退默认结构
+        (panel.DATA_ROOT / 'onboarding-hints.json').write_text('{corrupt json', encoding='utf-8')
+        self.assertEqual(self.client.get(url, headers=self.headers).get_json()['ui_hints'], {
+            'whats_new_seen_version': '',
+            'whats_new_seen_features': [],
+            'onboarding_completed': False,
+        })
+
+        # 只读 DATA_ROOT 写失败时不返回 500，降级返回 persisted=False 且无残余 .tmp
+        with mock.patch('os.open', side_effect=PermissionError('read-only mount')):
+            ro = self.client.post(url, json={'onboarding_completed': True}, headers=self.headers)
+        self.assertEqual(ro.status_code, 200)
+        ro_json = ro.get_json()
+        self.assertTrue(ro_json['ok'])
+        self.assertFalse(ro_json['persisted'])
+        self.assertTrue(ro_json['ui_hints']['onboarding_completed'])
+        self.assertFalse((panel.DATA_ROOT / 'onboarding-hints.tmp').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

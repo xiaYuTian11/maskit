@@ -32,9 +32,11 @@ const PAGES = [
 export function HelpCenter({
   onRestartTour,
   onOpenWhatsNew,
+  unseenWhatsNewCount = 0,
 }: {
   onRestartTour: () => void
   onOpenWhatsNew?: () => void
+  unseenWhatsNewCount?: number
 }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -59,10 +61,18 @@ export function HelpCenter({
         onClick={() => setOpen(true)}
         title={t('help.open')}
         aria-label={t('help.open')}
-        className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+        className="relative h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
       >
         <CircleHelp className="h-4 w-4" />
         <span className="hidden lg:inline">{t('help.open')}</span>
+        {unseenWhatsNewCount > 0 ? (
+          <span
+            aria-hidden="true"
+            className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold tabular-nums text-primary-ink"
+          >
+            {unseenWhatsNewCount}
+          </span>
+        ) : null}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-2xl">
@@ -105,8 +115,14 @@ export function HelpCenter({
                 <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{t('help.restartTour')}
               </Button>
               {onOpenWhatsNew ? (
-                <Button variant="outline" size="sm" onClick={() => { setOpen(false); onOpenWhatsNew() }}>
-                  <Sparkles className="mr-1.5 h-3.5 w-3.5" />{t('help.whatsNew')}
+                <Button variant="outline" size="sm" className="gap-1.5" onClick={() => { setOpen(false); onOpenWhatsNew() }}>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{t('help.whatsNew')}</span>
+                  {unseenWhatsNewCount > 0 ? (
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold tabular-nums text-primary-ink">
+                      {unseenWhatsNewCount}
+                    </span>
+                  ) : null}
                 </Button>
               ) : null}
             </div>

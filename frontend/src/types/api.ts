@@ -161,6 +161,12 @@ export interface ProxyStatus {
   }
   needs_ca: boolean
   wizard_recommended: boolean
+  /** 持久化在数据目录的 UI 引导已读状态（桌面端 / WebUI / Docker 共用，不再随 Origin 重置） */
+  ui_hints?: {
+    whats_new_seen_version?: string
+    whats_new_seen_features?: string[]
+    onboarding_completed?: boolean
+  }
   last_error: string
   /** 局域网访问：config 里的用户意图 */
   lan_access?: boolean

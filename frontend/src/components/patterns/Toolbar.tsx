@@ -26,7 +26,7 @@ export function Toolbar({
   className?: string
 }) {
   return (
-    <div className={cn('flex flex-wrap items-center gap-2 rounded-lg bg-card/60 px-3 py-2 shadow-sm backdrop-blur-sm', className)}>
+    <div className={cn('toolbar-surface flex flex-wrap items-center gap-2 rounded-lg bg-card px-3 py-2 shadow-sm', className)}>
       {children}
       {actions ? <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div> : null}
     </div>

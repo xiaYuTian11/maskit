@@ -1164,10 +1164,27 @@ fn pid_listening_on_port(_port: u16) -> Option<u32> {
     None
 }
 
+/// 隐藏主窗口到托盘；Windows 额外隐藏底层 WebView，以触发
+/// `ICoreWebView2Controller::SetIsVisible(false)` 让 Chromium 停止后台渲染与 GPU 合成。
+/// macOS/Linux 上只藏原生窗口：单独隐藏内嵌 WebView 视图在 Dock/WM 直接唤醒窗口时可能出现白屏。
+fn hide_to_tray(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let webview: &tauri::Webview = w.as_ref();
+        let _ = webview.hide();
+    }
+    let _ = w.hide();
+}
+
 /// 唤醒窗口并置顶（方案 §13.2）。
 /// Win11 的 Foreground Lock 会拒绝后台进程直接抢焦点——单 show()+set_focus() 经常只是
 /// 任务栏闪一下、窗口仍在后面。标准规避：瞬时置顶再放开。
 fn show_and_focus(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let webview: &tauri::Webview = w.as_ref();
+        let _ = webview.show();
+    }
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
@@ -2020,9 +2037,10 @@ pub fn run() {
                     });
                 }
             } else if std::env::args().any(|a| a == "--minimized") {
-                // --minimized：配合 tauri.conf.json 的 visible: false，开机自启全程不闪窗
+                // --minimized：配合 tauri.conf.json 的 visible: false，开机自启全程不闪窗，
+                // 并同步隐藏底层 WebView 避免 WebView2 在后台持续合成。
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
+                    hide_to_tray(&w);
                 }
             } else if let Some(w) = app.get_webview_window("main") {
                 // 正常启动时再显式显示主窗口
@@ -2089,8 +2107,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // 点关闭按钮 → 最小化到托盘（与旧版一致）
-                let _ = window.hide();
+                // 点关闭按钮 → 最小化到托盘（Windows 同步隐藏 WebView2 停掉后台合成）
+                if let Some(w) = window.app_handle().get_webview_window(window.label()) {
+                    hide_to_tray(&w);
+                } else {
+                    let _ = window.hide();
+                }
                 api.prevent_close();
             }
         })

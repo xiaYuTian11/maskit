@@ -189,7 +189,8 @@
 }
 
 /* 动效降级：入场淡入、hover 位移、toast 都在这里一次收口。
-   没有这段，前庭功能敏感的用户在每一次路由切换都要吃一次 150ms 位移。 */
+   没有这段，前庭功能敏感的用户在每一次路由切换都要吃一次 150ms 位移。
+   页面隐藏（托盘/最小化/后台标签页）时也冻结所有动画与过渡，防止后台持续重绘消耗 CPU/GPU。 */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -199,6 +200,13 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+html.is-page-hidden *,
+html.is-page-hidden *::before,
+html.is-page-hidden *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
 }
 
 /* 全局细滚动条美化（标准 W3C 属性 + WebKit 伪元素，双轨兼容现代与传统浏览器） */
@@ -265,12 +273,18 @@
    默认不启用壁纸（无 .has-custom-bg）时，整站为干净的纯色实底；
    用户主动在「个性化背景」里选图/预设后，侧栏与顶栏由 .vibrancy 提供毛玻璃，
    主内容区透明露出底层壁纸，卡片按 --card-opacity 透光并叠加 backdrop-filter 磨砂。 */
-/* 卡片容器（顶层 .bg-card）获得磨砂透光，卡片内的嵌套 .bg-card（如虚拟列表行、表头）不再重复半透明 */
-.has-custom-bg main > .bg-card,
-.has-custom-bg main > * > .bg-card {
+/* 卡片容器（非内嵌按钮/工具栏芯片/嵌套子卡片的 .bg-card）在开启壁纸时获得磨砂透光，
+   卡片内嵌套的 .bg-card（如虚拟列表行、表头、分段按钮）保持自身实底与 hover 语义 */
+.has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card) {
   background-color: hsl(var(--card) / var(--card-opacity, 0.78));
   backdrop-filter: blur(16px) saturate(160%);
   -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+/* 页面工具栏仅在开启自定义壁纸时叠加轻量磨砂，默认实底不额外触发 backdrop-filter 合成层 */
+.has-custom-bg .toolbar-surface {
+  background-color: hsl(var(--card) / 0.65);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 /* 浮层不透明：下拉菜单浮在图上必然读不清，这里直接给实底 */
 .has-custom-bg [data-radix-popper-content-wrapper] [role='listbox'],
@@ -327,56 +341,40 @@ details[open] > summary .chev {
 }
 
 /* ===== macOS Vibrancy =====
-   侧栏与工具栏不是「一块不透明的灰」，而是能透出底层环境的毛玻璃。
-   关键是 saturate(180%)：只有 blur 的话是「糊」，加了饱和度提升才像玻璃。
-   前提是背景本身是纯色/微渐变（不是彩色壁纸），否则会重新变成花屏。 */
+   仅在开启自定义壁纸（.has-custom-bg）时启用半透毛玻璃（blur(20px) saturate(180%)）；
+   默认无壁纸时直接走实底 --card 色值，避免侧栏/顶栏在纯色背景下无意义触发实时 backdrop-filter。 */
 .vibrancy {
+  background-color: hsl(var(--card));
+}
+.has-custom-bg .vibrancy {
   /* 必须 hsl() 包一层：--card 是「0 0% 100%」这种分量三元组，不是颜色值，
      直接丢进 color-mix() 会让整条声明被丢弃 → 侧栏/顶栏只剩 blur、没有底色。 */
   background-color: hsl(var(--card) / 0.74);
   backdrop-filter: blur(20px) saturate(180%);
   -webkit-backdrop-filter: blur(20px) saturate(180%);
 }
-[data-theme='dark'] .vibrancy {
+[data-theme='dark'] .has-custom-bg .vibrancy {
   background-color: hsl(var(--card) / 0.68);
 }
 
-/* ===== 顶栏赞助入口的「呼吸光」 =====
+/* ===== 顶栏赞助入口（静态高亮，不跑常驻无限动画） =====
    目的只有一个：在一排灰图标里让那颗心被看见，而不是长期抓住注意力。
    - 静态：玫瑰色（原来跟着其它图标走 muted-foreground，等于隐形，这是它不明显的主因）；
-   - 动态：只在「新用户 + 没点开过」时由 AppLayout 挂 .is-pulsing（首启 14 天内），
-     点开一次或满 14 天后自动退化为静态，hover 仍会亮；
-   - 常驻呼吸在这个每天要看几小时的顶栏里会从「被看见」滑向「像广告位」，
-     所以动画必须有生命周期，而不是永久；
-   - prefers-reduced-motion 下只保留静态色。 */
-@keyframes sponsor-breathe {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 hsl(350 89% 60% / 0);
-    transform: scale(1);
-  }
-  50% {
-    box-shadow: 0 0 10px 2px hsl(350 89% 60% / 0.35);
-    transform: scale(1.04);
-  }
-}
-
+   - 未点击态（首启 14 天内由 AppLayout 挂 .is-pulsing）：柔和玫瑰底色与 1px 内圈高亮，
+     不再使用无限循环 box-shadow/scale 动画，避免在 .vibrancy 顶栏内每帧重绘合成层；
+   - 点开一次或满 14 天后自动退化为纯静态图标，hover 仍会亮。 */
 .sponsor-heart {
   color: hsl(350 89% 60% / 0.85);
-  transition: color 160ms ease-out, box-shadow 200ms ease-out;
+  transition: color 160ms ease-out, background-color 160ms ease-out, box-shadow 200ms ease-out;
+}
+.sponsor-heart.is-pulsing {
+  color: hsl(350 89% 60%);
+  background-color: hsl(350 89% 60% / 0.12);
+  box-shadow: inset 0 0 0 1px hsl(350 89% 60% / 0.28);
 }
 .sponsor-heart:hover {
   color: hsl(350 89% 60%);
   box-shadow: 0 0 10px 2px hsl(350 89% 60% / 0.28);
-}
-.sponsor-heart.is-pulsing {
-  animation: sponsor-breathe 2.8s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sponsor-heart.is-pulsing {
-    animation: none;
-  }
 }
 
 @keyframes feature-spotlight-pulse {
@@ -392,7 +390,8 @@ details[open] > summary .chev {
 .feature-spotlight {
   position: relative;
   border-color: hsl(var(--primary) / 0.75) !important;
-  animation: feature-spotlight-pulse 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.65);
+  animation: feature-spotlight-pulse 1.5s ease-in-out 3;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -525,8 +525,8 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* 趋势焦点卡：整页唯一的「视觉主体」。 */}
-      <Card className="border border-border/80 bg-card/60 shadow-[0_8px_30px_rgba(0,0,0,0.4)] backdrop-blur-xl">
+      {/* 趋势焦点卡：整页唯一的「视觉主体」。默认走实底卡片，启用壁纸时由 .has-custom-bg 自动叠加磨砂 */}
+      <Card className="border bg-card shadow-card">
         <CardContent className="p-6">
           <div className="flex flex-wrap items-start justify-between gap-6">
             <div className="min-w-0">
@@ -1042,7 +1042,7 @@ export default function Dashboard() {
                       className={cn(
                         'h-1.5 w-1.5 rounded-full',
                         u.listening
-                          ? 'animate-pulse bg-success'
+                          ? 'bg-success'
                           : 'bg-muted-foreground',
                       )}
                     />

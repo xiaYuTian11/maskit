@@ -23,3 +23,20 @@ export function startVerification(ingress: 'proxy' | 'ext', upstream: string, mo
     method: 'POST', body: JSON.stringify({ ingress, upstream, mode }),
   })
 }
+
+export interface UiHints {
+  whats_new_seen_version: string
+  whats_new_seen_features: string[]
+  onboarding_completed: boolean
+}
+
+export function getUiHints(): Promise<{ ok: boolean; ui_hints: UiHints }> {
+  return shieldFetch('/api/onboarding/hints')
+}
+
+export function saveUiHints(patch: Partial<UiHints>): Promise<{ ok: boolean; ui_hints: UiHints }> {
+  return shieldFetch('/api/onboarding/hints', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  })
+}

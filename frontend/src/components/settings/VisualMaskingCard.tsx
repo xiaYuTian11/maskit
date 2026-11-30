@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { useI18n } from '@/lib/i18n'
 import { toast } from '@/lib/toast'
+import { useVisibility } from '@/lib/useVisibility'
 import {
   checkOcrRuntimeUpdate,
   formatMiB,
@@ -50,8 +51,15 @@ function ocrReasonOf(e: unknown): string {
 
 export function VisualMaskingCard({ cfg, toggle, saving }: VisualMaskingCardProps) {
   const { t, tf } = useI18n()
+  const { hidden } = useVisibility()
   const [ocrBusy, setOcrBusy] = useState(false)
   const [isNew, setIsNew] = useState(() => !isFeatureSeen('visual-masking'))
+
+  useEffect(() => {
+    const sync = () => setIsNew(!isFeatureSeen('visual-masking'))
+    window.addEventListener('maskit:feature_seen', sync)
+    return () => window.removeEventListener('maskit:feature_seen', sync)
+  }, [])
 
   const ackVisualSeen = () => {
     if (!isNew) return
@@ -63,8 +71,8 @@ export function VisualMaskingCard({ cfg, toggle, saving }: VisualMaskingCardProp
     queryKey: ['ocrRuntime'],
     queryFn: getOcrRuntime,
     retry: false,
-    // 安装中 1s 一次（画进度条），平时 15s
-    refetchInterval: (q) => (q.state.data?.state === 'installing' ? 1000 : 15000),
+    // 安装中 1s 一次（画进度条），平时 15s；隐藏时停止轮询
+    refetchInterval: (q) => (hidden ? false : q.state.data?.state === 'installing' ? 1000 : 15000),
   })
 
   const ocrState = ocrRt.data?.state || 'disabled'

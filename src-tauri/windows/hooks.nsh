@@ -48,6 +48,9 @@
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro MASKIT_KILL_BY_INSTALLROOT
   Sleep 500
+  ; 清理上一版本遗留的前端静态构建目录（含带内容 hash 的 JS/CSS），
+  ; 避免覆盖升级在 $INSTDIR 下长期堆积历史版本文件。
+  RMDir /r "$INSTDIR\resources\engine\_internal\web_dist"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

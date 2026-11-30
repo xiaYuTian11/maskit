@@ -4,6 +4,24 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [0.22.1] - 2026-11-30
+
+### 更新摘要 / Summary
+- 大幅降低应用隐藏到系统托盘或窗口不可见时的后台资源占用，默认关闭全屏模糊与常驻动画以保持轻快安静运行。
+- 修复多条新功能引导点击一项后后续入口失踪及已看引导重复弹出的问题，支持分步跳转下一项与全端同步已读状态。
+- Significantly reduced background processor and graphics usage when minimized to tray or hidden, with solid surfaces and paused background animations by default.
+- Fixed multi-feature What's New tours losing remaining steps or reappearing after dismissal, adding sequential next-step navigation and cross-surface read state sync.
+
+### 优化与修复
+- 桌面端启动最小化或关闭到系统托盘时在 Windows 同步挂起后台网页视图渲染，页面不可见时统一冻结动画过渡与后台轮询，并将个性化背景及实时磨砂改回默认按需启用，移除常驻循环动效。
+- Suspended hidden Windows webview rendering when minimized to tray, paused page animations and background polling while hidden across desktop and browser/Docker surfaces, switched custom wallpaper/backdrop blur to opt-in defaults, and removed permanent idle loop animations.
+- 重构新功能亮点弹窗与跨页聚焦引导：点击单个功能不再提前吞掉本版其余新功能，底部导览条支持「下一项 / 全部清单」串联跳转，并为未看功能补齐侧栏与设置标签角标及帮助中心未读计数。
+- Rebuilt the What's New tour and spotlight flow so viewing one item keeps remaining features trackable with next-step/list controls, adds sidebar/settings tab/help badges, and visually separates viewed items from unseen highlights.
+- 新增引擎侧引导已读状态持久化并在桌面端、浏览器控制台与 Docker 间双向同步，修复全新安装首启时的叠弹竞态，并在 Windows 安装包覆盖安装前自动清理旧版前端残留资源。
+- Persisted onboarding and What's New read state cleanly in the data directory across desktop, WebUI, and Docker deployments, fixed a fresh-install dialog overlap race, and cleaned stale frontend assets during Windows installer upgrades.
+- 收敛本地文件脱敏命中计数口径与成品输出路径，批次任务失败或过期清理时直接释放占用资源。
+- Unified file masking hit counts and output path handling, releasing batch resources immediately on failure or cleanup.
+
 ## [0.22.0] - 2026-11-27
 
 ### 更新摘要 / Summary

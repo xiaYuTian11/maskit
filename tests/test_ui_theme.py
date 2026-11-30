@@ -52,5 +52,45 @@ class UIThemeEnhancementTests(unittest.TestCase):
         self.assertIn("DialogOverlay", content)
         self.assertIn("DialogContent", content)
 
+    def test_idle_power_and_hidden_animation_guards(self):
+        """后台隐藏时必须冻结动画/停轮询，且默认实底不跑常驻无限动画与大面积模糊。"""
+        css = (FRONTEND_SRC / "index.css").read_text(encoding="utf-8")
+        self.assertIn("html.is-page-hidden", css)
+        self.assertIn("animation-play-state: paused", css)
+        self.assertNotIn("sponsor-breathe", css)
+        # 顶栏/侧栏毛玻璃仅在启用壁纸时生效，避免默认实底触发实时 backdrop-filter
+        self.assertIn(".has-custom-bg .vibrancy", css)
+        self.assertIn(".has-custom-bg main .bg-card", css)
+        self.assertIn(":not(.bg-card .bg-card)", css)
+        self.assertNotIn("feature-spotlight-pulse 1.6s ease-in-out infinite", css)
+
+        wallpaper = (FRONTEND_SRC / "lib" / "wallpaper.ts").read_text(encoding="utf-8")
+        self.assertIn("export const DEFAULT_OPACITY = 0", wallpaper)
+        self.assertIn("export const DEFAULT_BLUR = 0", wallpaper)
+
+        dashboard = (FRONTEND_SRC / "pages" / "Dashboard.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("backdrop-blur-xl", dashboard)
+        self.assertNotIn("'animate-pulse bg-success'", dashboard)
+
+        for rel in (
+            "components/settings/ExtBridgeCard.tsx",
+            "components/settings/VisualMaskingCard.tsx",
+            "components/settings/VerificationCard.tsx",
+        ):
+            src = (FRONTEND_SRC / rel).read_text(encoding="utf-8")
+            self.assertIn("useVisibility", src, f"{rel} 必须接入 useVisibility 暂停后台轮询")
+
+        app_tsx = (FRONTEND_SRC / "App.tsx").read_text(encoding="utf-8")
+        self.assertIn("syncDocumentVisibilityClass", app_tsx)
+        self.assertIn("settled && document.hidden", app_tsx)
+
+    def test_tauri_windows_tray_hide_syncs_webview_visibility(self):
+        """Windows 隐藏到托盘必须同步隐藏 WebView 以触发 SetIsVisible(false)，唤醒时同步恢复。"""
+        lib_rs = (REPO_ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        self.assertIn("fn hide_to_tray(", lib_rs)
+        self.assertIn("webview.hide()", lib_rs)
+        self.assertIn("webview.show()", lib_rs)
+        self.assertGreaterEqual(lib_rs.count("hide_to_tray("), 3)
+
 if __name__ == "__main__":
     unittest.main()

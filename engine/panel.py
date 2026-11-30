@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.22.0'
+__version__ = '0.22.1'
 import json
 import codecs
 import copy
@@ -5989,6 +5989,8 @@ def api_status():
         "needs_ca": capture_mode != "reverse",
         # 首次运行向导：upstreams 恒被回填默认值，用不上它判断，改用显式标记
         "wizard_recommended": not bool(cfg.get("wizard_done")),
+        # UI 新手引导 / 新功能已读状态：跨桌面端、浏览器 WebUI 与 Docker 持久同步
+        "ui_hints": _load_ui_hints(),
         "last_error": state.get("last_error", ""),
     })
 
@@ -10999,6 +11001,126 @@ _VERIFICATION_LOCK = threading.RLock()
 _VERIFICATION_EPOCH = secrets.token_hex(16)
 _DIAGNOSTIC_PREVIEWS = {}
 _DIAGNOSTIC_LOCK = threading.Lock()
+_UI_HINTS_LOCK = threading.RLock()
+_UI_HINT_VER_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}(?:-[A-Za-z0-9._-]+)?$")
+_UI_HINT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_UI_HINT_MAX_FEATURES = 64
+
+
+def _ui_hints_ver_key(ver: str) -> tuple:
+    clean = str(ver or "").strip().lstrip("vV")
+    core, _, pre = clean.partition("-")
+    parts = []
+    for seg in core.split(".")[:4]:
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(0)
+    while len(parts) < 4:
+        parts.append(0)
+    if pre:
+        pre_tokens = tuple(
+            (0, int(seg)) if seg.isdigit() else (1, seg.lower())
+            for seg in pre.split(".")
+        )
+        return (*parts, 0, pre_tokens)
+    return (*parts, 1, ())
+
+
+def _normalize_ui_hints(raw) -> dict:
+    if not isinstance(raw, dict):
+        raw = {}
+    ver_raw = str(raw.get("whats_new_seen_version") or "").strip().lstrip("vV")[:32]
+    ver = ver_raw if ver_raw and _UI_HINT_VER_RE.fullmatch(ver_raw) else ""
+    feats = []
+    seen = set()
+    raw_feats = raw.get("whats_new_seen_features")
+    if isinstance(raw_feats, list):
+        for item in raw_feats:
+            if not isinstance(item, str):
+                continue
+            cid = item.strip()
+            if cid and _UI_HINT_ID_RE.fullmatch(cid) and cid not in seen:
+                seen.add(cid)
+                feats.append(cid)
+    return {
+        "whats_new_seen_version": ver,
+        "whats_new_seen_features": feats[-_UI_HINT_MAX_FEATURES:],
+        "onboarding_completed": bool(raw.get("onboarding_completed", False)),
+    }
+
+
+def _load_ui_hints() -> dict:
+    with _UI_HINTS_LOCK:
+        path = DATA_ROOT / "onboarding-hints.json"
+        if not path.exists():
+            return _normalize_ui_hints({})
+        try:
+            return _normalize_ui_hints(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            return _normalize_ui_hints({})
+
+
+def _merge_ui_hints(current: dict, incoming: dict) -> dict:
+    cur = _normalize_ui_hints(current)
+    ver = cur["whats_new_seen_version"]
+    inc_ver_raw = incoming.get("whats_new_seen_version")
+    if isinstance(inc_ver_raw, str):
+        cand = inc_ver_raw.strip().lstrip("vV")[:32]
+        if cand and _UI_HINT_VER_RE.fullmatch(cand):
+            if not ver or _ui_hints_ver_key(cand) >= _ui_hints_ver_key(ver):
+                ver = cand
+    feats = list(cur["whats_new_seen_features"])
+    seen = set(feats)
+    if isinstance(incoming.get("whats_new_seen_features"), list):
+        for item in incoming["whats_new_seen_features"]:
+            if isinstance(item, str):
+                cid = item.strip()
+                if cid and _UI_HINT_ID_RE.fullmatch(cid) and cid not in seen:
+                    seen.add(cid)
+                    feats.append(cid)
+    onboarding_completed = cur["onboarding_completed"]
+    if "onboarding_completed" in incoming and isinstance(incoming["onboarding_completed"], bool):
+        onboarding_completed = incoming["onboarding_completed"]
+    return {
+        "whats_new_seen_version": ver,
+        "whats_new_seen_features": feats[-_UI_HINT_MAX_FEATURES:],
+        "onboarding_completed": onboarding_completed,
+    }
+
+
+def _save_ui_hints(hints: dict) -> bool:
+    path = DATA_ROOT / "onboarding-hints.json"
+    temporary = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(hints, ensure_ascii=False).encode("utf-8")
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(temporary, 0o600)
+        last_err = None
+        for _ in range(20):
+            try:
+                os.replace(str(temporary), str(path))
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
+        return True
+    except Exception as e:
+        try:
+            temporary.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _emit_log(f"[panel] 持久化引导状态失败(退回内存态): {_safe_public_text(e, 160)}")
+        return False
 
 
 def _verification_fingerprint(cfg):
@@ -11075,6 +11197,33 @@ def api_onboarding_verification():
             response = jsonify(ok=True, **onboarding.public(record))
         response.headers['Cache-Control'] = 'no-store'
         return response
+
+
+@app.route('/api/onboarding/hints', methods=['GET', 'POST'])
+def api_onboarding_hints():
+    """持久化桌面端 / WebUI / Docker 共用的新功能与首次引导已读状态。"""
+    if request.method == 'GET':
+        response = jsonify(ok=True, ui_hints=_load_ui_hints())
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error='invalid_ui_hints'), 400
+    if 'whats_new_seen_version' in body and not isinstance(body['whats_new_seen_version'], str):
+        return jsonify(ok=False, error='invalid_ui_hints'), 400
+    if 'whats_new_seen_features' in body:
+        feats = body['whats_new_seen_features']
+        if not isinstance(feats, list) or any(not isinstance(x, str) for x in feats):
+            return jsonify(ok=False, error='invalid_ui_hints'), 400
+    if 'onboarding_completed' in body and not isinstance(body['onboarding_completed'], bool):
+        return jsonify(ok=False, error='invalid_ui_hints'), 400
+    with _UI_HINTS_LOCK:
+        cur = _load_ui_hints()
+        merged = _merge_ui_hints(cur, body)
+        persisted = True if merged == cur else _save_ui_hints(merged)
+    response = jsonify(ok=True, persisted=persisted, ui_hints=merged)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 def _diagnostic_body(payload):

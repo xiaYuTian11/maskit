@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useI18n } from '@/lib/i18n'
+import { saveUiHints } from '@/api/onboarding'
 
 /** 完成标记：帮助中心的「重新打开首次引导」要清同一个键，两处不能各写一份字面量。 */
 export const ONBOARDING_STORAGE_KEY = 'maskit_onboarding_completed'
@@ -20,10 +21,12 @@ type OnboardingWizardProps = {
   onOpenChange?: (open: boolean) => void
   /** 首次运行判定（未配置任何上游）。undefined 表示还没拿到面板状态。 */
   firstRun?: boolean
+  /** 来自后端数据目录的持久化状态，跨桌面端/浏览器/Docker 避免重复弹出。 */
+  backendCompleted?: boolean
 }
 
 /** 首次使用的三步引导：只解释最短可用路径，不替用户修改客户端或上游配置。 */
-export function OnboardingWizard({ open, onOpenChange, firstRun }: OnboardingWizardProps) {
+export function OnboardingWizard({ open, onOpenChange, firstRun, backendCompleted }: OnboardingWizardProps) {
   const { t } = useI18n()
   const navigate = useNavigate()
   const [internalOpen, setInternalOpen] = useState(false)
@@ -35,6 +38,14 @@ export function OnboardingWizard({ open, onOpenChange, firstRun }: OnboardingWiz
   useEffect(() => {
     if (autoPrompted.current || firstRun !== true) return
     autoPrompted.current = true
+    if (backendCompleted) {
+      try {
+        localStorage.setItem(ONBOARDING_STORAGE_KEY, '1')
+      } catch {
+        // 忽略受限存储
+      }
+      return
+    }
     let untouched = false
     try {
       // 读不到 localStorage（受限 WebView / 无痕）时不弹：弹窗会被当成 bug，
@@ -44,7 +55,7 @@ export function OnboardingWizard({ open, onOpenChange, firstRun }: OnboardingWiz
       untouched = false
     }
     if (untouched) setInternalOpen(true)
-  }, [firstRun])
+  }, [firstRun, backendCompleted])
 
   const close = () => {
     try {
@@ -52,6 +63,7 @@ export function OnboardingWizard({ open, onOpenChange, firstRun }: OnboardingWiz
     } catch {
       // 受限 WebView 中无法持久化时仍允许本次关闭
     }
+    void saveUiHints({ onboarding_completed: true }).catch(() => {})
     setInternalOpen(false)
     onOpenChange?.(false)
   }

@@ -8,9 +8,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { EventDetailDialog } from '@/components/events/EventDetailDialog'
 import { useI18n } from '@/lib/i18n'
 import { toast } from '@/lib/toast'
+import { useVisibility } from '@/lib/useVisibility'
 
 export function VerificationCard({ upstreams }: { upstreams: { name: string }[] }) {
   const { t } = useI18n()
+  const { hidden } = useVisibility()
   const queryClient = useQueryClient()
   const [selection, setSelection] = useState('proxy')
   const [busy, setBusy] = useState(false)
@@ -18,7 +20,7 @@ export function VerificationCard({ upstreams }: { upstreams: { name: string }[] 
   const [detailOpen, setDetailOpen] = useState(false)
   const query = useQuery({
     queryKey: ['onboardingVerification'], queryFn: getVerification,
-    refetchInterval: (q) => ['pending', 'observed'].includes(q.state.data?.status ?? '') ? 5000 : false,
+    refetchInterval: (q) => (!hidden && ['pending', 'observed'].includes(q.state.data?.status ?? '') ? 5000 : false),
   })
   const result = query.data
   const marker = issued?.id === result?.id ? issued?.marker : null

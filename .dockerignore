@@ -22,6 +22,8 @@ log-trace.json
 diagnostics-*.json
 onboarding-verification.json
 onboarding-verification.tmp
+onboarding-hints.json
+onboarding-hints.tmp
 engine/config.json
 # 冒烟测试语料/脚本（根目录），不是运行时资产。
 _smoke_data/

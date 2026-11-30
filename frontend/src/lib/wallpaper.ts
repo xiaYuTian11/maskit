@@ -8,15 +8,15 @@
  *   ② 极光暗夜：幽林深绿与冰川湛蓝极光帷幔，静谧深远；
  *   ③ 深海星辉：深海冷钴蓝漫射光束，硬核专注科技感；
  *   ④ 黑曜微光：黑曜石炭黑底色搭配低调暗金微光，轻奢抗疲劳。
- * - 全新未配置用户默认启用「星云流光（55% 透明度 + 78% 卡片磨砂）」，开箱即享高端毛玻璃；
- * - 若用户曾上传自定义图片或选择其他预设，100% 优先保留用户配置，绝不覆盖；
+ * - 全新未配置用户默认保持干净实底（不自动叠加全屏 SVG 与多层实时毛玻璃），降低 WebView2 与核显待机功耗；
+ * - 若用户曾上传自定义图片或选择预设，100% 优先保留用户配置，绝不覆盖；
  * - 若用户曾主动清空/关闭背景，保持关闭状态，尊重用户偏好。
  */
 
-export const DEFAULT_OPACITY = 55
+export const DEFAULT_OPACITY = 0
 /** 用户主动选预设/传图时给的可见度 */
 export const PRESET_OPACITY = 55
-export const DEFAULT_BLUR = 6
+export const DEFAULT_BLUR = 0
 export const DEFAULT_CARD_OPACITY = 78
 
 const LEGACY_BG_MIGRATED_KEY = 'shield_bg_migrated_v2'
@@ -169,7 +169,7 @@ export const PRESET_WALLPAPERS: PresetWallpaper[] = [
 
 /**
  * 获取当前存储的壁纸设置
- * - 全新未配置用户：默认启用推荐的第 1 套旗舰星云壁纸与毛玻璃卡片；
+ * - 全新未配置用户：默认关闭壁纸与实时模糊，使用干净实底降低空闲功耗；
  * - 已有自定义图片或已选预设的用户：100% 保持用户既有配置，绝不覆盖；
  * - 主动清空/关闭过壁纸的用户（savedImg === '' 且已配置过）：保持关闭。
  */
@@ -202,9 +202,8 @@ export function getStoredWallpaperConfig() {
         } catch {
           /* ignore */
         }
-        // 清除旧默认后，自动无缝升级为新版默认星云流光
         return {
-          bgImage: DEFAULT_WALLPAPER_DATA_URL,
+          bgImage: '',
           bgOpacity: DEFAULT_OPACITY,
           bgBlur: DEFAULT_BLUR,
           cardOpacity: DEFAULT_CARD_OPACITY,
@@ -212,8 +211,8 @@ export function getStoredWallpaperConfig() {
       }
     }
 
-    // 全新用户：默认启用星云流光；老用户有图片取图片；主动关闭者取空
-    const bgImage = isInitial ? DEFAULT_WALLPAPER_DATA_URL : (savedImg || '')
+    // 全新用户：默认不启用壁纸；老用户有图片取图片；主动关闭者取空
+    const bgImage = isInitial ? '' : (savedImg || '')
     const bgOpacity = isInitial
       ? DEFAULT_OPACITY
       : (savedOpacity !== null ? Number(savedOpacity) : 0)
@@ -224,7 +223,7 @@ export function getStoredWallpaperConfig() {
     return { bgImage, bgOpacity, bgBlur, cardOpacity }
   } catch {
     return {
-      bgImage: DEFAULT_WALLPAPER_DATA_URL,
+      bgImage: '',
       bgOpacity: DEFAULT_OPACITY,
       bgBlur: DEFAULT_BLUR,
       cardOpacity: DEFAULT_CARD_OPACITY,

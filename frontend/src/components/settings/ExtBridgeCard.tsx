@@ -29,6 +29,7 @@ import {
 } from '@/components/ui/dialog'
 import { useI18n } from '@/lib/i18n'
 import { toast } from '@/lib/toast'
+import { useVisibility } from '@/lib/useVisibility'
 import { getExtPing, rotateExtToken } from '@/api/ext'
 import { engineBaseUrl } from '@/lib/shield-fetch'
 import { copyText } from '@/lib/utils'
@@ -49,6 +50,7 @@ function maskToken(token: string): string {
 
 export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
   const { t, tf } = useI18n()
+  const { hidden } = useVisibility()
   const queryClient = useQueryClient()
   const [revealed, setRevealed] = useState(false)
   const [confirmRotate, setConfirmRotate] = useState(false)
@@ -63,7 +65,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
     enabled,
     // 引擎可能没起，这里失败是正常状态，不要打日志刷屏
     retry: false,
-    refetchInterval: 15000,
+    refetchInterval: hidden ? false : 15000,
   })
 
   // 关闭开关时收起明文，避免令牌一直挂在屏幕上

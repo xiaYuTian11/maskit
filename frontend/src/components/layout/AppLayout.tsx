@@ -2,7 +2,7 @@
  * 主布局：左侧导航（可收起）+ 顶部状态栏 + 内容区
  * 视觉：shadcn/ui token + Tailwind，暗色优先（data-theme 切换）
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { NavLink } from 'react-router-dom'
 import { useVisibility } from '@/lib/useVisibility'
@@ -44,7 +44,14 @@ import { shieldFetch } from '@/lib/shield-fetch'
 import { HelpCenter } from '@/components/help/HelpCenter'
 import { OnboardingWizard, ONBOARDING_STORAGE_KEY } from '@/components/onboarding/OnboardingWizard'
 import { FeatureSpotlight, WhatsNewDialog } from '@/components/onboarding/WhatsNewDialog'
-import { hasUnseenNavFeature, markFeatureSeen, readSeenFeatures } from '@/lib/whatsNew'
+import {
+  countUnseenFeatures,
+  hasUnseenNavFeature,
+  markFeatureSeen,
+  readSeenFeatures,
+  reconcileUiHints,
+} from '@/lib/whatsNew'
+import { saveUiHints } from '@/api/onboarding'
 import { SponsorDialog } from '@/components/common/SponsorDialog'
 import { SponsorNudge } from '@/components/common/SponsorNudge'
 
@@ -181,7 +188,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   // 页面隐藏时停止所有轮询（WebView2 后台不再渲染/请求），可见时自动刷新
   const { hidden } = useVisibility()
 
-  // 个性化背景：统一由 getStoredWallpaperConfig 获取（未配置全新启动自动启用旗舰流光，支持跨窗口即时响应）
+  // 个性化背景：统一由 getStoredWallpaperConfig 获取（默认不启用壁纸，支持跨窗口即时响应）
   const [wallpaperConfig, setWallpaperConfig] = useState(() => getStoredWallpaperConfig())
   const { bgImage, bgOpacity, bgBlur, cardOpacity } = wallpaperConfig
 
@@ -288,6 +295,21 @@ export function AppLayout({ children }: { children: ReactNode }) {
     window.addEventListener('maskit:feature_seen', syncSeen)
     return () => window.removeEventListener('maskit:feature_seen', syncSeen)
   }, [])
+  const hintsSyncedOnceRef = useRef(false)
+  useEffect(() => {
+    if (!status) return
+    const firstSync = !hintsSyncedOnceRef.current
+    const res = reconcileUiHints(status.ui_hints, ONBOARDING_STORAGE_KEY, {
+      syncOnboarding: firstSync,
+    })
+    setSeenFeatures(res.seenFeatures)
+    if (firstSync) {
+      hintsSyncedOnceRef.current = true
+      if (res.backendPatch) {
+        void saveUiHints(res.backendPatch).catch(() => {})
+      }
+    }
+  }, [status])
   useEffect(() => {
     if (routeLocation.pathname === '/files') {
       setSeenFeatures(markFeatureSeen('files-workbench'))
@@ -663,9 +685,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <HelpCenter
               onRestartTour={() => {
                 try { localStorage.removeItem(ONBOARDING_STORAGE_KEY) } catch {}
+                void saveUiHints({ onboarding_completed: false })
+                  .then(() => queryClient.invalidateQueries({ queryKey: ['proxyStatus'] }))
+                  .catch(() => {})
                 setOnboardingOpen(true)
               }}
               onOpenWhatsNew={() => setWhatsNewOpen(true)}
+              unseenWhatsNewCount={countUnseenFeatures(seenFeatures, status?.version || shellVersion)}
             />
             {/* 赞助入口（顶栏图标位）：纯自愿赞赏，不锁任何功能；合规边界见 docs/SPONSOR.md */}
             <Button
@@ -820,14 +846,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
         open={onboardingOpen}
         onOpenChange={setOnboardingOpen}
         firstRun={status ? (status.upstreams?.length ?? 0) === 0 : undefined}
+        backendCompleted={status?.ui_hints?.onboarding_completed}
       />
       <WhatsNewDialog
         open={whatsNewOpen}
         onOpenChange={setWhatsNewOpen}
         currentVersion={status?.version || shellVersion}
         firstRun={status ? (status.upstreams?.length ?? 0) === 0 : undefined}
+        uiHints={status?.ui_hints}
       />
-      <FeatureSpotlight />
+      <FeatureSpotlight onOpenList={() => setWhatsNewOpen(true)} />
       {/* 必须 Portal 到 document.body：外层根节点带 isolate 会锁死层叠上下文，
           不跳出的话 DialogPortal(z-50) 与拖拽拦截层(z-[55]) 会盖住三键导致弹窗期无法点击。 */}
       {isCustomChrome && typeof document !== 'undefined' &&

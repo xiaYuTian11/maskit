@@ -6,6 +6,7 @@ import App from './App'
 import { ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { LanguageProvider } from '@/lib/i18n'
 import { getInitialWindowChromeMode, syncWindowTheme } from '@/lib/tauri'
+import { syncDocumentVisibilityClass } from '@/lib/useVisibility'
 import './index.css'
 
 // ===== 主题初始化：render 前同步执行（暗色优先） =====
@@ -28,6 +29,7 @@ try {
 const initialTheme: 'dark' | 'light' = savedTheme === 'light' ? 'light' : 'dark'
 document.documentElement.setAttribute('data-theme', initialTheme)
 document.documentElement.dataset.windowChrome = getInitialWindowChromeMode()
+syncDocumentVisibilityClass()
 const themeMeta = document.querySelector('meta[name="theme-color"]')
 if (themeMeta) {
   themeMeta.setAttribute('content', initialTheme === 'dark' ? '#17171a' : '#eaeaed')

@@ -87,6 +87,7 @@ import { WordsImportDialog } from '@/components/settings/WordsImportDialog'
 import { BackgroundCard } from '@/components/settings/BackgroundCard'
 import { ExtBridgeCard } from '@/components/settings/ExtBridgeCard'
 import { VisualMaskingCard } from '@/components/settings/VisualMaskingCard'
+import { hasUnseenSettingsTabFeature, readSeenFeatures } from '@/lib/whatsNew'
 
 // 内置规则分组（将 19 项规则按场景归类，降低视觉负荷与误伤风险）
 const BUILTIN_RULE_GROUPS: { key: string; labelKey: string; rules: string[] }[] = [
@@ -693,6 +694,12 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   const defaultTab = embeddedTab ?? searchParams.get('tab') ?? 'advanced'
   const [activeTab, setActiveTab] = useState(defaultTab)
   const [wordsSubTab, setWordsSubTab] = useState<'custom' | 'builtin'>('custom')
+  const [seenFeatures, setSeenFeatures] = useState<Set<string>>(() => readSeenFeatures())
+  useEffect(() => {
+    const sync = () => setSeenFeatures(readSeenFeatures())
+    window.addEventListener('maskit:feature_seen', sync)
+    return () => window.removeEventListener('maskit:feature_seen', sync)
+  }, [])
   // 侧边栏跳 /settings?tab=xxx 时同步 tab（defaultValue 只首次生效，已挂载后要受控切换）
   // 独立页模式不监听 searchParams（URL 保持 #/words / #/clients）
   // 注意：依赖必须是字符串值 searchParams.get('tab')，不能是 searchParams 对象——
@@ -1298,7 +1305,14 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
       >
         {!embeddedTab && (
           <TabsList>
-            <TabsTrigger value="advanced">{t('settings.tab.advanced')}</TabsTrigger>
+            <TabsTrigger value="advanced" className="gap-1.5">
+              <span>{t('settings.tab.advanced')}</span>
+              {hasUnseenSettingsTabFeature('advanced', seenFeatures) && (
+                <span className="rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
+                  {t('whatsNew.badge')}
+                </span>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="security">{t('settings.tab.security')}</TabsTrigger>
             <TabsTrigger value="tools">{t('settings.tab.tools')}</TabsTrigger>
             <TabsTrigger value="appearance">{t('settings.tab.appearance')}</TabsTrigger>
