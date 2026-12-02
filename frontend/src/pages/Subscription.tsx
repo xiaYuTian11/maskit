@@ -44,7 +44,6 @@ import { Toolbar } from '@/components/patterns/Toolbar'
 import {
   getConfig,
   getSubscriptionStatus,
-  manageSubscriptionWrapper,
   patchConfig,
   prepareSubscriptionChannel,
   toggleSubscriptionProfile,
@@ -65,7 +64,6 @@ type EnvFormat = 'orca' | 'powershell' | 'cmd' | 'bash'
 type ConflictModalState = {
   profile: SubscriptionProfileDescriptor
   files: string[]
-  source: 'toggle' | 'wrapper'
 } | null
 
 const DEFAULT_SUB_HOSTS = ['daily-cloudcode-pa.googleapis.com']
@@ -163,7 +161,6 @@ export default function SubscriptionPage() {
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [savingAdv, setSavingAdv] = useState(false)
   const [preparing, setPreparing] = useState(false)
-  const [wrapperBusy, setWrapperBusy] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [conflictModal, setConflictModal] = useState<ConflictModalState>(null)
 
@@ -326,7 +323,7 @@ export default function SubscriptionPage() {
       scheduleSettledRefresh()
     } catch (e) {
       if (e instanceof ShieldApiError && e.status === 409 && e.code === 'existing_unmanaged_wrapper') {
-        setConflictModal({ profile, files: parse409Files(e), source: 'toggle' })
+        setConflictModal({ profile, files: parse409Files(e) })
         return
       }
       if (e instanceof ShieldApiError) {
@@ -336,41 +333,6 @@ export default function SubscriptionPage() {
       }
     } finally {
       setTogglingId(null)
-    }
-  }
-
-  const handleWrapperInstallOnly = async (
-    profile: SubscriptionProfileDescriptor,
-    overwriteExisting = false,
-  ) => {
-    if (!profile.cli || wrapperBusy) return
-    setWrapperBusy(true)
-    try {
-      const res = await manageSubscriptionWrapper({
-        action: 'install',
-        cli: profile.cli,
-        confirm: true,
-        ...(overwriteExisting ? { overwrite_existing: true } : {}),
-      })
-      if (!res.ok) {
-        toast(errText(res.error), 'error')
-        return
-      }
-      setConflictModal(null)
-      toast(t('settings.subscription.wrapperInstallOk'))
-      scheduleSettledRefresh()
-    } catch (e) {
-      if (e instanceof ShieldApiError && e.status === 409 && e.code === 'existing_unmanaged_wrapper') {
-        setConflictModal({ profile, files: parse409Files(e), source: 'wrapper' })
-        return
-      }
-      if (e instanceof ShieldApiError) {
-        toast(errText(e.code, e.message), 'error')
-      } else {
-        toast(`${t('settings.subscription.wrapperOpFail')}: ${String(e)}`, 'error')
-      }
-    } finally {
-      setWrapperBusy(false)
     }
   }
 
@@ -570,28 +532,6 @@ export default function SubscriptionPage() {
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
-                        {profile.has_cli_adapter && !remoteMode && cliStatus?.native_binary && !wrapperReady && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={wrapperBusy || busy}
-                            loading={wrapperBusy}
-                            onClick={() => void handleWrapperInstallOnly(profile)}
-                          >
-                            {t('subscription.installWrapperFallback')}
-                          </Button>
-                        )}
-                        {profile.has_cli_adapter && !remoteMode && wrapperReady && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={wrapperBusy || busy}
-                            onClick={() => void handleWrapperInstallOnly(profile, true)}
-                          >
-                            <RefreshCw className={cn('mr-1 h-3 w-3', wrapperBusy && 'animate-spin')} />
-                            {t('subscription.refreshWrapperBtn')}
-                          </Button>
-                        )}
                         <Button
                           size="sm"
                           variant="outline"
@@ -926,20 +866,16 @@ export default function SubscriptionPage() {
             <Button
               variant="outline"
               onClick={() => setConflictModal(null)}
-              disabled={togglingId !== null || wrapperBusy}
+              disabled={togglingId !== null}
             >
               {t('common.cancel')}
             </Button>
             <Button
-              disabled={togglingId !== null || wrapperBusy}
-              loading={togglingId !== null || wrapperBusy}
+              disabled={togglingId !== null}
+              loading={togglingId !== null}
               onClick={() => {
                 if (!conflictModal) return
-                if (conflictModal.source === 'wrapper') {
-                  void handleWrapperInstallOnly(conflictModal.profile, true)
-                } else {
-                  void handleOneClickToggle(conflictModal.profile, true, true)
-                }
+                void handleOneClickToggle(conflictModal.profile, true, true)
               }}
             >
               {t('subscription.overwriteEnableBtn')}
