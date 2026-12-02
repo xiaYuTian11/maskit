@@ -16,6 +16,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
 __version__ = '0.22.1'
+import ipaddress
 import json
 import codecs
 import copy
@@ -25,6 +26,7 @@ import logging
 import math
 import io
 import tempfile
+import uuid
 import zipfile
 import base64
 import xml.etree.ElementTree as ET
@@ -54,9 +56,15 @@ from shield_defaults import (
     DEFAULT_BUILTIN_RULES,
     DEFAULT_EGRESS_PROXY,
     DEFAULT_COMMAND_BLOCK,
+    SUBSCRIPTION_PORT,
+    DEFAULT_SUBSCRIPTION_PROFILES,
+    DEFAULT_SUBSCRIPTION_PROXY,
+    normalize_subscription_proxy_config,
+    subscription_mitm_hosts,
     BUILTIN_RULE_META,
     validate_command_regex,
     parse_egress_proxy,
+    egress_proxy_url,
     is_true,
     OPENROUTER_MODELS_URL,
     PRICE_SYNC_INTERVAL_DAYS,
@@ -756,6 +764,10 @@ state = {
     "last_error": "",          # 最近一次自动恢复失败原因，供面板展示
     "generation": 0,           # 每次启停递增，隔离旧 watchdog，避免干扰新进程
     "port_down_rounds": 0,     # watchdog 连续检测到端口缺失的轮数（连续 N 轮才重启，防抖）
+    "subscription_enabled": False,
+    "subscription_egress_mode": "auto",
+    "subscription_egress": "",
+    "subscription_egress_cfg_snapshot": {},
 }
 
 # mitmdump 异常退出后的自动重启上限（连续失败超过此数即降频，避免无意义刷日志）
@@ -1252,8 +1264,11 @@ def _flushdns():
 # 端口永远有人监听，客户端不会「连接被拒」。启动代理时透传让位，mitmdump 接管。
 import http.server
 import http.client
+import selectors
+import shutil
 
-_passthrough = {"servers": {}, "lock": threading.Lock(), "mode": ""}
+_passthrough = {"servers": {}, "tunnels": set(), "lock": threading.Lock(), "mode": "", "stop_event": None}
+_sub_fs_lock = threading.Lock()
 
 
 def _read_chunked_body(rfile, limit=64 * 1024 * 1024, keep=None):
@@ -2052,6 +2067,505 @@ def _passthrough_allowed():
 _error_listener_log = {"ts": 0.0, "count": 0}
 
 
+def _fallback_holds_port(port):
+    """当前面板进程自己的兜底服务是否正在监听指定端口。"""
+    with _passthrough["lock"]:
+        return int(port) in _passthrough["servers"]
+
+
+def _register_tunnel_sock(sock):
+    if sock is None:
+        return
+    with _passthrough["lock"]:
+        _passthrough.setdefault("tunnels", set()).add(sock)
+
+
+def _unregister_tunnel_sock(sock):
+    if sock is None:
+        return
+    with _passthrough["lock"]:
+        tunnels = _passthrough.get("tunnels")
+        if isinstance(tunnels, set):
+            tunnels.discard(sock)
+
+
+def _register_tunnel_pair(sock_a, sock_b, stop_event=None):
+    """在确认当前兜底实例尚未停止的前提下原子登记一对隧道 socket。"""
+    with _passthrough["lock"]:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        tunnels = _passthrough.setdefault("tunnels", set())
+        if sock_a is not None:
+            tunnels.add(sock_a)
+        if sock_b is not None:
+            tunnels.add(sock_b)
+        return True
+
+
+def _is_blocked_connect_target(host, port, extra_blocked_ports=None):
+    """阻止 CONNECT/代理转发连回本机 5802（防自环）、5801 控制面（防 SSRF）及反代端口。"""
+    h = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not h or port <= 0 or port > 65535:
+        return True
+    h_ip = h.split("%", 1)[0]
+    is_loop = False
+    try:
+        ip_obj = ipaddress.ip_address(h_ip)
+        ip_checks = [ip_obj]
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped is not None:
+            ip_checks.append(mapped)
+        is_loop = any(x.is_loopback or x.is_unspecified for x in ip_checks)
+    except ValueError:
+        is_loop = h in {"localhost", "localhost.localdomain"} or h.endswith(".localhost")
+    if is_loop:
+        blocked = {int(PROXY_PORT), int(SUBSCRIPTION_PORT), int(PANEL_PORT)}
+        for ep in (extra_blocked_ports or ()):
+            try:
+                p_int = int(ep)
+                if p_int > 0:
+                    blocked.add(p_int)
+            except Exception:
+                pass
+        if int(port) in blocked:
+            return True
+    return False
+
+
+def _open_connect_tunnel(host, port, proxy_url=None, timeout=15, extra_blocked_ports=None):
+    """为 5802 显式 CONNECT 透传建立到目标的原始双向隧道 socket。"""
+    if _is_blocked_connect_target(host, port, extra_blocked_ports=extra_blocked_ports):
+        raise ValueError("blocked_connect_target")
+    if proxy_url:
+        spec = parse_egress_proxy(proxy_url)
+        if not spec:
+            raise OSError("invalid_egress_proxy")
+        p_scheme, (p_host, p_port) = spec
+        raw = socket.create_connection((p_host, p_port), timeout=timeout)
+        sock = raw
+        try:
+            if p_scheme == "https":
+                import ssl as _ssl
+                ctx = _ssl.create_default_context()
+                sock = ctx.wrap_socket(raw, server_hostname=p_host)
+            host_hdr = f"[{host}]" if ":" in host else host
+            sock.sendall(
+                f"CONNECT {host_hdr}:{port} HTTP/1.1\r\nHost: {host_hdr}:{port}\r\n\r\n".encode("ascii")
+            )
+            head = bytearray()
+            while b"\r\n\r\n" not in head and b"\n\n" not in head:
+                chunk = sock.recv(1)
+                if not chunk:
+                    raise OSError("egress proxy closed connection during CONNECT")
+                head.extend(chunk)
+                if len(head) > 16384:
+                    raise OSError("egress proxy CONNECT header too large")
+            status_line = bytes(head).split(b"\n", 1)[0].strip()
+            parts = status_line.split()
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if not (200 <= code < 300):
+                raise OSError(f"egress proxy CONNECT rejected: {code}")
+            return sock
+        except Exception:
+            for s in (sock, raw):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            raise
+    return socket.create_connection((host, port), timeout=timeout)
+
+
+def _relay_bidirectional(sock_a, sock_b, idle_timeout=300, stop_event=None, write_timeout=30.0):
+    """在两个 socket 间执行非阻塞双向透明转发，支持 SSLSocket、半关闭排空与有限超时。"""
+    if not _register_tunnel_pair(sock_a, sock_b, stop_event):
+        for s in (sock_a, sock_b):
+            try:
+                s.close()
+            except Exception:
+                pass
+        return
+    import ssl as _ssl
+    sel = selectors.DefaultSelector()
+    peers = {sock_a: sock_b, sock_b: sock_a}
+    out = {sock_a: bytearray(), sock_b: bytearray()}
+    write_since = {sock_a: None, sock_b: None}
+    eof_in = {sock_a: False, sock_b: False}
+    shut_out = {sock_a: False, sock_b: False}
+    want_rw = {sock_a: None, sock_b: None}  # 仅记录跨向依赖："read"（send 需读）| "write"（recv 需写）
+    registered = {}
+    high_water = 262144
+    last_activity = time.monotonic()
+
+    def _safe_shut_wr(s):
+        if isinstance(s, _ssl.SSLSocket):
+            return
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+    def _flush_out(s):
+        nonlocal last_activity
+        buf = out[s]
+        while buf:
+            try:
+                sent = s.send(bytes(buf[:65536]))
+            except (BlockingIOError, InterruptedError):
+                return True
+            except _ssl.SSLWantWriteError:
+                if want_rw[s] == "read":
+                    want_rw[s] = None
+                return True
+            except _ssl.SSLWantReadError:
+                want_rw[s] = "read"
+                return True
+            except Exception:
+                return False
+            if not sent:
+                return False
+            del buf[:sent]
+            if want_rw[s] == "read":
+                want_rw[s] = None
+            last_activity = time.monotonic()
+            write_since[s] = last_activity if buf else None
+        return True
+
+    def _drain_in(s):
+        nonlocal last_activity
+        peer = peers[s]
+        while not eof_in[s] and len(out[peer]) < high_water:
+            try:
+                chunk = s.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return True
+            except _ssl.SSLWantReadError:
+                if want_rw[s] == "write":
+                    want_rw[s] = None
+                return True
+            except _ssl.SSLWantWriteError:
+                want_rw[s] = "write"
+                return True
+            except Exception:
+                return False
+            if want_rw[s] == "write":
+                want_rw[s] = None
+            if not chunk:
+                eof_in[s] = True
+                return True
+            was_empty = not out[peer]
+            out[peer].extend(chunk)
+            last_activity = time.monotonic()
+            if was_empty:
+                write_since[peer] = last_activity
+            if not _flush_out(peer):
+                return False
+            pend_fn = getattr(s, "pending", None)
+            if not (callable(pend_fn) and pend_fn() > 0):
+                break
+        return True
+
+    try:
+        sock_a.setblocking(False)
+        sock_b.setblocking(False)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            now = time.monotonic()
+            if (now - last_activity) >= idle_timeout:
+                break
+            for s in (sock_a, sock_b):
+                if out[s] and write_since[s] is not None and (now - write_since[s]) >= write_timeout:
+                    return
+            for s in (sock_a, sock_b):
+                pend_fn = getattr(s, "pending", None)
+                if not eof_in[s] and len(out[peers[s]]) < high_water and callable(pend_fn):
+                    try:
+                        if pend_fn() > 0 and not _drain_in(s):
+                            return
+                    except Exception:
+                        return
+            for s in (sock_a, sock_b):
+                peer = peers[s]
+                if eof_in[peer] and not out[s] and not shut_out[s]:
+                    shut_out[s] = True
+                    _safe_shut_wr(s)
+            if (shut_out[sock_a] and shut_out[sock_b]) or (
+                eof_in[sock_a] and eof_in[sock_b] and not out[sock_a] and not out[sock_b]
+            ):
+                break
+
+            any_events = False
+            for s in (sock_a, sock_b):
+                ev = 0
+                peer = peers[s]
+                need_read = (
+                    (not eof_in[s] and len(out[peer]) < high_water and want_rw[s] != "write")
+                    or want_rw[s] == "read"
+                )
+                need_write = (bool(out[s]) and want_rw[s] != "read") or want_rw[s] == "write"
+                if need_read:
+                    ev |= selectors.EVENT_READ
+                if need_write:
+                    ev |= selectors.EVENT_WRITE
+                cur_ev = registered.get(s)
+                if ev == 0:
+                    if cur_ev is not None:
+                        try:
+                            sel.unregister(s)
+                        except Exception:
+                            pass
+                        registered.pop(s, None)
+                elif cur_ev != ev:
+                    try:
+                        if cur_ev is None:
+                            sel.register(s, ev)
+                        else:
+                            sel.modify(s, ev)
+                        registered[s] = ev
+                    except Exception:
+                        return
+                if ev:
+                    any_events = True
+            if not any_events:
+                break
+
+            wait_s = min(0.25, max(0.05, idle_timeout - (time.monotonic() - last_activity)))
+            for s in (sock_a, sock_b):
+                if out[s] and write_since[s] is not None:
+                    wait_s = min(wait_s, max(0.05, write_timeout - (time.monotonic() - write_since[s])))
+            try:
+                ready = sel.select(timeout=wait_s)
+            except Exception:
+                break
+            for key, mask in ready:
+                s = key.fileobj
+                if (mask & selectors.EVENT_READ and want_rw[s] == "read" and out[s]) or (mask & selectors.EVENT_WRITE):
+                    if not _flush_out(s):
+                        return
+                if (mask & selectors.EVENT_WRITE and want_rw[s] == "write" and not eof_in[s]) or (mask & selectors.EVENT_READ):
+                    if not (want_rw[s] == "read" and out[s]):
+                        if not _drain_in(s):
+                            return
+    finally:
+        _unregister_tunnel_sock(sock_a)
+        _unregister_tunnel_sock(sock_b)
+        try:
+            sel.close()
+        except Exception:
+            pass
+        for s in (sock_a, sock_b):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _make_connect_passthrough_handler(proxy_url=None, stop_event=None, blocked_ports=None):
+    """5802 显式代理暂停期透传处理：支持 CONNECT 隧道直连/出口代理转发。"""
+    extra_ports = frozenset(int(p) for p in (blocked_ports or ()) if p)
+
+    class ConnectPT(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        rbufsize = 0  # 禁止 BufferedReader 预读吞掉 CONNECT 后的首个 TLS ClientHello 字节
+        timeout = 300
+        disable_nagle_algorithm = True
+
+        def log_message(self, *a):
+            pass
+
+        def do_CONNECT(self):
+            self.close_connection = True
+            if stop_event is not None and stop_event.is_set():
+                self.send_error(503, "Passthrough stopping")
+                return
+            target = str(self.path or "").strip()
+            host = ""
+            port = 443
+            if target.startswith("["):
+                m = re.match(r"^\[([^\]]+)\]:(\d{1,5})$", target)
+                if m:
+                    host, port = m.group(1), int(m.group(2))
+            elif ":" in target:
+                h_part, p_part = target.rsplit(":", 1)
+                if p_part.isdigit():
+                    host, port = h_part.strip(), int(p_part)
+            if _is_blocked_connect_target(host, port, extra_blocked_ports=extra_ports):
+                self.send_error(403, "Forbidden proxy target")
+                return
+            upstream_sock = None
+            try:
+                upstream_sock = _open_connect_tunnel(
+                    host, port, proxy_url=proxy_url, timeout=15, extra_blocked_ports=extra_ports,
+                )
+                if stop_event is not None and stop_event.is_set():
+                    try:
+                        upstream_sock.close()
+                    except Exception:
+                        pass
+                    self.send_error(503, "Passthrough stopped")
+                    return
+                self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                self.wfile.flush()
+            except Exception as e:
+                if upstream_sock is not None:
+                    try:
+                        upstream_sock.close()
+                    except Exception:
+                        pass
+                try:
+                    self.send_error(502, _safe_public_text(e, 160))
+                except Exception:
+                    pass
+                return
+            _relay_bidirectional(self.connection, upstream_sock, idle_timeout=300, stop_event=stop_event)
+
+        def _do_http_proxy(self, head=False):
+            self.close_connection = True
+            if stop_event is not None and stop_event.is_set():
+                self.send_error(503, "Passthrough stopping")
+                return
+            parsed = urlsplit(str(self.path or ""))
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("http", "https") or not parsed.hostname:
+                self.send_error(400, "Bad proxy request")
+                return
+            port = parsed.port or (443 if scheme == "https" else 80)
+            if _is_blocked_connect_target(parsed.hostname, port, extra_blocked_ports=extra_ports):
+                self.send_error(403, "Forbidden proxy target")
+                return
+            body = b""
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                try:
+                    body = _read_chunked_body(self.rfile, limit=_MAX_PASSTHROUGH_BODY)
+                except ValueError as e:
+                    code = 413 if "too_large" in str(e) else 400
+                    self.send_error(code, _safe_public_text(e, 120))
+                    return
+            else:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        cl = int(str(raw_cl).strip())
+                    except (ValueError, TypeError):
+                        self.send_error(400, "Invalid Content-Length")
+                        return
+                    if cl < 0:
+                        self.send_error(400, "Invalid Content-Length")
+                        return
+                    if cl > _MAX_PASSTHROUGH_BODY:
+                        self.send_error(413, "Body too large")
+                        return
+                    if cl > 0:
+                        body = self.rfile.read(cl)
+            req_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            conn = None
+            try:
+                if proxy_url:
+                    ps = parse_egress_proxy(proxy_url)
+                    if not ps:
+                        raise OSError("invalid_egress_proxy")
+                    conn = _pt_connect_via_proxy(
+                        ps[1][0], ps[1][1], ps[0] == "https",
+                        parsed.hostname, port, 30, scheme == "https",
+                    )
+                else:
+                    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                    conn = cls(parsed.hostname, port, timeout=30)
+                hdrs = {
+                    k: v for k, v in self.headers.items()
+                    if k.lower() not in {"proxy-connection", "connection", "keep-alive", "host", "transfer-encoding"}
+                }
+                hdrs["Host"] = parsed.netloc
+                if body:
+                    hdrs["Content-Length"] = str(len(body))
+                conn.request(self.command, req_path, body=body if body else None, headers=hdrs)
+                resp = conn.getresponse()
+                resp_body = b"" if head else resp.read(_MAX_PASSTHROUGH_BODY + 1)
+                if not head and len(resp_body) > _MAX_PASSTHROUGH_BODY:
+                    self.send_error(502, "Upstream response too large")
+                    return
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() in {"transfer-encoding", "connection", "content-length"}:
+                        continue
+                    self.send_header(k, v)
+                if not head:
+                    self.send_header("Content-Length", str(len(resp_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if not head and resp_body:
+                    self.wfile.write(resp_body)
+            except Exception as e:
+                try:
+                    self.send_error(502, _safe_public_text(e, 160))
+                except Exception:
+                    pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        do_GET = _do_http_proxy
+        do_POST = _do_http_proxy
+        do_PUT = _do_http_proxy
+        do_PATCH = _do_http_proxy
+        do_DELETE = _do_http_proxy
+        do_OPTIONS = _do_http_proxy
+
+        def do_HEAD(self):
+            self._do_http_proxy(head=True)
+
+    return ConnectPT
+
+
+def _make_connect_error_handler():
+    """5802 显式代理在 stop_mode=error 下的 503 拒连处理器（覆盖 CONNECT 与 HTTP 方法）。"""
+    payload = json.dumps(
+        {
+            "error": "shield_unavailable",
+            "block_source": "fallback",
+            "message": "Maskit 脱敏代理当前已暂停，已按 stop_mode=error 拒绝请求。",
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    class ConnectERR(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 30
+        disable_nagle_algorithm = True
+
+        def log_message(self, *a):
+            pass
+
+        def _reject(self):
+            self.close_connection = True
+            self.send_response(503, "Service Unavailable")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(payload)
+                except Exception:
+                    pass
+
+        do_CONNECT = _reject
+        do_GET = _reject
+        do_POST = _reject
+        do_PUT = _reject
+        do_PATCH = _reject
+        do_DELETE = _reject
+        do_HEAD = _reject
+        do_OPTIONS = _reject
+
+    return ConnectERR
+
+
 def _make_error_handler(upstream_name=None):
     """构造 503 占位 handler：端口有人监听，但明确告知 Shield 不可用。"""
 
@@ -2164,24 +2678,40 @@ def _make_error_handler(upstream_name=None):
 
 
 def _start_error_listener():
-    """启动 503 占位监听：每个 upstream 端口一个，保证端口始终有人应答。"""
+    """启动 503 占位监听：每个 upstream 端口（以及已启用的订阅端口 5802）各一个，保证端口始终有人应答。"""
+    with _passthrough["lock"]:
+        if _passthrough["servers"]:
+            return 0
+    # 配置读取必须在 _passthrough["lock"] 之外完成，防止与 cfg_lock 形成 AB-BA 死锁
+    cfg = load_config()
+    capture_mode = str(cfg.get("capture_mode") or "reverse").strip().lower()
     with _passthrough["lock"]:
         if _passthrough["servers"]:
             return 0
         started = 0
-        for u in (load_config().get("upstreams") or []):
-            port = int(u.get("port") or 0)
-            name = str(u.get("name") or "").strip()
-            target = str(u.get("target") or "").strip()
-            if port <= 0 or port > 65535:
-                continue
+        if capture_mode == "reverse":
+            for u in (cfg.get("upstreams") or []):
+                port = int(u.get("port") or 0)
+                name = str(u.get("name") or "").strip()
+                target = str(u.get("target") or "").strip()
+                if port <= 0 or port > 65535:
+                    continue
+                try:
+                    srv = _PassthroughHTTPServer((LISTEN_HOST, port), _make_error_handler(upstream_name=name or target))
+                    threading.Thread(target=srv.serve_forever, daemon=True).start()
+                    _passthrough["servers"][port] = srv
+                    started += 1
+                except OSError as e:
+                    _emit_log(f"[panel] 503 占位端口 {port} 启动失败: {e}")
+        if (_subscription_enabled(cfg) or capture_mode == "explicit") and PROXY_PORT not in _passthrough["servers"]:
             try:
-                srv = _PassthroughHTTPServer((LISTEN_HOST, port), _make_error_handler(upstream_name=name or target))
+                srv = _PassthroughHTTPServer(("127.0.0.1", PROXY_PORT), _make_connect_error_handler())
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
-                _passthrough["servers"][port] = srv
+                _passthrough["servers"][PROXY_PORT] = srv
                 started += 1
             except OSError as e:
-                _emit_log(f"[panel] 503 占位端口 {port} 启动失败: {e}")
+                _emit_log(f"[panel] 订阅端口 {PROXY_PORT} 503 占位启动失败: {e}")
+        _passthrough["stop_event"] = None
         _passthrough["mode"] = "error" if started else ""
         state["passthrough"] = False  # 503 占位不是透传，前端不能显示「明文直连」
         state["fallback_mode"] = "error" if started else ""
@@ -2214,31 +2744,70 @@ def _start_fallback(reason=""):
 
 
 def _start_passthrough():
-    """启动透传：为每个 upstream 端口起一个转发线程。已有则跳过。"""
+    """启动透传：为每个 upstream 端口（以及已启用的订阅端口 5802）起一个转发线程。已有则跳过。"""
     with _passthrough["lock"]:
         if _passthrough["servers"]:
             return 0
-        cfg = load_config()
-        egress = cfg.get("egress_proxy") or {}
-        egress_url = egress.get("url") if egress.get("enabled") else ""
+    # 配置读取与出口代理探活必须在 _passthrough["lock"] 之外执行（防锁序反转与持锁阻塞）
+    cfg = load_config()
+    capture_mode = str(cfg.get("capture_mode") or "reverse").strip().lower()
+    sub_enabled = _subscription_enabled(cfg)
+    egress = cfg.get("egress_proxy") or {}
+    egress_url = egress.get("url") if egress.get("enabled") else ""
+    blocked_ports = tuple(
+        int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
+        if 0 < int(u.get("port") or 0) <= 65535
+    )
+    sub_egress, sub_ok = "", True
+    if sub_enabled:
+        sub_egress, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=False)
+    elif capture_mode == "explicit":
+        sub_egress = detect_upstream()
+    with _passthrough["lock"]:
+        if _passthrough["servers"]:
+            return 0
+        stop_ev = threading.Event()
+        _passthrough["stop_event"] = stop_ev
         started = 0
-        for u in (cfg.get("upstreams") or []):
-            port = int(u.get("port") or 0)
-            target = str(u.get("target") or "").strip()
-            name = str(u.get("name") or "").strip()
-            if port <= 0 or port > 65535 or not target:
-                continue
-            use_proxy = bool(u.get("use_proxy")) and bool(egress_url)
-            proxy_url = egress_url if use_proxy else None
-            try:
-                srv = _PassthroughHTTPServer((LISTEN_HOST, port), _make_passthrough_handler(target, proxy_url=proxy_url, upstream_name=name))
-                t = threading.Thread(target=srv.serve_forever, daemon=True)
-                srv._serve_thread = t
-                t.start()
-                _passthrough["servers"][port] = srv
-                started += 1
-            except OSError as e:
-                _emit_log(f"[panel] 透传端口 {port} 启动失败: {e}")
+        if capture_mode == "reverse":
+            for u in (cfg.get("upstreams") or []):
+                port = int(u.get("port") or 0)
+                target = str(u.get("target") or "").strip()
+                name = str(u.get("name") or "").strip()
+                if port <= 0 or port > 65535 or not target:
+                    continue
+                use_proxy = bool(u.get("use_proxy")) and bool(egress_url)
+                proxy_url = egress_url if use_proxy else None
+                try:
+                    srv = _PassthroughHTTPServer((LISTEN_HOST, port), _make_passthrough_handler(target, proxy_url=proxy_url, upstream_name=name))
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    srv._serve_thread = t
+                    t.start()
+                    _passthrough["servers"][port] = srv
+                    started += 1
+                except OSError as e:
+                    _emit_log(f"[panel] 透传端口 {port} 启动失败: {e}")
+        if (sub_enabled or capture_mode == "explicit") and PROXY_PORT not in _passthrough["servers"]:
+            proxy_for_connect = sub_egress or None
+            if sub_enabled and not sub_ok:
+                _emit_log(f"[panel] 订阅透传出口代理不可用（{_safe_target(sub_egress) or 'custom'}），跳过启动 5802 透传")
+            else:
+                try:
+                    srv = _PassthroughHTTPServer(
+                        ("127.0.0.1", PROXY_PORT),
+                        _make_connect_passthrough_handler(
+                            proxy_url=proxy_for_connect, stop_event=stop_ev, blocked_ports=blocked_ports,
+                        ),
+                    )
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    srv._serve_thread = t
+                    t.start()
+                    _passthrough["servers"][PROXY_PORT] = srv
+                    started += 1
+                except OSError as e:
+                    _emit_log(f"[panel] 订阅透传端口 {PROXY_PORT} 启动失败: {e}")
+        if not started:
+            _passthrough["stop_event"] = None
         state["passthrough"] = bool(_passthrough["servers"])
         _passthrough["mode"] = "passthrough" if started else ""
         state["fallback_mode"] = "passthrough" if started else ""
@@ -2248,14 +2817,18 @@ def _start_passthrough():
 
 
 def _stop_passthrough():
-    """停止全部兜底监听（透传或 503 占位），启动 mitmdump 前必须让出端口。
+    """停止全部兜底监听（透传或 503 占位），启动 mitmdump 前或退出时必须让出端口。
 
-    先 shutdown() 让 serve_forever 循环退出（阻塞 ≤ poll_interval，默认 0.5s），
-    再 server_close() 关 socket。
-    注意：在后台线程中以有界超时执行 srv.shutdown()，若服务从未在独立线程运行
-    （如单元测试 Mock 环境），避免直接调 shutdown() 触发 Python socketserver 标准库无界死锁。
+    先置 stop_event 通知所有在途 CONNECT 握手与双向转发退出，再 shutdown() 并关闭监听与隧道 socket。
     """
     with _passthrough["lock"]:
+        ev = _passthrough.get("stop_event")
+        _passthrough["stop_event"] = None
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
         for srv in _passthrough["servers"].values():
             try:
                 t = threading.Thread(target=srv.shutdown, daemon=True)
@@ -2263,6 +2836,17 @@ def _stop_passthrough():
                 t.join(timeout=1.0)
             except Exception:
                 pass
+        for tsock in list(_passthrough.get("tunnels") or ()):
+            try:
+                tsock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                tsock.close()
+            except Exception:
+                pass
+        if isinstance(_passthrough.get("tunnels"), set):
+            _passthrough["tunnels"].clear()
         for srv in _passthrough["servers"].values():
             try:
                 srv.server_close()
@@ -2297,6 +2881,154 @@ def upstream_available(upstream):
         return False
 
 
+_egress_probe_cache = {"lock": threading.Lock(), "data": {}}
+
+
+def _subscription_enabled(cfg=None):
+    c = load_config() if cfg is None else (cfg or {})
+    sub = c.get("subscription_proxy")
+    return bool(isinstance(sub, dict) and is_true(sub.get("enabled")))
+
+
+def _enabled_subscription_profile_ids(cfg=None):
+    c = load_config() if cfg is None else (cfg or {})
+    sub = normalize_subscription_proxy_config(c.get("subscription_proxy"))
+    if not sub.get("enabled"):
+        return set()
+    return {
+        pid for pid, p in (sub.get("profiles") or {}).items()
+        if isinstance(p, dict) and p.get("enabled")
+    }
+
+
+def _points_to_self_proxy(url, cfg=None):
+    """校验出口代理地址是否指向 Maskit 自身监听端口（防自环死锁）。"""
+    text = str(url or "").strip()
+    if not text:
+        return False
+    if _value_points_to_shield(text):
+        return True
+    spec = parse_egress_proxy(text)
+    if not spec:
+        return False
+    host = str(spec[1][0] or "").strip().strip("[]").lower().rstrip(".")
+    port = int(spec[1][1])
+    if host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"} and not host.startswith("127."):
+        return False
+    if port in {int(PROXY_PORT), int(SUBSCRIPTION_PORT), int(PANEL_PORT)}:
+        return True
+    c = load_config() if cfg is None else (cfg if isinstance(cfg, dict) else {})
+    for u in (c.get("upstreams") or []):
+        try:
+            if int(u.get("port") or 0) == port:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _probe_tcp_reachable(host, port, timeout=0.35, fresh=False):
+    """带 5s TTL 缓存的真实 TCP 端口探活（支持回环与非回环代理主机）。"""
+    key = (str(host or "").strip().lower(), int(port or 0))
+    if not key[0] or key[1] <= 0 or key[1] > 65535:
+        return False
+    now = time.monotonic()
+    if not fresh:
+        with _egress_probe_cache["lock"]:
+            rec = _egress_probe_cache["data"].get(key)
+            if rec and (now - rec[0]) < 5.0:
+                return bool(rec[1])
+    ok = False
+    try:
+        with socket.create_connection((key[0], key[1]), timeout=timeout):
+            ok = True
+    except Exception:
+        ok = False
+    with _egress_probe_cache["lock"]:
+        _egress_probe_cache["data"][key] = (now, ok)
+    return ok
+
+
+def _detect_wininet_proxy(cfg=None):
+    """读取 Windows 当前用户 WinINET 系统代理并清洗自指向（只读，不写入注册表）。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        en_ok, enabled, _ = _read_system_proxy_value("ProxyEnable")
+        srv_ok, server, _ = _read_system_proxy_value("ProxyServer")
+        if not (en_ok and enabled and srv_ok and server):
+            return ""
+        raw = str(server).strip()
+        cand = ""
+        for part in raw.split(";"):
+            p = part.strip()
+            if p.lower().startswith("https="):
+                cand = "http://" + p[6:].strip().removeprefix("http://").removeprefix("https://")
+                break
+        if not cand:
+            cand = parse_system_proxy(raw)
+        spec = parse_egress_proxy(cand)
+        if not spec:
+            return ""
+        norm = egress_proxy_url(spec) or ""
+        if not norm or _points_to_self_proxy(norm, cfg):
+            return ""
+        return norm
+    except Exception:
+        return ""
+
+
+def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
+    """解析官方订阅端口（5802）出口上游代理，返回 `(url, source, reachable)`。
+
+    不改变 `detect_upstream()` 对外部环境的既有契约，专供订阅通道使用。
+    """
+    c = load_config() if cfg is None else (cfg or {})
+    sub = normalize_subscription_proxy_config(c.get("subscription_proxy"))
+    mode = sub.get("egress_mode") or "auto"
+    if mode == "direct":
+        return "", "direct", True
+    if mode == "custom":
+        raw_url = str(sub.get("egress_url") or "").strip()
+        spec = parse_egress_proxy(raw_url)
+        if not spec:
+            return "", "custom", False
+        norm = egress_proxy_url(spec) or ""
+        if not norm or _points_to_self_proxy(norm, c):
+            return "", "custom", False
+        ok = _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh) if probe else True
+        return norm, "custom", ok
+    global_eg = c.get("egress_proxy") or {}
+    if isinstance(global_eg, dict) and global_eg.get("enabled") and global_eg.get("url"):
+        spec = parse_egress_proxy(global_eg.get("url"))
+        norm = egress_proxy_url(spec) if spec else ""
+        if spec and norm and not _points_to_self_proxy(norm, c):
+            if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
+                return norm, "config_egress", True
+    env_up = detect_upstream()
+    if env_up and not _points_to_self_proxy(env_up, c):
+        spec = parse_egress_proxy(env_up)
+        norm = egress_proxy_url(spec) if spec else ""
+        if spec and norm:
+            if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
+                return norm, "env_upstream", True
+    win_up = _detect_wininet_proxy(c)
+    if win_up and not _points_to_self_proxy(win_up, c):
+        spec = parse_egress_proxy(win_up)
+        norm = egress_proxy_url(spec) if spec else ""
+        if spec and norm:
+            if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
+                return norm, "system_proxy", True
+    return "", "direct", True
+
+
+def _subscription_restart_signature(cfg):
+    """计算影响 mitmdump 启动参数的订阅通道签名（配置热重载改不到 --mode 参数）。"""
+    sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
+    eg_url, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
+    return (bool(sub.get("enabled")), sub.get("egress_mode"), eg_url)
+
+
 def parse_system_proxy(server):
     server = str(server or "").strip()
     if not server:
@@ -2327,7 +3059,8 @@ def _port_listen(port):
 # netstat 子进程实测中位数 ~54ms，常驻面板时持续消耗 CPU/句柄。
 # 缓存「最近一次 netstat 解析出的全部监听端口 → PID 集合」，
 # 调用方按各自 wanted 过滤后返回，端口集合不同也能复用同一份快照。
-_netstat_cache = {"ts": 0.0, "data": {}}
+_netstat_cache = {"ts": 0.0, "data": {}, "full": False, "covered": set()}
+_netstat_cache_lock = threading.Lock()
 
 
 def _posix_listening_port_pids(wanted):
@@ -2484,10 +3217,17 @@ def _listening_port_pids(ports, fresh=False):
     if not wanted:
         return {}
     now = time.time()
-    if not fresh and now - _netstat_cache["ts"] < 3.0 and _netstat_cache["data"]:
-        cached = _netstat_cache["data"]
-        return {port: pids for port, pids in cached.items() if port in wanted}
+    if not fresh:
+        with _netstat_cache_lock:
+            ts_cur = float(_netstat_cache.get("ts") or 0.0)
+            if ts_cur > 0.0 and (now - ts_cur) < 3.0:
+                is_full = bool(_netstat_cache.get("full"))
+                covered = _netstat_cache.get("covered") or set()
+                if is_full or wanted.issubset(covered):
+                    cached = _netstat_cache.get("data") or {}
+                    return {port: set(pids) for port, pids in cached.items() if port in wanted}
     found = {}
+    full_snapshot = False
     if sys.platform != "win32":
         found = _posix_listening_port_pids(wanted)
     else:
@@ -2495,7 +3235,8 @@ def _listening_port_pids(ports, fresh=False):
             _rc, out = _run_console(["netstat", "-ano", "-p", "tcp"], timeout=min(_CMD_TIMEOUT, 5))
         except Exception:
             out = ""
-        if out:
+        if out and out.strip():
+            full_snapshot = True
             for line in out.splitlines():
                 if "LISTENING" not in line.upper() and "LISTEN" not in line.upper():
                     continue
@@ -2507,8 +3248,7 @@ def _listening_port_pids(ports, fresh=False):
                     pid = int(parts[-1])
                 except Exception:
                     continue
-                if port in wanted:
-                    found.setdefault(port, set()).add(pid)
+                found.setdefault(port, set()).add(pid)
     # 端口表取不到时（Windows 的 netstat 被安全软件/组策略拦截、连接数大导致 5s
     # 超时，或精简镜像缺 ss/lsof），连接探测只补充端口存在性，不伪造 PID
     # （PID 1 可能被误杀）。**必须全平台生效**：Windows 曾只在 netstat 分支取 PID
@@ -2525,9 +3265,23 @@ def _listening_port_pids(ports, fresh=False):
                     found[p] = set()
         except Exception:
             pass
-    _netstat_cache["ts"] = now
-    _netstat_cache["data"] = found
-    return {port: pids for port, pids in found.items() if port in wanted}
+    with _netstat_cache_lock:
+        old_ts = float(_netstat_cache.get("ts") or 0.0)
+        if full_snapshot or fresh or old_ts <= 0.0 or (now - old_ts) >= 3.0:
+            _netstat_cache["ts"] = now
+            _netstat_cache["data"] = {p: set(pids) for p, pids in found.items()}
+            _netstat_cache["full"] = full_snapshot
+            _netstat_cache["covered"] = set(wanted)
+        else:
+            merged = dict(_netstat_cache.get("data") or {})
+            for p in wanted:
+                if p in found:
+                    merged[p] = set(found[p])
+                else:
+                    merged.pop(p, None)
+            _netstat_cache["data"] = merged
+            _netstat_cache["covered"] = set(_netstat_cache.get("covered") or set()) | wanted
+    return {port: set(pids) for port, pids in found.items() if port in wanted}
 
 
 def _expected_listen_ports(cfg=None, capture_mode=None):
@@ -2543,10 +3297,13 @@ def _expected_listen_ports(cfg=None, capture_mode=None):
         cfg = load_config() if cfg is None else cfg
         mode = capture_mode or cfg.get("capture_mode", "reverse")
         if mode == "reverse":
-            return sorted({
+            ports = {
                 int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
                 if 0 < int(u.get("port") or 0) <= 65535
-            })
+            }
+            if _subscription_enabled(cfg):
+                ports.add(PROXY_PORT)
+            return sorted(ports)
         return [PROXY_PORT]
     except Exception:
         return [PROXY_PORT]
@@ -2687,8 +3444,10 @@ def _read_process_cmdline(pid):
 
 def _value_points_to_shield(value):
     text = str(value or "").lower()
+    ports = {str(PROXY_PORT), str(SUBSCRIPTION_PORT)}
+    ports_rx = "|".join(re.escape(p) for p in sorted(ports))
     return re.search(
-        rf"(?:127\.0\.0\.1|localhost|\[::1\]|::1):{PROXY_PORT}(?=$|[;/,\s])",
+        rf"(?:127\.0\.0\.1|localhost|\[::1\]|::1):(?:{ports_rx})(?=$|[;/,\s])",
         text,
     ) is not None
 
@@ -2728,7 +3487,7 @@ def health_check():
         issues.append("system_proxy_points_to_shield_without_proxy")
     if env_hits and not tracked_pid:
         issues.append("user_env_points_to_shield_without_proxy")
-    if port_5802 and not tracked_pid:
+    if port_5802 and not tracked_pid and not _fallback_holds_port(PROXY_PORT):
         issues.append("untracked_5802_listener")
     if capture_mode != "reverse" and not CA_CERT.exists():
         issues.append("ca_cert_missing")
@@ -2795,11 +3554,15 @@ def health_check():
         # 端口状态一次 netstat 快照。逐端口 _port_listen 是 0.3s 超时 × N 个 upstream
         # （9 个 ≈ 2.7s 阻塞），且裸 TCP 连接会刷爆 mitmdump 日志、掩盖崩溃现场。
         _ups = cfg.get("upstreams") or []
+        sub_on = _subscription_enabled(cfg)
+        query_ports = {
+            int(u.get("port") or 0) for u in _ups if 0 < int(u.get("port") or 0) <= 65535
+        }
+        if sub_on:
+            query_ports.add(PROXY_PORT)
         # 健康检查是用户主动触发（且 recover_network 末尾复查），结论要用来决定
         # 是否重启/修复，必须实时快照，不能吃 3s 缓存。
-        _live = _listening_port_pids({
-            int(u.get("port") or 0) for u in _ups if 0 < int(u.get("port") or 0) <= 65535
-        }, fresh=True)
+        _live = _listening_port_pids(query_ports, fresh=True)
         for u in _ups:
             port = int(u.get("port") or 0)
             listening = bool(port and port in _live)
@@ -2827,6 +3590,27 @@ def health_check():
                     "detail": "监听中" if listening else ("未启动" if not tracked_pid else "未监听"),
                     "fixable": bool(tracked_pid and not listening),
                     "fix_action": "restart" if tracked_pid and not listening else None,
+                })
+        if sub_on:
+            sub_listening = PROXY_PORT in _live
+            if tracked_pid and not sub_listening:
+                port_issues.append(f"subscription_port_down:{PROXY_PORT}")
+                checks.append({
+                    "id": f"port_{PROXY_PORT}",
+                    "label": f"订阅通道端口 {PROXY_PORT}",
+                    "ok": False,
+                    "detail": "应监听但未监听，建议重启代理",
+                    "fixable": True,
+                    "fix_action": "restart",
+                })
+            else:
+                checks.append({
+                    "id": f"port_{PROXY_PORT}",
+                    "label": f"订阅通道端口 {PROXY_PORT}",
+                    "ok": (not tracked_pid) or sub_listening,
+                    "detail": "监听中" if sub_listening else ("未启动" if not tracked_pid else "未监听"),
+                    "fixable": bool(tracked_pid and not sub_listening),
+                    "fix_action": "restart" if tracked_pid and not sub_listening else None,
                 })
 
     # 去重 issues 但保持顺序
@@ -2935,6 +3719,28 @@ def _mitmdump_argv0():
     return ["mitmdump"]
 
 
+def _sanitized_proxy_env(base_env):
+    """剥离指向 Maskit 自身端口的代理变量并注入环回 NO_PROXY，防止 mitmdump 自环死锁。
+
+    frozen 打包分支与源码分支共用同一份清洗逻辑。
+    """
+    env = dict(base_env)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        val = env.get(k)
+        if val and (_value_points_to_shield(val) or _points_to_self_proxy(val)):
+            env.pop(k, None)
+    required_bypass = ("127.0.0.1", "localhost", "::1")
+    for nk in ("NO_PROXY", "no_proxy"):
+        existing = [x.strip() for x in str(env.get(nk) or "").split(",") if x.strip()]
+        low = {x.lower() for x in existing}
+        for item in required_bypass:
+            if item.lower() not in low:
+                existing.append(item)
+                low.add(item.lower())
+        env[nk] = ",".join(existing)
+    return env
+
+
 def _child_env_for_mitmdump():
     """构造 mitmdump 子进程环境。
 
@@ -2949,27 +3755,15 @@ def _child_env_for_mitmdump():
     让 mitmdump 用它自己那套解释器与 DLL。PYTHONPATH 仍需指向 _BUNDLE_ROOT，
     transparent.py 要从那里 import shield_defaults / event_store。
     """
-    # 打包态已改成用引擎自身跑 mitmdump（见 _mitmdump_argv0），子进程要的正是
-    # bundle 里那套解释器与 DLL——这时绝不能再剔除 bundle 目录，剔了就找不到运行时。
-    # 下面那套清理只对源码态的外部 mitmdump.exe 有意义（它自带解释器，
-    # 混进我们打包的 pythonXYZ.dll 会在 import _socket 时直接炸）。
+    base_clean = _sanitized_proxy_env(os.environ)
     if getattr(sys, "frozen", False):
         return {
-            **os.environ,
+            **base_clean,
             "PYTHONUNBUFFERED": "1",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
             "LLM_SHIELD_DATA_DIR": str(DATA_ROOT),
-            # OCR 组件清单地址必须透传给引擎子进程（2026-11-02 修）。
-            #
-            # 背景：`MASKIT_OCR_MANIFEST_URL` 的默认值是**面板层**注入的
-            # （见 `OCR_MANIFEST_DEFAULT_URL` 那段），而下载/校验/自检全部发生在
-            # 引擎进程（`ocr_runtime` 在 transparent 的导入闭包里）。
-            # 子进程环境是这里手工拼的，不写这行就**不继承**——实测引擎侧
-            # `status()` 报 `manifest_url: false`，用户点「安装 OCR 组件」
-            # 只会拿到 `manifest_missing`（发版后「装了但用不了」的真因）。
-            # 用户自己设过该变量时以用户值为准（`**os.environ` 已先展开）。
-            "MASKIT_OCR_MANIFEST_URL": os.environ.get(
+            "MASKIT_OCR_MANIFEST_URL": base_clean.get(
                 "MASKIT_OCR_MANIFEST_URL") or OCR_MANIFEST_DEFAULT_URL,
         }
     bundle_dirs = set()
@@ -2977,23 +3771,20 @@ def _child_env_for_mitmdump():
         if d:
             bundle_dirs.add(str(Path(d)).rstrip("\\/").lower())
     clean_path = os.pathsep.join(
-        seg for seg in (os.environ.get("PATH") or "").split(os.pathsep)
+        seg for seg in (base_clean.get("PATH") or "").split(os.pathsep)
         if seg.strip() and seg.strip().rstrip("\\/").lower() not in bundle_dirs
     )
     env = {
-        **os.environ,
+        **base_clean,
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "LLM_SHIELD_DATA_DIR": str(DATA_ROOT),
-        # 与打包态分支同口径（见上面那段注释）：清单地址是面板层注入的，
-        # 子进程环境手工拼装，不透传就丢。
-        "MASKIT_OCR_MANIFEST_URL": os.environ.get(
+        "MASKIT_OCR_MANIFEST_URL": base_clean.get(
             "MASKIT_OCR_MANIFEST_URL") or OCR_MANIFEST_DEFAULT_URL,
-        "PYTHONPATH": str(_BUNDLE_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        "PYTHONPATH": str(_BUNDLE_ROOT) + os.pathsep + base_clean.get("PYTHONPATH", ""),
         "PATH": clean_path,
     }
-    # 这些是 PyInstaller 注入的运行时私有变量，传给子进程会让它误判自己也在 bundle 内
     for k in ("_MEIPASS", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE",
               "_PYI_PARENT_PROCESS_LEVEL", "PYTHONHOME"):
         env.pop(k, None)
@@ -3087,26 +3878,35 @@ def _start_proxy_locked():
     state["last_error"] = ""
     cfg = load_config()
     capture_mode = cfg.get("capture_mode", "reverse")
+    sub_enabled = _subscription_enabled(cfg)
+    sub_cfg = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
     if capture_mode == "local" and not is_admin():
         return False, "本机透明捕获需要管理员权限，请以管理员身份重新启动 Maskit（或右键 → 以管理员身份运行）"
-    if capture_mode == "explicit" and _port_listen(PROXY_PORT):
-        return False, f"本地代理端口 {PROXY_PORT} 已被占用"
     if capture_mode != "reverse":
         domains = enabled_domains(cfg)
-        if not domains:
+        sub_hosts = subscription_mitm_hosts(cfg.get("subscription_proxy")) if sub_enabled else []
+        if not domains and not sub_hosts:
             return False, "未配置启用的目标域名"
     use_h2 = "true" if cfg.get("http2", False) else "false"
     up = detect_upstream() if capture_mode == "explicit" else ""
+    sub_up = ""
+    sub_egress_mode = sub_cfg.get("egress_mode") or "auto"
+    if capture_mode == "explicit" and sub_enabled:
+        if sub_egress_mode == "direct":
+            up = ""
+        elif sub_egress_mode == "custom":
+            sub_up_resolved, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            if not sub_up_resolved or not sub_ok:
+                _start_fallback("自定义订阅出口代理不可达")
+                return False, f"自定义订阅出口代理不可达: {_safe_target(sub_up_resolved or sub_cfg.get('egress_url') or '')}"
+            up = sub_up_resolved
+        elif not up:
+            sub_up_resolved, _src, _sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            up = sub_up_resolved
     args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py")]
     if capture_mode == "local":
         args += ["--mode", "local"]
-        # local 模式不用 --allow-hosts：WinDivert 已拦截被捕获进程的所有流量，
-        # --allow-hosts 会让非目标域名在 passthrough 重建连接时出现状态错位（issue #8270/#7023），
-        # 改由 transparent.py 的 is_target() 在应用层过滤。
     elif capture_mode == "reverse":
-        # 反向代理多端口模式：每个 upstream 一个本地端口（18700-18799 冷门段）。
-        # 客户端 base_url 指向 http://127.0.0.1:<port>，无需装 CA，无需 header。
-        # mitmproxy 单进程多 listen 端口：--mode regular@port 重复传入。
         ups = cfg.get("upstreams") or []
         if not ups:
             return False, "未配置反向代理 upstream"
@@ -3115,11 +3915,11 @@ def _start_proxy_locked():
             int(u.get("port") or 0) for u in ups
             if 0 < int(u.get("port") or 0) <= 65535
         }
-        # 透传让位必须在端口占用检查之前：透传是面板自身进程监听的，
-        # _free_upstream_ports 只杀 mitmdump（排除自身 PID），不先停透传
-        # 端口永远"被占用"，启动必然失败（曾出现：停止代理后再启动报端口占用）。
+        if sub_enabled:
+            if PROXY_PORT in configured_ports:
+                return False, f"upstream 不能使用订阅代理保留端口 {PROXY_PORT}"
+            configured_ports.add(PROXY_PORT)
         _stop_passthrough()
-        # fresh=True：透传刚让出端口，必须实时快照，否则读到旧缓存误判占用
         if _listening_port_pids(configured_ports, fresh=True):
             _free_upstream_ports()
             time.sleep(0.3)
@@ -3136,8 +3936,22 @@ def _start_proxy_locked():
                 return False, f"upstream {u.get('name')} 端口重复: {p}"
             used_ports.add(p)
             args += ["--mode", f"regular@{listen_h}:{p}"]
+        if sub_enabled:
+            sub_up, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            if sub_egress_mode == "custom" and (not sub_up or not sub_ok):
+                _start_fallback("自定义订阅出口代理不可达")
+                return False, f"自定义订阅出口代理不可达: {_safe_target(sub_up or sub_cfg.get('egress_url') or '')}"
+            sub_mode = f"upstream:{sub_up}@127.0.0.1:{PROXY_PORT}" if sub_up else f"regular@127.0.0.1:{PROXY_PORT}"
+            args += ["--mode", sub_mode]
     else:  # explicit
-        listen_h = LISTEN_HOST
+        _stop_passthrough()
+        if _listening_port_pids({PROXY_PORT}, fresh=True):
+            _free_upstream_ports()
+            time.sleep(0.3)
+        if _port_listen(PROXY_PORT):
+            _start_fallback("端口被占用")
+            return False, f"本地代理端口 {PROXY_PORT} 已被占用"
+        listen_h = "127.0.0.1" if sub_enabled else LISTEN_HOST
         args += [
             "--listen-host", listen_h,
             "-p", str(PROXY_PORT),
@@ -3149,8 +3963,7 @@ def _start_proxy_locked():
         "--set", "connection_strategy=lazy",
         "--set", f"http2={use_h2}",
     ]
-    # --allow-hosts 只在 explicit 模式限制 MITM 范围；reverse 由 addon 路由，local 不用。
-    if capture_mode == "explicit":
+    if capture_mode == "explicit" and not sub_enabled:
         allow_hosts = _build_allow_hosts(enabled_domains(cfg))
         if allow_hosts:
             args += ["--allow-hosts", allow_hosts]
@@ -3242,6 +4055,14 @@ def _start_proxy_locked():
     state["proxy_pid"] = p.pid
     state["upstream"] = up
     state["capture_mode"] = capture_mode
+    state["subscription_enabled"] = bool(sub_enabled)
+    state["subscription_egress_mode"] = sub_egress_mode
+    state["subscription_egress"] = sub_up if capture_mode == "reverse" else up
+    state["subscription_egress_cfg_snapshot"] = {
+        "egress_proxy": copy.deepcopy(cfg.get("egress_proxy") or {}),
+        "subscription_proxy": copy.deepcopy(sub_cfg),
+        "upstreams": copy.deepcopy(cfg.get("upstreams") or []),
+    }
     state["started_at"] = time.time()
     state["last_restart_ok_ts"] = time.time()  # watchdog 用：稳定运行 60s 后重置连续崩溃计数
     # 手动/自动启动成功都清失败告警；auto_recovered_at 由 watchdog/
@@ -3253,9 +4074,13 @@ def _start_proxy_locked():
     if capture_mode == "local":
         _emit_log(f"[panel] 启动本机透明捕获 pid={p.pid} mode=local")
     elif capture_mode == "reverse":
-        _emit_log(f"[panel] 启动反向代理 pid={p.pid} listen={LISTEN_HOST} upstreams={len(cfg.get('upstreams') or [])}")
+        _emit_log(
+            f"[panel] 启动反向代理 pid={p.pid} listen={LISTEN_HOST} upstreams={len(cfg.get('upstreams') or [])}"
+            + (f" subscription=127.0.0.1:{PROXY_PORT} egress={_safe_target(sub_up) if sub_up else 'direct'}"
+               if sub_enabled else "")
+        )
     else:
-        _emit_log(f"[panel] 启动显式代理 pid={p.pid} listen={LISTEN_HOST}:{PROXY_PORT} upstream={_safe_target(up) if up else 'direct'}")
+        _emit_log(f"[panel] 启动显式代理 pid={p.pid} listen={listen_h}:{PROXY_PORT} upstream={_safe_target(up) if up else 'direct'}")
     return True, None
 
 
@@ -3516,6 +4341,10 @@ def _stop_proxy_locked(skip_fallback=False):
         PID_FILE.unlink(missing_ok=True)
     except Exception as e:
         _emit_log(f"[panel] 删除 PID 文件失败(忽略): {e}")
+    if skip_fallback:
+        # 退出流程必须立即停止任何已在运行的透传/503 兜底（包括 5802 CONNECT 隧道），
+        # 确保软件退出后 5802 严格 fail-closed 停止监听。
+        _stop_passthrough()
     # 2) 若端口仍被占，强制清残留（一次 netstat 快照，避免逐端口 0.3s 探测）
     still = []
     try:
@@ -3579,6 +4408,7 @@ def _watchdog(generation=None):
     """
     if generation is None:
         generation = state.get("generation", 0)
+    sub_egress_mismatch_streak = 0
     while not state.get("stop_requested"):
         time.sleep(5)
         if generation != state.get("generation"):
@@ -3691,16 +4521,57 @@ def _watchdog(generation=None):
             return  # start_proxy 已拉起新的 watchdog 线程
         # 稳定运行：连续崩溃计数靠 last_restart_ok_ts>60s 自动清零（见上方崩溃分支），
         # 这里不再维护局部 restarts（曾有无意义的局部变量 restarts=0，已删）
-        if state.get("capture_mode") not in {"explicit"}:
-            continue
-        desired_upstream = detect_upstream()
-        current_upstream = state.get("upstream", "")
-        if desired_upstream != current_upstream:
-            _emit_log(
-                f"[panel] 检测到上游代理变化：{current_upstream or 'direct'} -> {desired_upstream or 'direct'}，重启本地代理"
-            )
-            _restart_proxy_locked("上游代理变化")
-            return
+        cm = state.get("capture_mode")
+        if cm == "explicit":
+            if state.get("subscription_enabled"):
+                if state.get("subscription_egress_mode", "auto") == "auto":
+                    desired_upstream = detect_upstream()
+                    if not desired_upstream:
+                        snap = state.get("subscription_egress_cfg_snapshot")
+                        cfg_arg = snap if isinstance(snap, dict) and snap else {}
+                        desired_upstream, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=False)
+                    current_upstream = state.get("upstream", "")
+                    if desired_upstream != current_upstream:
+                        sub_egress_mismatch_streak += 1
+                        if sub_egress_mismatch_streak < _PORT_DOWN_RESTART_ROUNDS:
+                            continue
+                        sub_egress_mismatch_streak = 0
+                        _emit_log(
+                            f"[panel] 检测到上游代理变化：{current_upstream or 'direct'} -> {desired_upstream or 'direct'}，重启本地代理"
+                        )
+                        _restart_proxy_locked("上游代理变化")
+                        return
+                    sub_egress_mismatch_streak = 0
+                else:
+                    sub_egress_mismatch_streak = 0
+            else:
+                sub_egress_mismatch_streak = 0
+                desired_upstream = detect_upstream()
+                current_upstream = state.get("upstream", "")
+                if desired_upstream != current_upstream:
+                    _emit_log(
+                        f"[panel] 检测到上游代理变化：{current_upstream or 'direct'} -> {desired_upstream or 'direct'}，重启本地代理"
+                    )
+                    _restart_proxy_locked("上游代理变化")
+                    return
+        elif cm == "reverse" and state.get("subscription_enabled") and state.get("subscription_egress_mode") == "auto":
+            snap = state.get("subscription_egress_cfg_snapshot")
+            cfg_arg = snap if isinstance(snap, dict) and snap else {}
+            desired_sub, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=False)
+            current_sub = state.get("subscription_egress", "")
+            if desired_sub != current_sub:
+                sub_egress_mismatch_streak += 1
+                if sub_egress_mismatch_streak < _PORT_DOWN_RESTART_ROUNDS:
+                    continue
+                sub_egress_mismatch_streak = 0
+                _emit_log(
+                    f"[panel] 检测到订阅出口代理变化：{current_sub or 'direct'} -> {desired_sub or 'direct'}，重启混合代理"
+                )
+                _restart_proxy_locked("订阅出口代理变化")
+                return
+            sub_egress_mismatch_streak = 0
+        else:
+            sub_egress_mismatch_streak = 0
 
 
 def _sleep_interruptible(seconds, generation):
@@ -3780,13 +4651,11 @@ def _schedule_restart_for_ports(reason):
             with _RESTART_PENDING["lock"]:
                 _RESTART_PENDING["timer"] = None
                 why = _RESTART_PENDING["reason"] or "upstream 端口变化"
+            # 不在此持有 cfg_lock：stop_proxy/start_proxy 内部以统一锁序 `lock -> cfg_lock`
+            # 安全读取最新配置，持 cfg_lock 调重启会与 watchdog/控制面形成 AB-BA 死锁。
             try:
-                cfg_lock.acquire(timeout=5)
-                try:
-                    _emit_log(f"[panel] {why}（已合并短时间内的多次变更），重启代理")
-                    _restart_proxy_locked(why)
-                finally:
-                    cfg_lock.release()
+                _emit_log(f"[panel] {why}（已合并短时间内的多次变更），重启代理")
+                _restart_proxy_locked(why)
             except Exception as e:
                 _emit_log(f"[panel] 合并重启失败: {_safe_public_text(e, 200)}")
 
@@ -4112,6 +4981,8 @@ def default_config():
         # 内置危害命令作为**可读可改的默认值**随包分发，用户可在界面新增/修改/
         # 停用/删除（删除不复活，见 _normalize_command_block 的种子语义）。
         "command_block": copy.deepcopy(DEFAULT_COMMAND_BLOCK),
+        # 官方订阅显式通道（5802 独立端口，默认关闭，开启后与反代并行）
+        "subscription_proxy": copy.deepcopy(DEFAULT_SUBSCRIPTION_PROXY),
         # 文件脱敏工作台（file-workbench-kernel，G752）：合法键真相源，缺键会让
         # /api/config 更新被 _config_patch_node 当未知键拒绝。默认值与规约一致。
         "files_enabled": True,
@@ -4794,6 +5665,29 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
     if ext_enabled and not ext_token:
         ext_token = secrets.token_urlsafe(24)
 
+    sub_norm = normalize_subscription_proxy_config(raw.get("subscription_proxy"))
+    sub_raw = raw.get("subscription_proxy") if isinstance(raw.get("subscription_proxy"), dict) else {}
+    sub_egress_url = str(sub_norm.get("egress_url") or "").strip()
+    if sub_egress_url and (parse_egress_proxy(sub_egress_url) is None or _points_to_self_proxy(sub_egress_url, {"upstreams": ups})):
+        warn.append(
+            f"订阅出口代理地址「{sub_egress_url[:40]}」无效或指向本机代理端口，已清空"
+        )
+        sub_norm["egress_url"] = ""
+        sub_egress_url = ""
+    if sub_norm.get("egress_mode") == "custom" and not sub_egress_url:
+        if sub_raw.get("egress_mode") == "custom":
+            warn.append("订阅出口代理模式为自定义但未填有效地址，已回退为自动识别")
+        sub_norm["egress_mode"] = "auto"
+    raw_prof_map = sub_raw.get("profiles") if isinstance(sub_raw.get("profiles"), dict) else {}
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        p_norm = (sub_norm.get("profiles") or {}).get(pid) or {"enabled": True, "mitm_hosts": []}
+        ov = raw_prof_map.get(pid) if isinstance(raw_prof_map.get(pid), dict) else {}
+        if "mitm_hosts" in ov and isinstance(ov.get("mitm_hosts"), list):
+            p_norm["mitm_hosts"] = _uniq([_clean_domain(x) for x in ov["mitm_hosts"] if _clean_domain(x)])[:MAX_ITEMS]
+        else:
+            p_norm["mitm_hosts"] = list(meta.get("mitm_hosts") or [])
+        sub_norm["profiles"][pid] = p_norm
+
     return {
         "capture_mode": capture_mode,
         "target_domains": domains,
@@ -4873,6 +5767,7 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         "meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
         "audit": _normalize_audit(raw.get("audit")),
         "command_block": _normalize_command_block(raw.get("command_block"), warn),
+        "subscription_proxy": sub_norm,
         # 文件脱敏工作台（G752）：扁平键归一，默认值与 default_config / 规约一致。
         "files_enabled": bool(raw.get("files_enabled", True)),
         "files_max_size_mb": _files_int(raw.get("files_max_size_mb"), 1024, 1, 10240),
@@ -5495,6 +6390,22 @@ def api_get_config():
     })
 
 
+def _refresh_fallback_if_paused(reason, changed):
+    """暂停态或兜底态下若监听端口/订阅出口/stop_mode 变化，持 lock 安全重建兜底监听。"""
+    if not changed:
+        return False
+    with lock:
+        if shutdown_done or state.get("proxy_starting") or state.get("proxy_stopping"):
+            return False
+        if proc["p"] and proc["p"].poll() is None:
+            return False
+        if not (_passthrough.get("servers") or state.get("stop_requested")):
+            return False
+        _stop_passthrough()
+        _start_fallback(reason)
+        return True
+
+
 @app.post("/api/config")
 def api_set_config():
     warnings = []
@@ -5513,9 +6424,14 @@ def api_set_config():
         # 域名/禁用域名变化后不重启就永远不生效（transparent 热重载只更新路由变量，
         # mitmproxy 的 MITM 范围仍按旧白名单走，新域名流量静默不脱敏）。
         try:
-            allow_before = _build_allow_hosts(enabled_domains(load_config()))
+            cfg_before = load_config()
+            allow_before = _build_allow_hosts(enabled_domains(cfg_before))
+            sub_sig_before = _subscription_restart_signature(cfg_before)
+            stop_mode_before = str(cfg_before.get("stop_mode") or "passthrough")
         except Exception:
             allow_before = None
+            sub_sig_before = None
+            stop_mode_before = None
         # 整个「读当前配置 → 合并字段 → 校验写盘 → 同步内存」必须在 cfg_lock 临界区内原子完成！
         # 避免并发请求各自拿到旧快照后互相覆盖（实测两个并发 POST 各改一字段会丢掉一个更新）。
         with cfg_lock:
@@ -5542,16 +6458,26 @@ def api_set_config():
     restarted = False
     try:
         ports_after = set(_expected_listen_ports(cfg))
+        sub_sig_after = _subscription_restart_signature(cfg)
+        stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
+        ports_or_sub_changed = (
+            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
+        )
         running = bool(proc["p"] and proc["p"].poll() is None)
-        if running and ports_after != ports_before:
-            _emit_log(f"[panel] upstream 端口变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
+        if running and ports_or_sub_changed:
+            _emit_log(f"[panel] 监听端口或订阅出口签名变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
                       f"合并短时间内的多次变更后重启代理")
             # 合并重启（2026-11-02）：配置保存是逐项的，每改一个 upstream 都改变
             # 端口集合，于是「3→2→1 个客户端」会触发三次完整 stop→start。实测
             # （2026-11-01 真机 engine.log）升级后连续重启 4 次，中间还撞上
             # 「0 个 upstream」的非法中间态 → 启动失败 → 6 份崩溃转储，用户感知
             # 就是「升级完代理一直在重连」。这里只登记，由 debounce 计时器合并执行。
-            restarted = bool(_schedule_restart_for_ports("upstream 端口变化"))
+            restarted = bool(_schedule_restart_for_ports("监听端口或订阅配置变化"))
+        if not running:
+            _refresh_fallback_if_paused(
+                "订阅配置更新",
+                ports_or_sub_changed or (stop_mode_before is not None and stop_mode_after != stop_mode_before),
+            )
         if not restarted:
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
@@ -5749,6 +6675,8 @@ def api_patch_config():
     path = body.get("path", [])
     warnings = []
     allow_before = None
+    sub_sig_before = None
+    stop_mode_before = None
     try:
         if key == "upstreams" and not path:
             proposed = [body["value"]] if op == "list_upsert" else body["value"]
@@ -5761,6 +6689,8 @@ def api_patch_config():
         with cfg_lock:
             cfg = _load_config_locked()
             allow_before = _allow_hosts_of(cfg)
+            sub_sig_before = _subscription_restart_signature(cfg)
+            stop_mode_before = str(cfg.get("stop_mode") or "passthrough")
             cfg = _apply_config_patch(cfg, key, op, path, body["value"], body.get("match"))
             cfg = save_config(cfg, warnings)
             warnings.extend(_takeover_preflight_advice(cfg))
@@ -5772,16 +6702,26 @@ def api_patch_config():
     restarted = False
     try:
         ports_after = set(_expected_listen_ports(cfg))
+        sub_sig_after = _subscription_restart_signature(cfg)
+        stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
+        ports_or_sub_changed = (
+            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
+        )
         running = bool(proc["p"] and proc["p"].poll() is None)
-        if running and ports_after != ports_before:
-            _emit_log(f"[panel] upstream 端口变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
+        if running and ports_or_sub_changed:
+            _emit_log(f"[panel] 监听端口或订阅出口签名变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
                       f"合并短时间内的多次变更后重启代理")
             # 合并重启（2026-11-02）：配置保存是逐项的，每改一个 upstream 都改变
             # 端口集合，于是「3→2→1 个客户端」会触发三次完整 stop→start。实测
             # （2026-11-01 真机 engine.log）升级后连续重启 4 次，中间还撞上
             # 「0 个 upstream」的非法中间态 → 启动失败 → 6 份崩溃转储，用户感知
             # 就是「升级完代理一直在重连」。这里只登记，由 debounce 计时器合并执行。
-            restarted = bool(_schedule_restart_for_ports("upstream 端口变化"))
+            restarted = bool(_schedule_restart_for_ports("监听端口或订阅配置变化"))
+        if not running:
+            _refresh_fallback_if_paused(
+                "订阅配置更新",
+                ports_or_sub_changed or (stop_mode_before is not None and stop_mode_after != stop_mode_before),
+            )
         if not restarted:
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
@@ -5849,7 +6789,10 @@ def api_config_restore():
         ports_before = set(_expected_listen_ports())
     except Exception:
         ports_before = set()
-    allow_before = _allow_hosts_of(load_config())
+    cfg_before_restore = load_config()
+    allow_before = _allow_hosts_of(cfg_before_restore)
+    sub_sig_before = _subscription_restart_signature(cfg_before_restore)
+    stop_mode_before = str(cfg_before_restore.get("stop_mode") or "passthrough")
     try:
         # 回滚是显式的整份替换，必须绕过批量缩减护栏——否则「从 9 个回滚到 3 个」
         # 会被护栏挡下，用户永远滚不回去。备份机制本身是这里的安全网。
@@ -5860,9 +6803,17 @@ def api_config_restore():
     restarted = False
     try:
         ports_after = set(_expected_listen_ports(cfg))
+        sub_sig_after = _subscription_restart_signature(cfg)
+        stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
+        ports_or_sub_changed = ports_after != ports_before or sub_sig_after != sub_sig_before
         running = bool(proc["p"] and proc["p"].poll() is None)
-        if running and ports_after != ports_before:
+        if running and ports_or_sub_changed:
             restarted = bool(_restart_proxy_locked("配置回滚"))
+        if not running:
+            _refresh_fallback_if_paused(
+                "配置回滚",
+                ports_or_sub_changed or (stop_mode_after != stop_mode_before),
+            )
         if not restarted:
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
@@ -5897,10 +6848,15 @@ def api_status():
     capture_mode = (state.get("capture_mode") if running else None) or cfg.get("capture_mode", "reverse")
     # 端口监听一次 netstat 快照，绝不逐端口 _port_listen（0.3s×9≈3s，
     # 且每 2.5s 的裸 TCP 探测会刷爆 mitmdump 日志、掩盖崩溃现场）
-    live_ports = set(_listening_port_pids({
+    wanted_ports = {
         int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
         if 0 < int(u.get("port") or 0) <= 65535
-    }))
+    }
+    wanted_ports.add(PROXY_PORT)
+    live_ports = set(_listening_port_pids(wanted_ports))
+    sub_egress_cur = state.get("subscription_egress") if running else ""
+    if not sub_egress_cur and _subscription_enabled(cfg):
+        sub_egress_cur, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
     upstream_ports = []
     status_upstreams = []
     for u in cfg.get("upstreams") or []:
@@ -5991,6 +6947,9 @@ def api_status():
         "wizard_recommended": not bool(cfg.get("wizard_done")),
         # UI 新手引导 / 新功能已读状态：跨桌面端、浏览器 WebUI 与 Docker 持久同步
         "ui_hints": _load_ui_hints(),
+        "subscription_enabled": _subscription_enabled(cfg),
+        "subscription_port_listening": PROXY_PORT in live_ports,
+        "subscription_egress": _safe_target(sub_egress_cur),
         "last_error": state.get("last_error", ""),
     })
 
@@ -9886,6 +10845,535 @@ def api_restore():
     return jsonify(result)
 
 
+def _ensure_ca_cert():
+    """确保 mitmproxy CA 证书存在（缺失时起短命 sidecar 生成，复用打包态入口）。"""
+    if CA_CERT.exists():
+        return True, ""
+    sidecar = None
+    try:
+        sidecar = _spawn_mitmdump_sidecar(
+            ["-p", "0", "-q", "--set", "connection_strategy=lazy"]
+        )
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not CA_CERT.exists():
+            time.sleep(0.2)
+            try:
+                if sidecar.poll() is not None:
+                    break
+            except Exception:
+                break
+    except FileNotFoundError:
+        return False, "生成证书失败：未找到 mitmproxy sidecar，请先安装依赖"
+    except Exception as e:
+        return False, f"生成证书失败: {_safe_public_text(e, 240)}"
+    finally:
+        _stop_sidecar_process(sidecar)
+    if not CA_CERT.exists():
+        return False, f"未生成证书: {_safe_public_text(CA_CERT, 240)}"
+    return True, ""
+
+
+def _combined_ca_path():
+    return DATA_ROOT / "combined-ca.pem"
+
+
+def _wrapper_registry_path():
+    return DATA_ROOT / "subscription-wrappers.json"
+
+
+def _certifi_bundle_text():
+    """读取标准 Mozilla 根证书束；优先 certifi.where()，兼容打包态随包数据目录。"""
+    try:
+        import certifi
+        p = Path(certifi.where())
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    bundled = _BUNDLE_ROOT / "certifi" / "cacert.pem"
+    if bundled.is_file():
+        return bundled.read_text(encoding="utf-8", errors="replace")
+    raise FileNotFoundError("certifi_bundle_missing")
+
+
+def _sub_atomic_write_text(dest: Path, text: str, *, encoding="utf-8", newline=None, mode=None):
+    """使用唯一临时文件原子落盘，避免并发写同一 `.tmp` 文件竞态。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding=encoding, newline=newline)
+        if mode is not None and sys.platform != "win32":
+            try:
+                os.chmod(tmp, mode)
+            except Exception:
+                pass
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _ensure_combined_ca():
+    """生成并原子落盘 `<DATA_ROOT>/combined-ca.pem`（标准根 CA + mitmproxy CA）。"""
+    with _sub_fs_lock:
+        ok, err = _ensure_ca_cert()
+        if not ok:
+            raise RuntimeError(err or "ca_cert_missing")
+        ca_text = CA_CERT.read_text(encoding="utf-8", errors="replace").strip()
+        root_text = _certifi_bundle_text().strip()
+        cert_marker = "-----BEGIN " + "CERTIFICATE-----"
+        if cert_marker not in ca_text or cert_marker not in root_text:
+            raise ValueError("invalid_ca_bundle_content")
+        combined = root_text + "\n\n# Maskit local mitmproxy CA\n" + ca_text + "\n"
+        out_path = _combined_ca_path()
+        _sub_atomic_write_text(out_path, combined, encoding="utf-8", newline="\n")
+        raw_bytes = out_path.read_bytes()
+        return {
+            "path": str(out_path),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "size": len(raw_bytes),
+        }
+
+
+_WRAPPER_MARKER = "MASKIT-SUBSCRIPTION-WRAPPER"
+
+
+def _win_forward_path(p):
+    return str(p).replace("\\", "/")
+
+
+def _build_subscription_env(combined_ca_path):
+    """生成只作用于 CLI/Orca 子进程作用域的环境变量与各 Shell 启动片段。"""
+    proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+    ca_str = str(combined_ca_path)
+    ca_posix_win = _win_forward_path(ca_str) if sys.platform == "win32" else ca_str
+    env = {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+        "all_proxy": proxy_url,
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "no_proxy": "127.0.0.1,localhost,::1",
+        "SSL_CERT_FILE": ca_str,
+        "NODE_EXTRA_CA_CERTS": ca_str,
+    }
+    snippets = {
+        "powershell": "\n".join([
+            f'$env:HTTPS_PROXY = "{proxy_url}"',
+            f'$env:HTTP_PROXY = "{proxy_url}"',
+            f'$env:ALL_PROXY = "{proxy_url}"',
+            '$env:NO_PROXY = "127.0.0.1,localhost,::1"',
+            f'$env:SSL_CERT_FILE = "{ca_str}"',
+            f'$env:NODE_EXTRA_CA_CERTS = "{ca_str}"',
+        ]),
+        "cmd": "\n".join([
+            f'set "HTTPS_PROXY={proxy_url}"',
+            f'set "HTTP_PROXY={proxy_url}"',
+            f'set "ALL_PROXY={proxy_url}"',
+            'set "NO_PROXY=127.0.0.1,localhost,::1"',
+            f'set "SSL_CERT_FILE={ca_str}"',
+            f'set "NODE_EXTRA_CA_CERTS={ca_str}"',
+        ]),
+        "bash": "\n".join([
+            f'export HTTPS_PROXY="{proxy_url}" HTTP_PROXY="{proxy_url}" ALL_PROXY="{proxy_url}"',
+            f'export https_proxy="{proxy_url}" http_proxy="{proxy_url}" all_proxy="{proxy_url}"',
+            'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
+            f'export SSL_CERT_FILE="{ca_posix_win}" NODE_EXTRA_CA_CERTS="{ca_posix_win}"',
+        ]),
+    }
+    return env, snippets
+
+
+def _default_wrapper_dir():
+    home = Path.home()
+    if sys.platform == "win32":
+        return home / "bin"
+    return home / ".local" / "bin"
+
+
+_FORBIDDEN_WRAPPER_DIR_PARTS = frozenset({
+    "appdata", "startup", ".ssh", ".gnupg", ".aws", ".kube", ".claude", ".config",
+    "desktop", "documents", "downloads",
+})
+_ALLOWED_WRAPPER_DIR_NAMES = frozenset({"bin", "scripts", "shims"})
+
+
+def _validate_wrapper_target_dir(raw_dir):
+    """校验局部封装脚本落盘目录：限定用户主目录安全 bin 目录，拒绝穿越与系统/凭据目录。"""
+    home = Path.home().resolve()
+    default_dir = _default_wrapper_dir().resolve()
+    if raw_dir is None or str(raw_dir).strip() == "":
+        cand = default_dir
+    else:
+        raw_str = str(raw_dir).strip()
+        if ".." in Path(raw_str).parts:
+            raise ValueError("invalid_target_dir")
+        p = Path(raw_str).expanduser()
+        cand = p.resolve() if p.is_absolute() else (home / p).resolve()
+    if cand == home or home not in cand.parents:
+        raise ValueError("target_dir_outside_home")
+    rel_parts = [part.lower() for part in cand.relative_to(home).parts]
+    if any(part in _FORBIDDEN_WRAPPER_DIR_PARTS for part in rel_parts):
+        raise ValueError("target_dir_forbidden")
+    if cand != default_dir and cand.name.lower() not in _ALLOWED_WRAPPER_DIR_NAMES:
+        raise ValueError("target_dir_not_allowed")
+    return cand
+
+
+def _is_maskit_wrapper_file(path):
+    try:
+        if not path.is_file():
+            return False
+        text = path.read_text(encoding="utf-8", errors="replace")[:2048]
+        return _WRAPPER_MARKER in text
+    except Exception:
+        return False
+
+
+def _find_real_cli_binary(cli, skip_dirs=()):
+    """定位真实的原生 CLI 二进制，显式跳过目标封装目录与已托管脚本防自循环。"""
+    if cli != "agy":
+        return None
+    skip_resolved = set()
+    for d in (skip_dirs or ()):
+        try:
+            skip_resolved.add(Path(d).resolve())
+        except Exception:
+            pass
+    candidates = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+        exe_names = ("agy.exe", "agy")
+    else:
+        exe_names = ("agy",)
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        for name in exe_names:
+            candidates.append(Path(entry) / name)
+    seen = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except Exception:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.parent in skip_resolved:
+            continue
+        if not resolved.is_file():
+            continue
+        if resolved.suffix.lower() not in (".exe", "") and sys.platform == "win32":
+            continue
+        if _is_maskit_wrapper_file(resolved):
+            continue
+        return str(resolved)
+    return None
+
+
+def _path_priority_info(wrapper_dir, real_bin):
+    """检查当前进程 PATH 中封装目录与原生目录先后顺序。"""
+    if not wrapper_dir:
+        return {"wrapper_in_path": False, "precedes_native": False}
+    try:
+        w_res = Path(wrapper_dir).resolve()
+    except Exception:
+        w_res = Path(wrapper_dir)
+    n_res = None
+    if real_bin:
+        try:
+            n_res = Path(real_bin).resolve().parent
+        except Exception:
+            n_res = Path(real_bin).parent
+    w_idx = None
+    n_idx = None
+    for idx, seg in enumerate((os.environ.get("PATH") or "").split(os.pathsep)):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            s_res = Path(seg).resolve()
+        except Exception:
+            continue
+        if w_idx is None and s_res == w_res:
+            w_idx = idx
+        if n_idx is None and n_res is not None and s_res == n_res:
+            n_idx = idx
+    return {
+        "wrapper_in_path": w_idx is not None,
+        "precedes_native": (w_idx is not None) and (n_idx is None or w_idx < n_idx),
+    }
+
+
+def _load_wrapper_registry():
+    p = _wrapper_registry_path()
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"wrappers": {}}
+
+
+def _save_wrapper_registry(data):
+    _sub_atomic_write_text(
+        _wrapper_registry_path(),
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _wrapper_file_specs(target_dir, real_bin, combined_ca_path):
+    """生成受控局部封装脚本内容（Windows .cmd + Git-Bash POSIX wrapper）。"""
+    proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+    ca_win = str(combined_ca_path)
+    ca_bash = _win_forward_path(ca_win) if sys.platform == "win32" else ca_win
+    real_bash = _win_forward_path(real_bin) if sys.platform == "win32" else real_bin
+    cmd_lines = [
+        "@echo off",
+        "setlocal",
+        f"REM {_WRAPPER_MARKER}: scoped proxy+CA for agy; does not alter global env or system proxy.",
+        f'set "AGY_PROXY={proxy_url}"',
+        'set "HTTP_PROXY=%AGY_PROXY%"',
+        'set "HTTPS_PROXY=%AGY_PROXY%"',
+        'set "ALL_PROXY=%AGY_PROXY%"',
+        'set "http_proxy=%AGY_PROXY%"',
+        'set "https_proxy=%AGY_PROXY%"',
+        'set "all_proxy=%AGY_PROXY%"',
+        'set "NO_PROXY=127.0.0.1,localhost,::1"',
+        'set "no_proxy=127.0.0.1,localhost,::1"',
+        f'set "SSL_CERT_FILE={ca_win}"',
+        f'set "NODE_EXTRA_CA_CERTS={ca_win}"',
+        f'set "AGY_REAL={real_bin}"',
+        'if not exist "%AGY_REAL%" (',
+        '  echo [agy maskit wrapper] missing %AGY_REAL% 1>&2',
+        "  exit /b 127",
+        ")",
+        '"%AGY_REAL%" %*',
+        "exit /b %ERRORLEVEL%",
+    ]
+    sh_lines = [
+        "#!/usr/bin/env bash",
+        f"# {_WRAPPER_MARKER}: scoped proxy+CA for agy; does not alter global env or system proxy.",
+        f'AGY_PROXY="${{AGY_PROXY:-{proxy_url}}}"',
+        'export HTTP_PROXY="$AGY_PROXY" HTTPS_PROXY="$AGY_PROXY" ALL_PROXY="$AGY_PROXY"',
+        'export http_proxy="$AGY_PROXY" https_proxy="$AGY_PROXY" all_proxy="$AGY_PROXY"',
+        'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
+        f'export SSL_CERT_FILE="{ca_bash}"',
+        f'export NODE_EXTRA_CA_CERTS="{ca_bash}"',
+        f'AGY_REAL="{real_bash}"',
+        'exec "$AGY_REAL" "$@"',
+    ]
+    files = {"agy": "\n".join(sh_lines) + "\n"}
+    if sys.platform == "win32":
+        files["agy.cmd"] = "\r\n".join(cmd_lines) + "\r\n"
+    return {target_dir / name: content for name, content in files.items()}
+
+
+def _subscription_cli_status(cli="agy", target_dir=None):
+    try:
+        tdir = _validate_wrapper_target_dir(target_dir)
+    except ValueError:
+        tdir = _default_wrapper_dir()
+    real_bin = _find_real_cli_binary(cli, skip_dirs=(tdir,))
+    expected_names = ["agy", "agy.cmd"] if sys.platform == "win32" else ["agy"]
+    files_info = {}
+    managed_all = False
+    existing_any = False
+    has_backup = False
+    reg = (_load_wrapper_registry().get("wrappers") or {}).get(cli) or {}
+    for name in expected_names:
+        fp = tdir / name
+        exists = fp.is_file()
+        managed = _is_maskit_wrapper_file(fp)
+        bak = (tdir / (name + ".maskit.bak")).is_file()
+        existing_any = existing_any or exists
+        has_backup = has_backup or bak
+        files_info[name] = {"path": str(fp), "exists": exists, "managed": managed, "has_backup": bak}
+    if expected_names:
+        managed_all = all(files_info[n]["managed"] for n in expected_names)
+    path_info = _path_priority_info(tdir, real_bin)
+    return {
+        "cli": cli,
+        "native_binary": real_bin or "",
+        "target_dir": str(tdir),
+        "installed": managed_all,
+        "existing_any": existing_any,
+        "has_backup": has_backup,
+        "files": files_info,
+        "registry_recorded": bool(reg),
+        **path_info,
+    }
+
+
+@app.get("/api/subscription/status")
+def api_subscription_status():
+    cfg = load_config()
+    sub = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
+    live_ports = set(_listening_port_pids({PROXY_PORT}))
+    eg_url, eg_src, eg_ok = _resolve_subscription_egress(cfg, probe=True, fresh=False)
+    comb = _combined_ca_path()
+    comb_exists = comb.is_file()
+    comb_sha = ""
+    if comb_exists:
+        try:
+            comb_sha = hashlib.sha256(comb.read_bytes()).hexdigest()
+        except Exception:
+            comb_sha = ""
+    env_preview, snippets = _build_subscription_env(comb)
+    return jsonify({
+        "ok": True,
+        "subscription_proxy": sub,
+        "listening_5802": PROXY_PORT in live_ports,
+        "proxy_running": bool(proc["p"] and proc["p"].poll() is None),
+        "fallback_mode": str(state.get("fallback_mode") or ""),
+        "effective_egress": _safe_target(eg_url),
+        "egress_source": eg_src,
+        "egress_reachable": bool(eg_ok),
+        "ca_cert_exists": CA_CERT.exists(),
+        "combined_ca_path": str(comb),
+        "combined_ca_exists": comb_exists,
+        "combined_ca_sha256": comb_sha,
+        "remote_mode": bool(REMOTE_MODE),
+        "cli_status": _subscription_cli_status("agy"),
+        "env_preview": env_preview,
+        "snippets": snippets,
+    })
+
+
+@app.post("/api/subscription/prepare")
+def api_subscription_prepare():
+    try:
+        ca_info = _ensure_combined_ca()
+    except FileNotFoundError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    except Exception as e:
+        return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
+    env_map, snippets = _build_subscription_env(ca_info["path"])
+    return jsonify({
+        "ok": True,
+        "proxy_url": f"http://127.0.0.1:{PROXY_PORT}",
+        "combined_ca": ca_info,
+        "env": env_map,
+        "orca_env": env_map,
+        "snippets": snippets,
+    })
+
+
+@app.post("/api/subscription/wrapper")
+def api_subscription_wrapper():
+    if REMOTE_MODE:
+        return jsonify({"ok": False, "error": "remote_mode_forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+    if body.get("confirm") is not True:
+        return jsonify({"ok": False, "error": "修改本地 CLI 封装脚本需显式确认：传 confirm=true"}), 400
+    action = str(body.get("action") or "").strip().lower()
+    cli = str(body.get("cli") or "agy").strip().lower()
+    if action not in ("install", "uninstall"):
+        return jsonify({"ok": False, "error": "invalid_action"}), 400
+    if cli != "agy":
+        return jsonify({"ok": False, "error": "unsupported_cli"}), 400
+    try:
+        target_dir = _validate_wrapper_target_dir(body.get("target_dir"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+    overwrite = bool(body.get("overwrite_existing"))
+    if action == "install":
+        try:
+            ca_info = _ensure_combined_ca()
+        except Exception as e:
+            return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
+        real_bin = _find_real_cli_binary(cli, skip_dirs=(target_dir,))
+        if not real_bin:
+            return jsonify({"ok": False, "error": "native_cli_not_found"}), 400
+        specs = _wrapper_file_specs(target_dir, real_bin, ca_info["path"])
+        unmanaged = [
+            str(fp) for fp in specs
+            if fp.exists() and not _is_maskit_wrapper_file(fp)
+        ]
+        if unmanaged and not overwrite:
+            return jsonify({
+                "ok": False,
+                "error": "existing_unmanaged_wrapper",
+                "files": unmanaged,
+            }), 409
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with _sub_fs_lock:
+            reg = _load_wrapper_registry()
+            entry = {"cli": cli, "target_dir": str(target_dir), "native_binary": real_bin, "files": {}}
+            for fp, content in specs.items():
+                bak_path = fp.with_name(fp.name + ".maskit.bak")
+                if fp.exists() and not _is_maskit_wrapper_file(fp) and not bak_path.exists():
+                    shutil.copy2(fp, bak_path)
+                file_mode = 0o755 if (sys.platform != "win32" and fp.suffix == "") else None
+                _sub_atomic_write_text(fp, content, encoding="utf-8", newline="", mode=file_mode)
+                sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+                entry["files"][fp.name] = {
+                    "path": str(fp),
+                    "sha256": sha,
+                    "backup": str(bak_path) if bak_path.is_file() else "",
+                }
+            reg.setdefault("wrappers", {})[cli] = entry
+            _save_wrapper_registry(reg)
+        status_after = _subscription_cli_status(cli, target_dir)
+        _emit_log(f"[panel] 已安装 {cli} 局部封装到 {target_dir}")
+        return jsonify({"ok": True, "action": "install", "cli_status": status_after})
+
+    # uninstall：仅还原/删除带 Maskit 标记或校验匹配的托管封装文件
+    with _sub_fs_lock:
+        reg = _load_wrapper_registry()
+        rec = (reg.get("wrappers") or {}).get(cli) or {}
+        rec_files = rec.get("files") if isinstance(rec.get("files"), dict) else {}
+        expected_names = ["agy", "agy.cmd"] if sys.platform == "win32" else ["agy"]
+        restored = []
+        removed = []
+        skipped = []
+        for name in expected_names:
+            fp = target_dir / name
+            bak_path = target_dir / (name + ".maskit.bak")
+            rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
+            is_managed = _is_maskit_wrapper_file(fp)
+            if not is_managed and fp.is_file() and rec_meta.get("sha256"):
+                try:
+                    is_managed = hashlib.sha256(fp.read_bytes()).hexdigest() == rec_meta["sha256"]
+                except Exception:
+                    is_managed = False
+            if bak_path.is_file() and (is_managed or not fp.exists()):
+                os.replace(bak_path, fp)
+                restored.append(str(fp))
+            elif is_managed and fp.is_file():
+                fp.unlink()
+                removed.append(str(fp))
+            elif fp.is_file():
+                skipped.append(str(fp))
+        if isinstance(reg.get("wrappers"), dict):
+            reg["wrappers"].pop(cli, None)
+            _save_wrapper_registry(reg)
+    status_after = _subscription_cli_status(cli, target_dir)
+    _emit_log(f"[panel] 已卸载 {cli} 局部封装（restored={len(restored)}, removed={len(removed)}）")
+    return jsonify({
+        "ok": True,
+        "action": "uninstall",
+        "restored": restored,
+        "removed": removed,
+        "skipped": skipped,
+        "cli_status": status_after,
+    })
+
+
 @app.post("/api/cert")
 def api_cert():
     # 安全闸门：安装系统根 CA 是最敏感的一次性操作，必须显式 confirm=true
@@ -9894,30 +11382,10 @@ def api_cert():
     confirmed = request.args.get("confirm", "").lower() == "true" or body.get("confirm") is True
     if not confirmed:
         return jsonify({"ok": False, "error": "安装系统根 CA 需显式确认：传 confirm=true"}), 400
-    if not CA_CERT.exists():
-        # 起短命 mitmdump sidecar 强制生成 CA。复用引擎入口，保证冻结包不依赖
-        # 安装机 PATH 中另有一个 mitmdump；同时不触碰正在运行的主代理句柄。
-        sidecar = None
-        try:
-            sidecar = _spawn_mitmdump_sidecar(
-                ["-p", "0", "-q", "--set", "connection_strategy=lazy"]
-            )
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline and not CA_CERT.exists():
-                time.sleep(0.2)
-                try:
-                    if sidecar.poll() is not None:
-                        break
-                except Exception:
-                    break
-        except FileNotFoundError:
-            return jsonify({"ok": False, "error": "生成证书失败：未找到 mitmproxy sidecar，请先安装依赖"})
-        except Exception as e:
-            return jsonify({"ok": False, "error": f"生成证书失败: {_safe_public_text(e, 240)}"})
-        finally:
-            _stop_sidecar_process(sidecar)
-    if not CA_CERT.exists():
-        return jsonify({"ok": False, "error": f"未生成证书: {_safe_public_text(CA_CERT, 240)}"}), 500
+    ok, err = _ensure_ca_cert()
+    if not ok:
+        status_code = 500 if "未生成证书" in err else 200
+        return jsonify({"ok": False, "error": err}), status_code
     if sys.platform != "win32":
         # 不同 Linux 发行版/桌面环境的信任库位置不一致，不能盲写系统目录或
         # 隐式 sudo。返回已生成证书和明确的手动安装提示，由用户选择信任范围。
@@ -10124,7 +11592,9 @@ def shutdown():
     # 仅在本面板确曾拉起代理，或当前仍持有子进程句柄时才执行 stop_proxy()，
     # 杜绝未启动代理的从属/测试面板退出时越界释放系统端口
     if state.get("proxy_running") or proc.get("p") is not None:
-        stop_proxy()
+        stop_proxy(skip_fallback=True)
+    elif _passthrough.get("servers"):
+        _stop_passthrough()
     # 仅当存在环境备份时才恢复，禁止无备份时越界清空用户的系统代理环境变量
     if ENV_BACKUP_PATH.exists():
         restore_client_env()
@@ -11127,6 +12597,7 @@ def _verification_fingerprint(cfg):
     # Restart/config changes invalidate evidence. Do not expose this digest or the
     # input: upstream configuration can contain credentials and private names.
     context = {'epoch': _VERIFICATION_EPOCH, 'upstreams': cfg.get('upstreams'),
+               'subscription_proxy': cfg.get('subscription_proxy'),
                'ext_bridge_enabled': cfg.get('ext_bridge_enabled'),
                'capture_mode': cfg.get('capture_mode'), 'proxy_port': cfg.get('proxy_port'),
                'generation': state.get('generation'), 'started_at': state.get('started_at'),
@@ -11170,8 +12641,11 @@ def api_onboarding_verification():
             if not isinstance(data, dict):
                 return jsonify(ok=False, error='invalid_verification_scope'), 400
             ingress, upstream = data.get('ingress', 'proxy'), data.get('upstream', '')
-            if not isinstance(upstream, str) or (upstream and (ingress != 'proxy' or upstream not in
-                    {u.get('name') for u in cfg.get('upstreams', [])})):
+            valid_upstreams = (
+                {u.get('name') for u in cfg.get('upstreams', [])}
+                | _enabled_subscription_profile_ids(cfg)
+            )
+            if not isinstance(upstream, str) or (upstream and (ingress != 'proxy' or upstream not in valid_upstreams)):
                 return jsonify(ok=False, error='invalid_verification_scope'), 400
             try:
                 latest = fetch_events(limit=1)

@@ -2,7 +2,14 @@
  * 配置与设置 API（真实后端契约：/api/config GET/POST + 配套接口）
  */
 import { shieldFetch } from '@/lib/shield-fetch'
-import type { ShieldConfig, TodayStats } from '@/types/api'
+import type {
+  ShieldConfig,
+  SubscriptionPrepareResponse,
+  SubscriptionStatusResponse,
+  SubscriptionWrapperRequest,
+  SubscriptionWrapperResponse,
+  TodayStats,
+} from '@/types/api'
 
 export function getConfig(): Promise<ShieldConfig> {
   return shieldFetch<ShieldConfig>('/api/config')
@@ -328,4 +335,27 @@ export function clearMappings(): Promise<{
   error?: string
 }> {
   return shieldFetch('/api/mappings/clear?confirm=true', { method: 'POST' })
+}
+
+// ========== 官方订阅显式通道（/api/subscription/*） ==========
+
+export function getSubscriptionStatus(): Promise<SubscriptionStatusResponse> {
+  return shieldFetch<SubscriptionStatusResponse>('/api/subscription/status')
+}
+
+export function prepareSubscriptionChannel(): Promise<SubscriptionPrepareResponse> {
+  return shieldFetch<SubscriptionPrepareResponse>('/api/subscription/prepare', {
+    method: 'POST',
+    timeoutMs: 30000,
+  })
+}
+
+export function manageSubscriptionWrapper(
+  payload: SubscriptionWrapperRequest,
+): Promise<SubscriptionWrapperResponse> {
+  return shieldFetch<SubscriptionWrapperResponse>('/api/subscription/wrapper', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 30000,
+  })
 }

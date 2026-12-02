@@ -86,6 +86,7 @@ import { WordsImportDialog } from '@/components/settings/WordsImportDialog'
 
 import { BackgroundCard } from '@/components/settings/BackgroundCard'
 import { ExtBridgeCard } from '@/components/settings/ExtBridgeCard'
+import { SubscriptionChannelCard } from '@/components/settings/SubscriptionChannelCard'
 import { VisualMaskingCard } from '@/components/settings/VisualMaskingCard'
 import { hasUnseenSettingsTabFeature, readSeenFeatures } from '@/lib/whatsNew'
 
@@ -596,6 +597,7 @@ function ConfigBackupCard() {
       queryClient.invalidateQueries({ queryKey: ['config'] })
       queryClient.invalidateQueries({ queryKey: ['configBackups'] })
       queryClient.invalidateQueries({ queryKey: ['proxyStatus'] })
+      queryClient.invalidateQueries({ queryKey: ['subscriptionStatus'] })
     } catch (e) {
       toast(`${t('settings.backup.restoreFail2')}：${String(e)}`, 'error')
     } finally {
@@ -929,6 +931,20 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   })
 
   const upstreams = useMemo(() => cfg?.upstreams ?? [], [cfg?.upstreams])
+  const verificationUpstreams = useMemo(() => {
+    const seen = new Set(upstreams.map((u) => u.name))
+    const list: { name: string }[] = [...upstreams]
+    const sub = cfg?.subscription_proxy
+    if (sub?.enabled && sub.profiles) {
+      for (const [id, prof] of Object.entries(sub.profiles)) {
+        if (prof?.enabled !== false && !seen.has(id)) {
+          seen.add(id)
+          list.push({ name: id })
+        }
+      }
+    }
+    return list
+  }, [upstreams, cfg?.subscription_proxy])
   const egressActive = Boolean(cfg?.egress_proxy?.enabled && cfg?.egress_proxy?.url)
   const hasUnconfiguredEgress = useMemo(
     () => upstreams.some((u) => u.use_proxy) && !egressActive,
@@ -993,6 +1009,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
         }
         queryClient.invalidateQueries({ queryKey: ['config'] })
         queryClient.invalidateQueries({ queryKey: ['proxyStatus'] })
+        queryClient.invalidateQueries({ queryKey: ['subscriptionStatus'] })
       } catch (e) {
         toast(`${t('settings.toast.saveFailed')}：${String(e)}`, 'error')
       }
@@ -1534,10 +1551,11 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               </Card>
             )}
           </div>
+          <SubscriptionChannelCard cfg={cfg} status={status} save={save} saving={saving} />
           {/* 占位符 Skill（行为契约）与本地试验台：都收在接入页——它们服务的对象
               是“刚接上这些客户端的人”，与上面的客户端列表同一屏。试在前、包在后。 */}
           <LabCard />
-          <VerificationCard upstreams={upstreams} />
+          <VerificationCard upstreams={verificationUpstreams} />
           <SkillBundleCard version={status?.version} />
         </TabsContent>
         )}

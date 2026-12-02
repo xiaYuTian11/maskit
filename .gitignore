@@ -76,6 +76,8 @@ engine-signals.json
 log-trace.json
 diagnostics-*.json
 shield-env-backup.json
+combined-ca.pem
+subscription-wrappers.json
 debug-*.log
 # 文件脱敏工作台的运行时数据（开发态 DATA_ROOT = engine/）：
 # 任务目录含原始/中间/成品字节，历史只存打码文件名；都不属于源码。

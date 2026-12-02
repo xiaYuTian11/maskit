@@ -206,6 +206,12 @@ class EngineSpecCoverageTests(unittest.TestCase):
         self.assertIn("'visual_redactor'", block,
                       "hiddenimports 里没有 'visual_redactor'（图片脱敏打包后会整条失效）")
 
+    def test_certifi_is_explicitly_bundled(self):
+        """`certifi` 模块与根证书数据文件必须显式收集（`combined-ca.pem` 依赖它）。"""
+        src = self._spec_source()
+        self.assertIn("'certifi'", src, "hiddenimports 里缺少 'certifi'")
+        self.assertIn("collect_data_files('certifi')", src, "datas 里缺少 collect_data_files('certifi')")
+
 
 if __name__ == "__main__":
     unittest.main()

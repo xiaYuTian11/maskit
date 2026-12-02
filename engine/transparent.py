@@ -52,6 +52,11 @@ from shield_defaults import (
     DEFAULT_UPSTREAMS,
     DEFAULT_BUILTIN_RULES,
     DEFAULT_COMMAND_BLOCK,
+    SUBSCRIPTION_PORT,
+    normalize_subscription_proxy_config,
+    subscription_mitm_hosts,
+    match_subscription_profile,
+    classify_subscription_path,
     KNOWN_PUBLIC_DNS,
     validate_command_regex,
     parse_egress_proxy,
@@ -748,6 +753,26 @@ def tls_failed_server(data):
     _transport_event("tls_failed_server", data)
 
 
+def tls_clienthello(data):
+    """官方订阅显式代理端口 SNI 白名单过滤（按入站端口隔离，不误伤反代端口）。"""
+    _maybe_reload()
+    if not SUBSCRIPTION_PROXY.get("enabled") and not (CAPTURE_MODE == "explicit" and _SUBSCRIPTION_EVER_ENABLED):
+        return
+    client = getattr(getattr(data, "context", None), "client", None)
+    listener_port = _sock_port(client, allow_address_fallback=False)
+    if listener_port != SUBSCRIPTION_PORT and CAPTURE_MODE != "explicit":
+        return
+    if CAPTURE_MODE == "local" and listener_port != SUBSCRIPTION_PORT:
+        return
+    allowed = _active_mitm_hosts_for_port(listener_port)
+    if allowed is None:
+        return
+    hello = getattr(data, "client_hello", None)
+    sni = str(getattr(hello, "sni", "") or "").strip().lower().rstrip(".")
+    if not sni or not any(_host_matches(sni, h) for h in allowed):
+        data.ignore_connection = True
+
+
 # 内置正则规则（敏感词字面在 config.json，正则规则固定，避免 UI 误改）
 ID_BOUND_L = r"(?<![A-Za-z0-9])"
 ID_BOUND_R = r"(?![A-Za-z0-9])"
@@ -1064,6 +1089,8 @@ DOMAINS_DISABLED = set()  # 被禁用的站点（不拦截，流量直连）
 SECRET_PREFIXES = list(DEFAULT_SECRET_PREFIXES)
 CAPTURE_MODE = "reverse"  # reverse | explicit | local
 UPSTREAMS = list(DEFAULT_UPSTREAMS)  # 反向代理路由表
+SUBSCRIPTION_PROXY = normalize_subscription_proxy_config(None)  # 官方订阅通道快照（热重载发布）
+_SUBSCRIPTION_EVER_ENABLED = False  # 记 explicit 进程内是否曾启用订阅（防 1.2s 防抖窗口放开全网 MITM）
 # 出口代理（Shield → 上游方向）：mitmproxy ServerSpec `(scheme, (host, port))`，None=不启用。
 # 逐 flow 生效（`flow.server_conn.via`），所以同一个进程里可以「anyrouter 直连 +
 # 官方 API 走代理」并存。实测走的是 CONNECT 隧道（即便目标是明文 http），
@@ -4426,35 +4453,103 @@ def _merge_path_and_query(path_prefix, target_query, client_path):
     return merged_path + ("?" + merged_q if merged_q else "")
 
 
-def _listener_port(flow):
-    """获取 mitmproxy 本地监听端口（用于多端口模式路由）。"""
-    conn = getattr(flow, "client_conn", None)
+def _extract_conn_port(sock):
+    if not sock:
+        return None
+    try:
+        if isinstance(sock, (list, tuple)) and len(sock) >= 2:
+            return int(sock[1])
+        port = getattr(sock, "port", None)
+        if port is not None:
+            return int(port)
+        text = str(sock)
+        if ":" in text:
+            return int(text.rsplit(":", 1)[1])
+    except Exception:
+        return None
+    return None
+
+
+def _sock_port(conn, allow_address_fallback=True):
+    """提取 mitmproxy 连接对象本地监听端口。
+
+    优先读取 `sockname` 与 `proxy_mode.listen_port`；`allow_address_fallback=False`
+    用于 `tls_clienthello`（mitmproxy 12 中 `client.address` 为 peername 远端端口）。
+    """
     if not conn:
         return None
-    # mitmproxy 12.x: client_conn.sockname 是本地监听地址（含端口）
-    for attr in ("sockname", "address"):
-        sock = getattr(conn, attr, None)
-        if callable(sock):
-            try:
-                sock = sock()
-            except Exception:
-                sock = None
-        if not sock:
-            continue
+    sock = getattr(conn, "sockname", None)
+    if callable(sock):
         try:
-            # Address 可能是 tuple/list (host, port) 或对象
-            if isinstance(sock, (list, tuple)) and len(sock) >= 2:
-                return int(sock[1])
-            # mitmproxy.net.http.Address 或类似对象，尝试 .port 属性
-            port = getattr(sock, "port", None)
-            if port is not None:
-                return int(port)
-            text = str(sock)
-            if ":" in text:
-                return int(text.rsplit(":", 1)[1])
+            sock = sock()
         except Exception:
-            continue
+            sock = None
+    port = _extract_conn_port(sock)
+    if port is not None:
+        return port
+    try:
+        pm = getattr(conn, "proxy_mode", None)
+        lp = getattr(pm, "listen_port", None)
+        val = lp() if callable(lp) else lp
+        if isinstance(val, int) and val > 0:
+            return val
+    except Exception:
+        pass
+    if allow_address_fallback:
+        addr = getattr(conn, "address", None)
+        if callable(addr):
+            try:
+                addr = addr()
+            except Exception:
+                addr = None
+        return _extract_conn_port(addr)
     return None
+
+
+def _listener_port(flow):
+    """获取 mitmproxy 本地监听端口（用于多端口模式路由）。"""
+    return _sock_port(getattr(flow, "client_conn", None), allow_address_fallback=True)
+
+
+def _active_mitm_hosts_for_port(listener_port):
+    """返回指定监听端口允许 TLS MITM 的 SNI 白名单，无需按 SNI 过滤时返回 None。"""
+    sub_hosts = subscription_mitm_hosts(SUBSCRIPTION_PROXY)
+    if listener_port == SUBSCRIPTION_PORT and CAPTURE_MODE == "reverse":
+        return sub_hosts
+    if CAPTURE_MODE == "explicit":
+        merged = []
+        seen = set()
+        for d in list(TARGET_DOMAINS or []):
+            dl = str(d or "").strip().lower().rstrip(".")
+            if not dl or any(_host_matches(dl, off) for off in DOMAINS_DISABLED):
+                continue
+            if dl not in seen:
+                seen.add(dl)
+                merged.append(dl)
+        for h in sub_hosts:
+            if h and h not in seen:
+                seen.add(h)
+                merged.append(h)
+        return merged
+    if listener_port == SUBSCRIPTION_PORT and SUBSCRIPTION_PROXY.get("enabled"):
+        return sub_hosts
+    return None
+
+
+def _is_subscription_flow(flow):
+    """是否来自启用的官方订阅显式代理端口（与反代端口物理隔离）。"""
+    if not SUBSCRIPTION_PROXY.get("enabled") or CAPTURE_MODE == "local":
+        return False
+    return _listener_port(flow) == SUBSCRIPTION_PORT
+
+
+def _is_flow_intercepted(flow, host, path):
+    """判断响应钩子中的 flow 是否属于本代理拦截范围（请求与响应共用单源判据）。"""
+    if getattr(flow, "metadata", None) and flow.metadata.get("shield_subscription_profile"):
+        return True
+    if CAPTURE_MODE == "reverse":
+        return True
+    return is_target(host, path)
 
 
 def _match_upstream_by_port(port):
@@ -4719,6 +4814,38 @@ _LLM_BODY_KEYS = (
 _NO_BODY = object()          # 哨兵：区分"没传 body"与"解析结果就是 None/False"
 
 
+def _has_llm_body_keys(body):
+    """判断 JSON dict 是否符合标准 LLM 请求形态（含 CCPA 外层 `request` 信封）。"""
+    if not isinstance(body, dict):
+        return False
+    if any(k in body for k in _LLM_BODY_KEYS):
+        return True
+    inner = body.get("request")
+    return isinstance(inner, dict) and any(k in inner for k in _LLM_BODY_KEYS)
+
+
+def _ccpa_inner(body):
+    """解包 CCPA 请求内层 `request` 字典；非 CCPA 形态返回原对象。"""
+    if isinstance(body, dict) and isinstance(body.get("request"), dict):
+        return body["request"]
+    return body
+
+
+def _candidates_of(data):
+    """安全提取 Gemini / CCPA `candidates` 数组（兼容顶层或 `response` 信封内）。"""
+    if not isinstance(data, dict):
+        return []
+    c = data.get("candidates")
+    if isinstance(c, list):
+        return c
+    resp = data.get("response")
+    if isinstance(resp, dict):
+        rc = resp.get("candidates")
+        if isinstance(rc, list):
+            return rc
+    return []
+
+
 def _looks_like_llm_request(flow, body=_NO_BODY):
     """请求体是否像 LLM 补全请求。用于放行非白名单路径上的非 LLM 调用。
 
@@ -4729,7 +4856,7 @@ def _looks_like_llm_request(flow, body=_NO_BODY):
     `json.loads("null")` 的合法结果就是 None，用它表意会把"解析成功但为 null"误判成
     "没传 body"。
     """
-    ct = flow.request.headers.get("content-type", "") or ""
+    ct = (flow.request.headers.get("content-type", "") or "").lower()
     if "json" not in ct:
         return False
     if body is _NO_BODY:
@@ -4752,7 +4879,7 @@ def _looks_like_llm_request(flow, body=_NO_BODY):
             body = json.loads(raw)
         except Exception:
             return True  # 声明 JSON 却解析失败，交给主管线按 fail-closed 处理
-    return isinstance(body, dict) and any(k in body for k in _LLM_BODY_KEYS)
+    return _has_llm_body_keys(body)
 
 
 def _emit_skip(host, method, path, reason, content_type="", source=None, force=False, upstream=""):
@@ -4866,6 +4993,21 @@ def _extract_chat_dialog(raw, limit=4000):
             sections.append(f"【助手】\n{answer.strip()}")
         return sections
 
+    def _collect_gemini_parts(parts_obj):
+        t_parts, a_parts = [], []
+        if not isinstance(parts_obj, list):
+            return t_parts, a_parts
+        for part in parts_obj:
+            if not isinstance(part, dict):
+                continue
+            txt = part.get("text")
+            if isinstance(txt, str) and txt:
+                if part.get("thought") is True:
+                    t_parts.append(txt)
+                else:
+                    a_parts.append(txt)
+        return t_parts, a_parts
+
     # 1) 尝试 JSON 请求/非流式响应
     try:
         body = json.loads(text)
@@ -4886,6 +5028,21 @@ def _extract_chat_dialog(raw, limit=4000):
                     content = _msg_text(m.get("content"))
                     if content:
                         lines.append(f"【用户】\n{content.strip()}")
+            # Gemini / CCPA 请求体 contents
+            inner = _ccpa_inner(body)
+            g_contents = inner.get("contents") if isinstance(inner, dict) else None
+            if isinstance(g_contents, list) and not lines:
+                for m in g_contents:
+                    if not isinstance(m, dict):
+                        continue
+                    if str(m.get("role") or "") != "user":
+                        continue
+                    user_texts = [
+                        p.get("text") for p in (m.get("parts") or [])
+                        if isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("text")
+                    ]
+                    if user_texts:
+                        lines.append("【用户】\n" + "\n".join(user_texts).strip())
             # 非流式响应
             ch = body.get("choices")
             if isinstance(ch, list) and ch:
@@ -4904,6 +5061,19 @@ def _extract_chat_dialog(raw, limit=4000):
                 answer = [b.get("text") for b in cont
                           if isinstance(b, dict) and isinstance(b.get("text"), str)]
                 lines.extend(_assistant_sections(thinking, answer))
+            # Gemini / CCPA candidates 响应
+            cands = _candidates_of(body)
+            if cands and not lines:
+                g_think, g_ans = [], []
+                for c in cands:
+                    if not isinstance(c, dict):
+                        continue
+                    c_content = c.get("content")
+                    parts_obj = c_content.get("parts") if isinstance(c_content, dict) else None
+                    tp, ap = _collect_gemini_parts(parts_obj)
+                    g_think.extend(tp)
+                    g_ans.extend(ap)
+                lines.extend(_assistant_sections(g_think, g_ans))
             if lines:
                 out = "\n\n".join(lines)
                 if len(out) > limit:
@@ -4969,6 +5139,18 @@ def _extract_chat_dialog(raw, limit=4000):
                 _content_chars += len(obj["delta"])
             elif et == "response.reasoning_text.delta" and isinstance(obj.get("delta"), str):
                 reasoning_buf.append(obj["delta"])
+            # Gemini / CCPA SSE
+            for cand in _candidates_of(obj):
+                if not isinstance(cand, dict):
+                    continue
+                c_content = cand.get("content")
+                parts_obj = c_content.get("parts") if isinstance(c_content, dict) else None
+                tp, ap = _collect_gemini_parts(parts_obj)
+                if tp:
+                    reasoning_buf.extend(tp)
+                if ap:
+                    content_buf.extend(ap)
+                    _content_chars += sum(len(x) for x in ap)
         sections = _assistant_sections(reasoning_buf, content_buf)
         if sections:
             out = "\n\n".join(sections)
@@ -4987,6 +5169,8 @@ def _extract_model(body):
     if not isinstance(body, dict):
         return ""
     m = body.get("model")
+    if not m and isinstance(body.get("request"), dict):
+        m = body["request"].get("model")
     return str(m)[:120] if m else ""
 
 
@@ -5434,6 +5618,7 @@ def _request_scope(body):
     }
     if not isinstance(body, dict):
         return scope
+    inner = _ccpa_inner(body)
     msgs = body.get("messages")
     if isinstance(msgs, list):
         scope["msg_count"] = len(msgs)
@@ -5451,13 +5636,32 @@ def _request_scope(body):
                 t = _msg_text(m.get("content")) or ""
                 scope["latest_user_len"] = len(t)
                 break
-    if body.get("system"):
+    contents = inner.get("contents") if isinstance(inner, dict) else None
+    if isinstance(contents, list):
+        scope["msg_count"] = scope["msg_count"] or len(contents)
+        for c in contents:
+            if not isinstance(c, dict):
+                continue
+            role = str(c.get("role") or "other") or "other"
+            scope["roles"][role] = scope["roles"].get(role, 0) + 1
+            for part in (c.get("parts") or []):
+                if isinstance(part, dict) and ("functionCall" in part or "functionResponse" in part):
+                    scope["has_tools"] = True
+        for c in reversed(contents):
+            if isinstance(c, dict) and str(c.get("role") or "") == "user":
+                u_parts = [p.get("text") for p in (c.get("parts") or [])
+                           if isinstance(p, dict) and isinstance(p.get("text"), str)]
+                if u_parts:
+                    scope["latest_user_len"] = sum(len(x) for x in u_parts)
+                break
+    if body.get("system") or (isinstance(inner, dict) and (inner.get("systemInstruction") or inner.get("system_instruction"))):
         scope["has_system"] = True
         scope["roles"]["system"] = scope["roles"].get("system", 0) + 1
-    if body.get("tools") or body.get("functions"):
+    if body.get("tools") or body.get("functions") or (isinstance(inner, dict) and inner.get("tools")):
         scope["has_tools"] = True
     for key in ("prompt", "input", "instructions", "contents"):
-        if key in body and body[key] not in (None, "", [], {}):
+        target = inner if (key == "contents" and isinstance(inner, dict) and key not in body) else body
+        if key in target and target[key] not in (None, "", [], {}):
             scope["roles"][key] = scope["roles"].get(key, 0) + 1
     return scope
 
@@ -5476,6 +5680,7 @@ def _collect_role_texts(body):
 
     if not isinstance(body, dict):
         return {k: "\n".join(v) for k, v in bags.items()}
+    inner = _ccpa_inner(body)
     msgs = body.get("messages")
     if isinstance(msgs, list):
         for m in msgs:
@@ -5494,6 +5699,36 @@ def _collect_role_texts(body):
             fc = m.get("function_call")
             if isinstance(fc, dict) and isinstance(fc.get("arguments"), str):
                 add("tool", fc["arguments"])
+    contents = inner.get("contents") if isinstance(inner, dict) else None
+    if isinstance(contents, list):
+        for c in contents:
+            if not isinstance(c, dict):
+                continue
+            role = str(c.get("role") or "user") or "user"
+            for part in (c.get("parts") or []):
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str):
+                    add(role, part["text"])
+                fcall = part.get("functionCall")
+                if isinstance(fcall, dict) and "args" in fcall:
+                    try:
+                        add("tool", json.dumps(fcall["args"], ensure_ascii=False))
+                    except Exception:
+                        pass
+                fresp = part.get("functionResponse")
+                if isinstance(fresp, dict) and "response" in fresp:
+                    try:
+                        add("tool", json.dumps(fresp["response"], ensure_ascii=False))
+                    except Exception:
+                        pass
+    if isinstance(inner, dict):
+        for skey in ("systemInstruction", "system_instruction"):
+            si = inner.get(skey)
+            if isinstance(si, dict):
+                for part in (si.get("parts") or []):
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        add("system", part["text"])
     for key in ("system", "prompt", "instructions"):
         v = body.get(key)
         if isinstance(v, str):
@@ -8331,7 +8566,7 @@ def _take_orphans_without_session(sid):
 
 
 
-def _restore_tree(obj, sid, key=None, depth=0):
+def _restore_tree(obj, sid, key=None, depth=0, parent=None, path=(), role=None):
     """递归还原 JSON 里所有字符串叶子。
 
     响应结构五花八门（choices[].message、Anthropic content[].tool_use.input、
@@ -8344,14 +8579,17 @@ def _restore_tree(obj, sid, key=None, depth=0):
         # 排障时分不清「这里没还原」和「本来就没有占位符」。
         _count_unresolved(sid, 1)
         return obj
+    in_business = (_scope_of_path(path) == "business")
     if isinstance(obj, str):
         restored = restore_final(obj, sid, escape=key in _JSON_STR_KEYS)
         # 命令拦截的**非流式**挂点：通道由 JSON 键名判定（arguments/partial_json → tool），
         # 整包文本都在手里，故 final=True（无需前瞻缓冲）。
-        return _cmd_process(restored, key or "", sid,
+        # Gemini/CCPA 非流式 functionCall.args 子树同归 tool 通道检查。
+        cmd_ch = ".args" if (in_business and "functionCall" in path and "args" in path) else (key or "")
+        return _cmd_process(restored, cmd_ch, sid,
                             escape=key in _JSON_STR_KEYS, final=True)
     if isinstance(obj, list):
-        return [_restore_tree(v, sid, key, depth + 1) for v in obj]
+        return [_restore_tree(v, sid, key, depth + 1, parent, path + (i,), role) for i, v in enumerate(obj)]
     if isinstance(obj, dict):
         # 签名/密文思考块（含流式增量形态）不还原：与 `_sse_text_slots` 同口径。
         # SSE 上思考增量事件会因"无槽位"改走本兜底，若不挡就会把明文还原回写入；
@@ -8371,7 +8609,14 @@ def _restore_tree(obj, sid, key=None, depth=0):
             if not block_type.endswith("_delta"):
                 _note_restore_signed_skip(sid)
             return obj
-        return {k: _restore_tree(v, sid, k, depth + 1) for k, v in obj.items()}
+        locked = _contracts.restorable_locked_keys(obj, key, parent, path, role, in_business)
+        branch_role = obj.get("role") if isinstance(obj.get("role"), str) else (
+            "model" if key == "candidates" and role is None else role
+        )
+        return {
+            k: (v if k in locked else _restore_tree(v, sid, k, depth + 1, key, path + (k,), branch_role))
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -8410,6 +8655,7 @@ _MASK_ROLE_TYPE_PARENTS = {
     "message", "messages", "content", "contents", "parts", "block", "blocks",
     "tools", "tool", "tool_calls", "function", "response_format",
     "candidates", "choices", "output",
+    "systemInstruction", "system_instruction",
 }
 # id 只在协议容器位置跳过（消息/块级关联 ID，客户端靠它关联流内对象）；
 # 业务对象里的 customer.id 等照常扫描（审计验收点）。
@@ -8417,6 +8663,7 @@ _MASK_PROTOCOL_ID_PARENTS = {
     "message", "messages", "content", "contents", "parts", "block", "blocks",
     "tool_calls", "tool_use", "response", "output", "data", "object",
     "candidates", "choices", "function_call",
+    "functionCall", "functionResponse", "systemInstruction", "tools",
 }
 # 只在这类父 key 下才豁免的字段（工具名/媒体容器）。
 # 覆盖 OpenAI tools[].function / 旧式 functions[] / function_call（含响应侧）、
@@ -8430,7 +8677,7 @@ _MASK_MEDIA_PARENTS = {
     "audio", "image", "video", "document",
 }
 _MASK_PROTOCOL_PARENTS = {
-    "function", "functions", "function_call", "functionCall", "tool_use", "tools", "tool",
+    "function", "functions", "function_call", "functionCall", "functionResponse", "tool_use", "tools", "tool",
     "image_url", "inline_data", "thumbnail", "input_image", "source", "file",
     # content 也是工具块（`tool_use` / `functionCall`）的父键：Anthropic 的
     # `messages[].content[].name` 与 Gemini 的 `parts[].name` 都挂在这里。
@@ -8438,6 +8685,7 @@ _MASK_PROTOCOL_PARENTS = {
     # （2026-10-25 实测：`tools[0].name='acme_lookup'` vs
     # `content[0].name='{{TERM_xxx}}_lookup'`）。
     "content", "contents", "parts", "block", "blocks",
+    "systemInstruction", "system_instruction",
     # Codex / Responses 的 custom tool 命名空间（`^[a-zA-Z0-9_-]+$`，magpie #3143）。
     "namespace",
     # Responses API 的 `input[]` 协议信封：元素是 `{type, name, arguments, call_id}`，
@@ -8535,6 +8783,7 @@ _RESTORE_SKIP_BLOCK_TYPES = _contracts.restore_skip_types()
 # ⚠️ 只对**数值**豁免，字符串形态照常扫描（`{"seed": "手机号"}` 仍会命中）。
 _MASK_SKIP_NUMERIC_KEYS = {
     "max_tokens", "max_completion_tokens", "max_tokens_to_sample", "budget_tokens",
+    "maxOutputTokens", "candidateCount",
     "temperature", "top_p", "top_k", "n", "seed", "index", "created", "logprobs",
     "top_logprobs", "presence_penalty", "frequency_penalty", "best_of", "timeout",
     "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
@@ -8596,6 +8845,14 @@ _MASK_PROTECTED_KEY_NAMES = frozenset(
         "generation_config", "safety_settings", "candidate_count", "systemInstruction",
         "session_id", "request_id", "keep_alive", "options", "api_key", "x_api_key",
         "authorization", "instructions", "tool_config",
+        # CCPA / Gemini 协议骨架键（仅保护键名不改写；值脱敏/豁免由 _scope_of_path 与契约表单独控制）
+        "thinkingConfig", "includeThoughts", "thinkingLevel", "functionResponse",
+        "thoughtSignature", "thought_signature", "thought", "args", "project",
+        "requestId", "sessionId", "userAgent", "requestType", "labels",
+        "maxOutputTokens", "traceId", "modelVersion", "responseId", "finishReason",
+        "usageMetadata", "cachedContentTokenCount", "thoughtsTokenCount",
+        "promptTokenCount", "candidatesTokenCount", "totalTokenCount",
+        "parametersJsonSchema",
     }
 )
 # 顶层非对象 JSON 的合成根键：只在 request() 内部存在，发往上游前一定会拆掉。
@@ -8796,8 +9053,8 @@ def _state_carrier_match(obj, key, parent, path, in_business, role):
 #   `if under(path, defs) { return key != "description" }`
 _DEFINITION_KEYS = frozenset({
     "tools", "tool", "functions", "functionDeclarations", "function_declarations",
-    "parameters", "input_schema", "schema", "json_schema", "definitions", "$defs",
-    "response_format", "format", "toolConfig", "tool_config",
+    "parameters", "parametersJsonSchema", "input_schema", "schema", "json_schema",
+    "definitions", "$defs", "response_format", "format", "toolConfig", "tool_config",
 })
 # 定义区里该被扫描的键（用户填的**取值**与自然语言）。其余一律原样上行。
 #
@@ -9052,6 +9309,11 @@ def _leaf_exempt(key, parent, in_business):
         return True
     if in_business:
         return False
+    # CCPA 顶层与 request 容器级控制/路由元字段（绝不放行业务区内的同名字段）
+    if (parent is None and key in ("project", "requestId", "userAgent", "requestType")) or (
+        parent == "request" and key == "sessionId"
+    ):
+        return True
     if key in _MASK_SKIP_SCALAR_KEYS:
         return True
     if key in ("role", "type") and (parent is None or parent in _MASK_ROLE_TYPE_PARENTS):
@@ -9102,17 +9364,25 @@ def _scope_of_path(path):
     Responses 的 `input[0].name` / `input[0].namespace` 被改写、
     `tools[0].parameters.properties` 的键名被改写，两者都是确定的 400 路径。
     """
+    prev_str = None
     for i, k in enumerate(path):
         if not isinstance(k, str):
             continue
         is_array_next = (i + 1 < len(path)) and isinstance(path[i + 1], int)
+        # Gemini / CCPA 工具调用与结果业务区二元组：
+        # `functionCall.args` 必须进 business 避免内嵌 labels/sessionId/model 等被豁免；
+        # `functionResponse.response` 必须进 business 且绝不能把裸 `"response"` 加进全局业务键（防误伤外层信封）。
+        if (prev_str == "functionCall" and k == "args") or (prev_str == "functionResponse" and k == "response"):
+            return "business"
         if k in _DEFINITION_KEYS:
             return "definition"
         if k in _MASK_BUSINESS_KEYS:
             # 下一段是数组下标 → 数组信封（Responses `input[]`），不是参数对象
             if is_array_next:
+                prev_str = k
                 continue
             return "business"
+        prev_str = k
     return "protocol"
 
 
@@ -9212,6 +9482,9 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
             return out
         return obj
     if isinstance(obj, list):
+        # CCPA safetySettings/safety_settings 在协议根/request 层是 JSON 数组，需在 list 分支按位置整体豁免
+        if not in_business and key in ("safetySettings", "safety_settings") and parent in (None, "request"):
+            return obj
         # 数组下标必须进 path：契约表的"真实数组"判据要区分「数组元素」与
         # 「同名对象字段」（Responses 的 `input[]` vs 工具参数里的 `input` 对象）。
         return [_mask_tree(v, sid, key, parent, path + (i,), depth + 1, flag, role)
@@ -9224,7 +9497,12 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
                     for k, v in obj.items()}
         # 协议元数据对象整棵跳过。必须放在 dict 分支——str 分支的
         # _MASK_SKIP_SCALAR_KEYS 对对象值无效（见该集合上方的注释）。
-        if not in_business and key in _MASK_SKIP_SUBTREE_KEYS:
+        # CCPA labels/generationConfig 仅在非业务区按准确父位置跳过。
+        if not in_business and (
+            key in _MASK_SKIP_SUBTREE_KEYS
+            or (parent == "request" and key in ("labels", "generationConfig"))
+            or (parent is None and key in ("labels", "generationConfig", "generation_config"))
+        ):
             return obj
         # 协议不可改写状态（契约表）：`block` 作用域整块只读（正文与签名必须原样上行，
         # 改任一侧都让上游校验失败）；`slot` 作用域只锁住密文字段，兄弟字段照常扫描。
@@ -9806,6 +10084,8 @@ def _parse_response_payload(body_text, ct):
                     data = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(data, dict):
+                    continue
                 etype = data.get("type")
                 events.append({"type": etype, "data": data})
                 # model_field from message_start（取首个，恢复旧 _extract_model_field 语义）
@@ -9816,8 +10096,10 @@ def _parse_response_payload(body_text, ct):
                 # （OpenAI 格式靠 choices 判别，不写事件名）。只看 message_start 会让
                 # model_field 恒为 None → S2 换芯检测在所有 OpenAI 兼容中转上完全失效
                 # （gpt-* / deepseek / 各类聚合网关，恰恰是换芯最高发的路径）。
-                if model_field is None and isinstance(data, dict):
-                    mf = data.get("model")
+                if model_field is None:
+                    mf = data.get("model") or data.get("modelVersion")
+                    if not mf and isinstance(data.get("response"), dict):
+                        mf = data["response"].get("modelVersion") or data["response"].get("model")
                     if isinstance(mf, str) and mf.strip():
                         model_field = mf
                 # text chunks: Claude content_block_delta
@@ -9832,39 +10114,74 @@ def _parse_response_payload(body_text, ct):
                     d = c.get("delta") or {}
                     if isinstance(d.get("content"), str):
                         chunks.append(d["content"])
+                # Gemini / CCPA SSE candidates
+                for cand in _candidates_of(data):
+                    if not isinstance(cand, dict):
+                        continue
+                    c_content = cand.get("content")
+                    parts = c_content.get("parts") if isinstance(c_content, dict) else None
+                    if not isinstance(parts, list):
+                        continue
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("thought") is not True and isinstance(part.get("text"), str) and part["text"]:
+                            chunks.append(part["text"])
+                        fcall = part.get("functionCall")
+                        if isinstance(fcall, dict) and fcall.get("args"):
+                            chunks.append(json.dumps(fcall["args"], ensure_ascii=False))
         else:  # json
             data = json.loads(body_text)
-            model_field = data.get("model")
-            # OpenAI chat
-            for c in _choices_of(data):
-                msg = c.get("message") or {}
-                if isinstance(msg.get("content"), str):
-                    chunks.append(msg["content"])
-                elif isinstance(msg.get("content"), list):
-                    for p in msg["content"]:
-                        if isinstance(p, dict) and isinstance(p.get("text"), str):
-                            chunks.append(p["text"])
-                for tc in msg.get("tool_calls") or []:
-                    if not isinstance(tc, dict):
+            if isinstance(data, dict):
+                model_field = data.get("model") or data.get("modelVersion")
+                if not model_field and isinstance(data.get("response"), dict):
+                    model_field = data["response"].get("modelVersion") or data["response"].get("model")
+                # OpenAI chat
+                for c in _choices_of(data):
+                    msg = c.get("message") or {}
+                    if isinstance(msg.get("content"), str):
+                        chunks.append(msg["content"])
+                    elif isinstance(msg.get("content"), list):
+                        for p in msg["content"]:
+                            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                                chunks.append(p["text"])
+                    for tc in msg.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function") or {}
+                        args = fn.get("arguments", "") if isinstance(fn, dict) else ""
+                        if isinstance(args, str) and args:
+                            chunks.append(args)
+                # Anthropic
+                if isinstance(data.get("content"), list):
+                    for b in data["content"]:
+                        if isinstance(b, dict) and isinstance(b.get("text"), str):
+                            chunks.append(b["text"])
+                if isinstance(data.get("output_text"), str):
+                    chunks.append(data["output_text"])
+                # OpenAI Responses API 非流式
+                if isinstance(data.get("output"), list):
+                    for item in data["output"]:
+                        if isinstance(item, dict) and isinstance(item.get("content"), list):
+                            for blk in item["content"]:
+                                if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                                    chunks.append(blk["text"])
+                # Gemini / CCPA 非流式 candidates
+                for cand in _candidates_of(data):
+                    if not isinstance(cand, dict):
                         continue
-                    fn = tc.get("function") or {}
-                    args = fn.get("arguments", "") if isinstance(fn, dict) else ""
-                    if isinstance(args, str) and args:
-                        chunks.append(args)
-            # Anthropic
-            if isinstance(data.get("content"), list):
-                for b in data["content"]:
-                    if isinstance(b, dict) and isinstance(b.get("text"), str):
-                        chunks.append(b["text"])
-            if isinstance(data.get("output_text"), str):
-                chunks.append(data["output_text"])
-            # OpenAI Responses API 非流式
-            if isinstance(data.get("output"), list):
-                for item in data["output"]:
-                    if isinstance(item, dict) and isinstance(item.get("content"), list):
-                        for blk in item["content"]:
-                            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
-                                chunks.append(blk["text"])
+                    c_content = cand.get("content")
+                    parts = c_content.get("parts") if isinstance(c_content, dict) else None
+                    if not isinstance(parts, list):
+                        continue
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("thought") is not True and isinstance(part.get("text"), str) and part["text"]:
+                            chunks.append(part["text"])
+                        fcall = part.get("functionCall")
+                        if isinstance(fcall, dict) and fcall.get("args"):
+                            chunks.append(json.dumps(fcall["args"], ensure_ascii=False))
     except Exception:
         # 解析失败退回整 body（仅 identity 扫描用）
         chunks = [body_text[:2000]]
@@ -9945,6 +10262,10 @@ def error(flow):
         elif "getaddrinfo" in raw or "Name or service not known" in raw:
             ev_type = "DNS_ERROR"  # 上游域名解析失败，属上游侧
         up_name = flow.metadata.get("shield_upstream") or (s.get("upstream_name") if s else "") or ""
+        if not up_name and _is_subscription_flow(flow) and host:
+            prof = match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
+            if prof:
+                up_name = prof["id"]
         model = flow.metadata.get("shield_model") or (s.get("model") if s else "") or ""
         # 已完成交付的响应，其后的客户端关连接不算取消：连同「取消已记录过」一起去重，
         # 判据与 `_record_client_cancel` 同源（只影响 CANCEL，ERR/DNS_ERROR 口径不变）。
@@ -11356,9 +11677,35 @@ async def _request_impl(flow: http.HTTPFlow):
     orig_host = flow.request.pretty_host
     orig_path = flow.request.path
 
-    # 反向代理模式：按 base_path 路由到真实上游，剥掉前缀，改写 host/scheme/port
+    # 按入站端口彻底隔离官方订阅显式通道（如 5802）与既有反向代理通道（18701..N）
     matched_up = None
-    if CAPTURE_MODE == "reverse":
+    matched_sub_profile = None
+    is_sub_flow = _is_subscription_flow(flow)
+    if is_sub_flow:
+        host = orig_host
+        path = orig_path
+        profile = match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
+        if not profile:
+            if CAPTURE_MODE == "explicit" and is_target(host, path):
+                up_name = ""
+            else:
+                _emit_skip(host, method, path, "not_target", source=source)
+                return
+        else:
+            matched_sub_profile = profile
+            up_name = profile["id"]
+            flow.metadata["shield_upstream"] = up_name
+            flow.metadata["shield_subscription_profile"] = up_name
+            path_kind = classify_subscription_path(profile, path)
+            if path_kind == "control" and method in ("POST", "GET", "HEAD"):
+                flow.metadata["shield_subscription_bypass"] = True
+                _emit("BYPASS", host=host, method=method, path=path.split("?")[0],
+                      reason="subscription_control_plane", upstream=up_name, **source)
+                return
+            if path_kind != "inference" and method in _READONLY_METHODS:
+                _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
+                return
+    elif CAPTURE_MODE == "reverse":
         flow.metadata["shield_orig_path"] = orig_path
         await _c1_ensure_started()  # C1 sidecar 惰性启动（takeover=true 时）
         matched_up, final_path = apply_reverse_routing(flow)
@@ -11432,10 +11779,30 @@ async def _request_impl(flow: http.HTTPFlow):
     else:
         host = orig_host
         path = orig_path
-        if not is_target(host, path):
+        profile = (
+            match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
+            if (CAPTURE_MODE == "local" and SUBSCRIPTION_PROXY.get("enabled"))
+            else None
+        )
+        if profile:
+            matched_sub_profile = profile
+            up_name = profile["id"]
+            flow.metadata["shield_upstream"] = up_name
+            flow.metadata["shield_subscription_profile"] = up_name
+            path_kind = classify_subscription_path(profile, path)
+            if path_kind == "control" and method in ("POST", "GET", "HEAD"):
+                flow.metadata["shield_subscription_bypass"] = True
+                _emit("BYPASS", host=host, method=method, path=path.split("?")[0],
+                      reason="subscription_control_plane", upstream=up_name, **source)
+                return
+            if path_kind != "inference" and method in _READONLY_METHODS:
+                _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
+                return
+        elif is_target(host, path):
+            up_name = ""
+        else:
             _emit_skip(host, method, path, _target_miss_reason(host, path) or "not_target", source=source)
             return
-        up_name = ""
 
     up_name = (matched_up or {}).get("name") or flow.metadata.get("shield_upstream") or ""
 
@@ -11450,12 +11817,15 @@ async def _request_impl(flow: http.HTTPFlow):
         # 声明 identity：否则上游对 SSE 压缩后，responseheaders 的流式接管只能
         # 退回整包路径，客户端失去打字机效果（与脱敏路径 3592 的处理一致；
         # 代价是过滤关闭期间非流式 JSON 响应也不压缩，PT 兜底层同样如此）。
-        if STREAM_RESPONSE and "json" in (flow.request.headers.get("content-type", "") or "").lower():
+        # 订阅 profile 显式保留 Accept-Encoding 时跳过改写，保持客户端原始请求头指纹。
+        if (STREAM_RESPONSE
+                and "json" in (flow.request.headers.get("content-type", "") or "").lower()
+                and not (matched_sub_profile and matched_sub_profile.get("preserve_accept_encoding"))):
             flow.request.headers["accept-encoding"] = "identity"
         _emit(
             "BYPASS",
             host=host, method=method,
-            path=orig_path.split("?")[0] if CAPTURE_MODE == "reverse" else path.split("?")[0],
+            path=orig_path.split("?")[0] if (CAPTURE_MODE == "reverse" and not is_sub_flow) else path.split("?")[0],
             reason="filter_disabled",
             upstream=up_name, **source,
         )
@@ -11551,7 +11921,13 @@ async def _request_impl(flow: http.HTTPFlow):
     if not root_is_object:
         body = {_ROOT_WRAP_KEY: body}
     unknown_shape = False
-    stream_mode = "stream" if body.get("stream") is True else "non_stream"
+    _path_low = (orig_path or path or "").lower()
+    _is_stream_req = (
+        (body.get("stream") is True)
+        or (":streamgeneratecontent" in _path_low)
+        or ("alt=sse" in _path_low)
+    )
+    stream_mode = "stream" if _is_stream_req else "non_stream"
     # 非 LLM 形态 JSON（无 messages/prompt 等特征键）。
     # 形态不认识 ≠ 没有原文：_LLM_BODY_KEYS 是白名单，而白名单永远追不上新协议
     # （实测 Cohere v1 chat / Bedrock Titan / 讯飞星火 都曾整包透传原文）。
@@ -11571,7 +11947,7 @@ async def _request_impl(flow: http.HTTPFlow):
     #   explicit/local —— is_target(host, path) 为真（域名与路径都命中用户配置），
     #                     否则前面已 _emit_skip("not_target") 返回
     # 所以这里只需要看 fail_closed 本身。
-    if root_is_object and not _looks_like_llm_request(flow, body) and not any(k in body for k in _LLM_BODY_KEYS):
+    if root_is_object and not _looks_like_llm_request(flow, body) and not _has_llm_body_keys(body):
         if not FAIL_CLOSED:
             _emit_skip(host, method, path, "non_llm_json", ct, source=source, upstream=up_name)
             return
@@ -11580,7 +11956,9 @@ async def _request_impl(flow: http.HTTPFlow):
     # 无法按事件切分，只能退回整包路径 —— 客户端就此失去流式效果（首字延迟=整段
     # 生成时长）。这里主动声明 identity，把「能不能流式」从上游的压缩策略里解耦。
     # 非流式请求不动，保留压缩节省带宽。置于 LLM 形态判断之后：非 LLM 请求不白改。
-    if stream_mode == "stream" and STREAM_RESPONSE and host not in STREAM_EXCLUDE_HOSTS:
+    # 订阅 profile 显式保留 Accept-Encoding 时跳过改写，避免改变官方订阅请求头指纹。
+    if (stream_mode == "stream" and STREAM_RESPONSE and host not in STREAM_EXCLUDE_HOSTS
+            and not (matched_sub_profile and matched_sub_profile.get("preserve_accept_encoding"))):
         flow.request.headers["accept-encoding"] = "identity"
     if stream_mode == "stream":
         # 请求侧要了流式：响应侧据此判断"没走流式"到底算不算降级（C-2）。
@@ -11595,7 +11973,9 @@ async def _request_impl(flow: http.HTTPFlow):
     # 校验宽松可不改；中转渠道的 tools 转换器拒绝非字符串 enum（实测），
     # 故对所有非官方渠道 + gemini 模型启用。
     enum_changed = False
-    if up_name not in ("openai", "deepseek", "anthropic") and str(body.get("model", "")).startswith("gemini"):
+    if (not (matched_sub_profile and matched_sub_profile.get("skip_enum_clean"))
+            and up_name not in ("openai", "deepseek", "anthropic")
+            and str(body.get("model", "")).startswith("gemini")):
         enum_changed = _clean_tool_enums(body)
     # 标记 reasoning_effort 可疑值（不修改请求）：上游 400 时在事件里提示
     # 下游排查模型配置（pi 的 thinkingLevelMap off→"none" 曾导致识图 400）
@@ -11852,16 +12232,16 @@ async def _request_impl(flow: http.HTTPFlow):
             first_diff_byte = _res.first_diff_byte
     except Exception as e:
         _drop(sid)
-        emit_path_err = orig_path if CAPTURE_MODE == "reverse" else path
+        emit_path_err = orig_path if (CAPTURE_MODE == "reverse" and not is_sub_flow) else path
         if FAIL_CLOSED:
-            _emit("BLOCK", host=host, method=method, path=emit_path_err.split("?")[0], reason="mask_pipeline_failed", block_source="engine", msg=str(e)[:200], upstream=matched_up["name"] if matched_up else "", **source)
+            _emit("BLOCK", host=host, method=method, path=emit_path_err.split("?")[0], reason="mask_pipeline_failed", block_source="engine", msg=str(e)[:200], upstream=up_name, **source)
             flow.response = http.Response.make(
                 503,
                 json.dumps({"error": "shield_mask_failed", "reason": "mask_pipeline_failed"}, ensure_ascii=False).encode("utf-8"),
                 {"content-type": "application/json"},
             )
             return
-        _emit("ERR", host=host, method=method, path=emit_path_err.split("?")[0], sid=sid, msg="mask:" + str(e)[:200], **source)
+        _emit("ERR", host=host, method=method, path=emit_path_err.split("?")[0], sid=sid, msg="mask:" + str(e)[:200], upstream=up_name, **source)
         return
 
     if DEBUG:
@@ -11912,7 +12292,7 @@ async def _request_impl(flow: http.HTTPFlow):
             item["short"] = True
         items.append(item)
         shown.add(orig)
-    emit_path = orig_path if CAPTURE_MODE == "reverse" else path
+    emit_path = orig_path if (CAPTURE_MODE == "reverse" and not is_sub_flow) else path
     # 对话摘要：只保留 user/assistant 文本，便于日志阅读（不是整包 JSON）
     try:
         dialog = _extract_chat_dialog(flow.request.content, 4000)
@@ -11950,7 +12330,7 @@ async def _request_impl(flow: http.HTTPFlow):
             s_sess["stream_mode"] = stream_mode
             # 客户端名存入会话：RESTORE 事件复用（曾缺 upstream 字段，
             # 日志列表「客户端」列 MASK 行有值、RESTORE 行空白，显示不统一）
-            s_sess["upstream_name"] = matched_up["name"] if matched_up else "" 
+            s_sess["upstream_name"] = up_name
             # 脱敏管线耗时（毫秒）：MASK 事件展示，用户可看到代理增加的开销
             s_sess["mask_ms"] = (time.perf_counter() - _mask_t0) * 1000
             if ner_skips:
@@ -12040,7 +12420,7 @@ async def _request_impl(flow: http.HTTPFlow):
         **({"egress_passed": _egress_passed} if _egress_passed else {}),
         masked_total=len(fwd),    # 会话累计脱敏的唯一值总数（历史会增长）
         items=items,
-        upstream=matched_up["name"] if matched_up else "",
+        upstream=up_name,
         model=model,
         dialog=dialog,
         req_preview=raw_preview,
@@ -12265,8 +12645,8 @@ async def response(flow: http.HTTPFlow):
     path = flow.request.path
     emit_path = flow.metadata.get("shield_orig_path") or path
     method = getattr(flow.request, "method", "") or ""
-    # reverse 模式下 host/path 已在 request 阶段改写为真实上游；session_id 存在即为已拦截流量
-    if CAPTURE_MODE != "reverse" and not is_target(host, path):
+    # 请求与响应共用拦截判据：避免 explicit+订阅并存模式下把订阅会话提前丢弃
+    if not _is_flow_intercepted(flow, host, path):
         _aux_abandon(flow)
         _drop(sid)
         return
@@ -12655,6 +13035,23 @@ def _sse_text_slots(data):
         # /api/generate 的正文直接放在顶层 response 字段
         if isinstance(data.get("response"), str):
             slots.append(("o.response", data["response"], _setter(data, "response"), False))
+    # Gemini / CCPA 流式 candidates（兼容顶层或 response 信封内）
+    # 通道名采用 `g{c_idx}.{kind}`（不含 part 下标）：
+    # 1) 多 part 切换时下标变化不会丢缓冲；2) `.reason` 切换为正文或工具调用时可精准用前缀 flush。
+    for idx, c in enumerate(_candidates_of(data)):
+        if not isinstance(c, dict):
+            continue
+        content = c.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str):
+                kind = "reason" if part.get("thought") is True else "text"
+                slots.append((f"g{c_idx}.{kind}", part["text"], _setter(part, "text"), False))
     return slots
 
 
@@ -12675,9 +13072,102 @@ def _sse_terminal_prefixes(data):
         return (_sse_response_channel(data, "reason"),)
     if data.get("type") == "response.function_call_arguments.done":
         return (_sse_response_channel(data, "args"),)
-    return tuple(f"c{_sse_choice_index(c, position)}."
-                 for position, c in enumerate(_choices_of(data))
-                 if isinstance(c, dict) and c.get("finish_reason"))
+    prefixes = [
+        f"c{_sse_choice_index(c, position)}."
+        for position, c in enumerate(_choices_of(data))
+        if isinstance(c, dict) and c.get("finish_reason")
+    ]
+    for idx, c in enumerate(_candidates_of(data)):
+        if isinstance(c, dict) and c.get("finishReason"):
+            c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
+            prefixes.append(f"g{c_idx}.")
+    return tuple(prefixes)
+
+
+def _sse_gemini_reason_flush_prefixes(data, sid):
+    """思考切回正文/工具调用时，在当帧吐出之前先 flush 滞留的 `.reason` 缓冲。"""
+    if not isinstance(data, dict):
+        return ()
+    cands = _candidates_of(data)
+    if not cands:
+        return ()
+    s = _session_get(sid) or {}
+    pend = s.get("pending") or {}
+    cmdp = s.get("cmd_pend") or {}
+    if not pend and not cmdp:
+        return ()
+    out = []
+    for idx, c in enumerate(cands):
+        if not isinstance(c, dict):
+            continue
+        content = c.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        has_thought = any(
+            isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("thought") is True
+            for p in parts
+        )
+        has_non_thought = any(
+            isinstance(p, dict) and (
+                (isinstance(p.get("text"), str) and p.get("thought") is not True)
+                or isinstance(p.get("functionCall"), dict)
+            )
+            for p in parts
+        )
+        if has_non_thought and not has_thought:
+            c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
+            ch = f"g{c_idx}.reason"
+            if pend.get(ch) or cmdp.get(ch):
+                out.append(ch)
+    return tuple(out)
+
+
+def _restore_gemini_args_value(obj, sid, channel, depth=0):
+    """仅递归还原 Gemini `functionCall.args` 内部字符串叶子，触发 tool 通道命令审计。"""
+    if depth > _RESTORE_MAX_DEPTH:
+        _count_unresolved(sid, 1)
+        return obj
+    if isinstance(obj, str):
+        restored = restore_final(obj, sid, escape=False)
+        return _cmd_process(restored, channel, sid, escape=False, final=True)
+    if isinstance(obj, list):
+        return [_restore_gemini_args_value(v, sid, channel, depth + 1) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _restore_gemini_args_value(v, sid, channel, depth + 1) for k, v in obj.items()}
+    return obj
+
+
+def _restore_gemini_function_calls(data, sid):
+    """还原同帧或独立下发的 `candidates[].content.parts[].functionCall.args`。
+
+    只触碰 `functionCall.args`，绝不触碰 `thoughtSignature` / `id` / `name`；
+    只要属于 Gemini / CCPA candidate 或 response 信封即返回 True 避免计入 unknown_envelope_frames。
+    """
+    if not isinstance(data, dict):
+        return False
+    cands = _candidates_of(data)
+    resp = data.get("response") if isinstance(data.get("response"), dict) else None
+    is_gemini_frame = bool(cands) or (
+        isinstance(resp, dict) and any(k in resp for k in ("candidates", "usageMetadata", "modelVersion", "responseId"))
+    )
+    if not cands:
+        return is_gemini_frame
+    for idx, c in enumerate(cands):
+        if not isinstance(c, dict):
+            continue
+        content = c.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            fcall = part.get("functionCall")
+            if isinstance(fcall, dict) and "args" in fcall:
+                fcall["args"] = _restore_gemini_args_value(fcall["args"], sid, f"g{c_idx}.args")
+    return True
 
 
 # ── p/o/v 私有信封（豆包 / DeepSeek 网页端）───────────────────────────────
@@ -12879,6 +13369,10 @@ def _restore_sse_data(data, sid, final=False, final_prefixes=(), stream_key=""):
         for channel, _t, _s, escape in slots:
             if pend.get(channel) or cmdp.get(channel):
                 s.setdefault("flush_tmpl", {})[channel] = json.dumps(data, ensure_ascii=False)
+        # 同帧若同时携带 functionCall.args（与 text 并存于 parts[]），必须一并还原，否则会漏还原
+        _restore_gemini_function_calls(data, sid)
+        return
+    if _restore_gemini_function_calls(data, sid):
         return
     if _restore_pov_envelope(data, sid, final=final, stream_key=stream_key):
         return
@@ -12919,12 +13413,41 @@ def _build_flush_event(tmpl_json, channel, leftover):
     except Exception:
         return ""
     hit = False
-    for ch, _text, setter, escape in _sse_text_slots(data):
-        if ch == channel:
-            setter(leftover)
-            hit = True
-        else:
-            setter("")  # 其余槽位清空，避免重复下发同一段文本
+    if isinstance(data, dict) and channel.startswith("g") and _candidates_of(data):
+        # Gemini / CCPA 补发帧必须剥离同帧原携带的 functionCall / thoughtSignature /
+        # finishReason / usageMetadata，避免重复触发工具调用或重复计费，同时保留 thought:true 属性。
+        c_part = channel.split(".", 1)[0][1:]
+        try:
+            target_cidx = int(c_part)
+        except ValueError:
+            target_cidx = 0
+        is_reason = channel.endswith(".reason")
+        cands = _candidates_of(data)
+        orig_c = next(
+            (c for i, c in enumerate(cands)
+             if isinstance(c, dict) and ((c.get("index") if isinstance(c.get("index"), int) else i) == target_cidx)),
+            cands[0] if cands and isinstance(cands[0], dict) else {},
+        )
+        clean_part = {"text": leftover}
+        if is_reason:
+            clean_part["thought"] = True
+        clean_cand = {"content": {"role": "model", "parts": [clean_part]}}
+        if isinstance(orig_c.get("index"), int):
+            clean_cand["index"] = orig_c["index"]
+        if isinstance(data.get("candidates"), list):
+            data["candidates"] = [clean_cand]
+        elif isinstance(data.get("response"), dict) and isinstance(data["response"].get("candidates"), list):
+            data["response"]["candidates"] = [clean_cand]
+            data["response"].pop("usageMetadata", None)
+        data.pop("usageMetadata", None)
+        hit = True
+    if not hit:
+        for ch, _text, setter, escape in _sse_text_slots(data):
+            if ch == channel:
+                setter(leftover)
+                hit = True
+            else:
+                setter("")  # 其余槽位清空，避免重复下发同一段文本
     if not hit and channel.endswith(":db") and isinstance(data, dict):
         # 支持扩展豆包等私有信封模板回填，避免异常截断时收尾退化为裸文本
         cnt = data.get("content")
@@ -12951,6 +13474,9 @@ def _build_flush_event(tmpl_json, channel, leftover):
     for c in _choices_of(data):
         if isinstance(c, dict):
             c["finish_reason"] = None  # 补发事件不能带结束标记
+    for c in _candidates_of(data):
+        if isinstance(c, dict):
+            c.pop("finishReason", None)
     prefix = ""
     if isinstance(data.get("type"), str):
         prefix = "event: %s\n" % data["type"]  # Anthropic / Responses 客户端依赖 event: 行
@@ -13206,6 +13732,14 @@ def _restore_sse_event(block, sid, final=False, terminal=None, stream_key=""):
             if not isinstance(data, dict):
                 out_lines.append(line)
                 continue
+            # 若同一 candidate 从 thought 切入正文或 functionCall，先独立 flush `.reason` 尾碎片再吐本帧，保持时序严格正确。
+            reason_flush = _sse_gemini_reason_flush_prefixes(data, sid)
+            if reason_flush:
+                r_tail = _flush_pending(sid, channel_prefixes=reason_flush)
+                if r_tail:
+                    out_lines.append("")
+                    out_lines.extend(r_tail.rstrip("\n").split("\n"))
+                    out_lines.append("")
             ending = _sse_terminal_prefixes(data)
             # `None` = 该事件类型本身宣告**整条流**结束（message_stop / message_delta /
             # response.completed 等），可据此收尾；非空元组只宣告**部分通道**结束
@@ -14598,6 +15132,8 @@ def _read_settings():
         "rule_actions": _parse_rule_actions(cfg.get("rule_actions")),
         # 值级白名单（B-4）：整值精确匹配、大小写不敏感、有上限。
         "allow_values": _parse_allow_values(cfg.get("allow_values")),
+        # 官方订阅通道配置快照
+        "subscription_proxy": normalize_subscription_proxy_config(cfg.get("subscription_proxy")),
     }
 
 
@@ -14611,7 +15147,7 @@ def _maybe_reload(force=False):
     global AUDIT_SCAN_MAX, AUDIT_PARSE_MAX, AUDIT_TIME_BUDGET_S, _ENV_AUDIT_SCAN_MAX, _ENV_AUDIT_PARSE_MAX, _ENV_AUDIT_TIME_BUDGET
     global FAIL_CLOSED, RESPONSE_SCAN, STREAM_RESPONSE, STREAM_EXCLUDE_HOSTS
     global SENSITIVE_DISABLED, SENSITIVE_WORD_DISABLED, SENSITIVE_WORD_WHOLE, BUILTIN_RULES, EGRESS_PROXY
-    global RULE_ACTIONS, ALLOW_VALUES
+    global RULE_ACTIONS, ALLOW_VALUES, SUBSCRIPTION_PROXY, _SUBSCRIPTION_EVER_ENABLED
     global COMMAND_BLOCK, _EXTRA_HEADER_SKIP_WARNED, _CUSTOM_WORD_RX_CACHE
     # 跨进程信号（清空内存映射）必须在 config mtime 的**提前返回之前**检查：
     # 它不依赖配置文件是否变过。读盘已由 event_store 做 5s 节流，热路径只是一次
@@ -14722,6 +15258,9 @@ def _maybe_reload(force=False):
     set_ner_req_budget(s.get("ner_req_budget_s"))
     UPSTREAMS = s["upstreams"]
     EGRESS_PROXY = s.get("egress_proxy")
+    SUBSCRIPTION_PROXY = s.get("subscription_proxy") or normalize_subscription_proxy_config(None)
+    if SUBSCRIPTION_PROXY.get("enabled"):
+        _SUBSCRIPTION_EVER_ENABLED = True
     # C1 连接池必须跟着配置换代走：接管全关时它还在跑（面板说了不算），
     # 出口代理改了时它还在用构造时那份（改了不生效且无提示）。见 `_c1_reconcile`。
     _c1_reconcile(s)
@@ -14755,7 +15294,8 @@ def _maybe_reload(force=False):
         f"domains={len(TARGET_DOMAINS)} disabled={len(DOMAINS_DISABLED)} "
         f"paths={len(API_PATHS)} words={len(CUSTOM_WORDS)} "
         f"label_off={len(SENSITIVE_DISABLED)} rule_off={len(disabled_rules)} "
-        f"prefixes={len(SECRET_PREFIXES)} debug={'on' if DEBUG else 'off'} diagnostic={'on' if DIAGNOSTIC_UNMATCHED else 'off'}"
+        f"prefixes={len(SECRET_PREFIXES)} sub={'on' if SUBSCRIPTION_PROXY.get('enabled') else 'off'} "
+        f"debug={'on' if DEBUG else 'off'} diagnostic={'on' if DIAGNOSTIC_UNMATCHED else 'off'}"
     )
 
 

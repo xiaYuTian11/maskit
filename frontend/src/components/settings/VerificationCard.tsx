@@ -24,11 +24,15 @@ export function VerificationCard({ upstreams }: { upstreams: { name: string }[] 
   })
   const result = query.data
   const marker = issued?.id === result?.id ? issued?.marker : null
+  const effectiveSelection =
+    selection.startsWith('client:') && !upstreams.some((u) => u.name === selection.slice(7))
+      ? 'proxy'
+      : selection
   const start = async (mode: 'marker' | 'window') => {
     setBusy(true)
     try {
-      const next = await startVerification(selection === 'ext' ? 'ext' : 'proxy',
-        selection.startsWith('client:') ? selection.slice(7) : '', mode)
+      const next = await startVerification(effectiveSelection === 'ext' ? 'ext' : 'proxy',
+        effectiveSelection.startsWith('client:') ? effectiveSelection.slice(7) : '', mode)
       setIssued(next)
       queryClient.setQueryData(['onboardingVerification'], next)
     } catch (error) { toast(String(error), 'error') }
@@ -39,7 +43,7 @@ export function VerificationCard({ upstreams }: { upstreams: { name: string }[] 
     <CardHeader className="pb-3"><CardTitle className="text-sm font-semibold">{t('p6.verify.title')}</CardTitle></CardHeader>
     <CardContent className="space-y-3">
       <p className="text-sm text-muted-foreground">{t('p6.verify.steps')}</p>
-      <Select value={selection} onValueChange={setSelection}>
+      <Select value={effectiveSelection} onValueChange={setSelection}>
         <SelectTrigger aria-label={t('p6.verify.entry')}><SelectValue /></SelectTrigger>
         <SelectContent>
           <SelectItem value="proxy">{t('p6.verify.proxy')}</SelectItem>

@@ -127,6 +127,20 @@
     "enabled": false,
     "url": ""
   },
+  "subscription_proxy": {
+    "enabled": false,
+    "port": 5802,
+    "egress_mode": "auto",
+    "egress_url": "",
+    "profiles": {
+      "antigravity": {
+        "enabled": true,
+        "mitm_hosts": [
+          "daily-cloudcode-pa.googleapis.com"
+        ]
+      }
+    }
+  },
   "model_prices": {},
   "price_sync_enabled": false,
   "price_sync_url": "https://mask.ciyuanroute.com/api/model-prices",

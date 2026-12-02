@@ -5,6 +5,9 @@ flask>=3.1,<3.2
 # 装依赖直接红）。12.3.1 为修 CVE-2026-111497（Brotli 解码器）把约束收紧到
 # ==1.2.1，与下面显式行同值；升级 mitmproxy 前先过 dry-run 再动代码。
 mitmproxy==12.3.1
+# 官方订阅通道（combined-ca.pem）显式依赖 Mozilla 根证书束；虽由 mitmproxy/httpx 传递提供，
+# 按同一口径显式声明，避免脱机打包态缺失 cacert.pem。
+certifi>=2024.7.4
 backports.zstd==1.7.0
 # body_buffer.py 直接 import brotli / backports.zstd 做有界解码。两者虽由
 # mitmproxy 传递提供（backports.zstd 带 python_version<"3.14" 环境标记），

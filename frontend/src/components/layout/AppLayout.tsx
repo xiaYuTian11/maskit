@@ -417,6 +417,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         toast(t('layout.proxyStartedToast'))
       }
       queryClient.invalidateQueries({ queryKey: ['proxyStatus'] })
+      queryClient.invalidateQueries({ queryKey: ['subscriptionStatus'] })
     } catch (e) {
       toast(tf('layout.opFail', { e: String(e) }), 'error')
     } finally {

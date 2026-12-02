@@ -66,7 +66,7 @@ def parse_egress_proxy(url):
     if scheme not in ("http", "https"):
         return None
     host = (m.group("host") or "").strip().strip("[]")
-    if not host:
+    if not host or "@" in host:
         return None
     raw_port = m.group("port")
     port = int(raw_port) if raw_port else (443 if scheme == "https" else 80)
@@ -94,9 +94,11 @@ def egress_proxy_url(spec):
         port = int(port)
     except (TypeError, ValueError):
         return None
-    if not host or not (0 < port <= 65535):
+    host_str = str(host or "").strip().strip("[]")
+    if not host_str or "@" in host_str or not (0 < port <= 65535):
         return None
-    return "%s://%s:%d" % (scheme.strip().lower(), str(host).strip().strip("[]"), port)
+    formatted_host = f"[{host_str}]" if ":" in host_str else host_str
+    return "%s://%s:%d" % (scheme.strip().lower(), formatted_host, port)
 
 
 # 反向代理模式：每个 upstream = 一个本地端口入口。
@@ -143,6 +145,158 @@ DEFAULT_PATHS = [
 ]
 
 DEFAULT_TTL = 600
+
+# 官方订阅显式代理通道（panel 与 transparent 共用唯一注册表与纯判据）
+SUBSCRIPTION_PORT = 5802
+
+DEFAULT_SUBSCRIPTION_PROFILES = {
+    "antigravity": {
+        "id": "antigravity",
+        "name": "Google Antigravity (agy)",
+        "protocol": "ccpa_gemini",
+        "enabled": True,
+        "mitm_hosts": [
+            "daily-cloudcode-pa.googleapis.com",
+        ],
+        "inference_paths": [
+            "/v1internal:streamGenerateContent",
+            "/v1internal:generateContent",
+        ],
+        "control_paths": [
+            "/v1internal:loadCodeAssist",
+            "/v1internal:fetchAdminControls",
+            "/v1internal:fetchUserInfo",
+            "/v1internal:fetchAvailableModels",
+            "/v1internal:retrieveUserQuotaSummary",
+            "/v1internal:listExperiments",
+            "/v1internal:writeTrajectoryAcls",
+        ],
+        "preserve_accept_encoding": True,
+        "skip_enum_clean": True,
+    },
+}
+
+DEFAULT_SUBSCRIPTION_PROXY = {
+    "enabled": False,
+    "port": SUBSCRIPTION_PORT,
+    "egress_mode": "auto",  # "auto" | "custom" | "direct"
+    "egress_url": "",
+    "profiles": {
+        k: {
+            "enabled": bool(v.get("enabled", True)),
+            "mitm_hosts": list(v.get("mitm_hosts") or []),
+        }
+        for k, v in DEFAULT_SUBSCRIPTION_PROFILES.items()
+    },
+}
+
+
+def _clean_sub_host(value):
+    """规范化域名模式（去 scheme/端口/尾部点，小写）。"""
+    text = str(value or "").strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if ":" in text and not text.startswith("["):
+        text = text.split(":", 1)[0]
+    return text.strip(".")
+
+
+def _sub_host_matches(host, pattern):
+    h = str(host or "").strip().lower().rstrip(".")
+    p = str(pattern or "").strip().lower().rstrip(".")
+    if not h or not p:
+        return False
+    return h == p or h.endswith("." + p)
+
+
+def _sub_path_matches(path, prefix):
+    p = str(path or "").split("?", 1)[0].rstrip("/") or "/"
+    pre = str(prefix or "").split("?", 1)[0].rstrip("/") or "/"
+    return p == pre or p.startswith(pre + "/")
+
+
+def normalize_subscription_proxy_config(raw_sub):
+    """归一化订阅代理配置（panel 配置归一化与 transparent 热重载共用同口径）。"""
+    raw = raw_sub if isinstance(raw_sub, dict) else {}
+    mode = str(raw.get("egress_mode") or "auto").strip().lower()
+    if mode not in ("auto", "custom", "direct"):
+        mode = "auto"
+    raw_profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    profiles = {}
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        ov = raw_profiles.get(pid) if isinstance(raw_profiles.get(pid), dict) else {}
+        if "mitm_hosts" in ov and isinstance(ov.get("mitm_hosts"), list):
+            hosts = []
+            seen = set()
+            for item in ov["mitm_hosts"]:
+                cleaned = _clean_sub_host(item)
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    hosts.append(cleaned)
+        else:
+            hosts = list(meta.get("mitm_hosts") or [])
+        prof_enabled = is_true(ov["enabled"]) if "enabled" in ov else bool(meta.get("enabled", True))
+        profiles[pid] = {
+            "enabled": prof_enabled,
+            "mitm_hosts": hosts,
+        }
+    return {
+        "enabled": is_true(raw.get("enabled")),
+        "port": SUBSCRIPTION_PORT,
+        "egress_mode": mode,
+        "egress_url": str(raw.get("egress_url") or "").strip(),
+        "profiles": profiles,
+    }
+
+
+def subscription_mitm_hosts(cfg_sub):
+    """返回当前所有已启用订阅 profile 的去重 SNI 白名单域名列表。"""
+    norm = normalize_subscription_proxy_config(cfg_sub)
+    if not norm.get("enabled"):
+        return []
+    hosts = []
+    seen = set()
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        prof = (norm.get("profiles") or {}).get(pid) or {}
+        if not prof.get("enabled"):
+            continue
+        for h in (prof.get("mitm_hosts") or []):
+            if h and h not in seen:
+                seen.add(h)
+                hosts.append(h)
+    return hosts
+
+
+def match_subscription_profile(cfg_sub, host, path=None):
+    """按 host 匹配已启用的订阅 profile，返回合并默认定义后的完整 profile 字典。"""
+    norm = normalize_subscription_proxy_config(cfg_sub)
+    if not norm.get("enabled"):
+        return None
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        prof = (norm.get("profiles") or {}).get(pid) or {}
+        if not prof.get("enabled"):
+            continue
+        mitm_hosts = list(prof.get("mitm_hosts") or [])
+        if any(_sub_host_matches(host, h) for h in mitm_hosts):
+            merged = dict(meta)
+            merged["enabled"] = True
+            merged["mitm_hosts"] = mitm_hosts
+            return merged
+    return None
+
+
+def classify_subscription_path(profile, path):
+    """区分订阅宿主的路径类型：`control`（明确放行）/`inference`（推理）/`other`。"""
+    if not isinstance(profile, dict):
+        return "other"
+    for p in (profile.get("control_paths") or ()):
+        if _sub_path_matches(path, p):
+            return "control"
+    for p in (profile.get("inference_paths") or ()):
+        if _sub_path_matches(path, p):
+            return "inference"
+    return "other"
 # 凭据前缀清单。命中即走 `_prefix_secret_regex()`（前缀 + ≥8 位尾），标签固定
 # `APIKEY`。
 #
@@ -755,8 +909,55 @@ def extract_usage(body_text, previous=None):
     import json
     usage = dict(previous or {})
 
+    def _int_ge0(val):
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            n = int(val)
+            return n if n >= 0 else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
     def merge(data):
         if not isinstance(data, dict):
+            return
+        # Gemini / CCPA usageMetadata（可位于顶层或 response 信封内）。
+        # 注意必须映射到 cache_read_tokens（而非 cache_read_input_tokens），
+        # 否则 event_store 与 estimate_cost 读不到缓存折扣。
+        um = data.get("usageMetadata")
+        if not isinstance(um, dict):
+            resp = data.get("response")
+            um = resp.get("usageMetadata") if isinstance(resp, dict) else None
+        if isinstance(um, dict) and um:
+            updates = {}
+            pt = _int_ge0(um.get("promptTokenCount"))
+            if pt is not None:
+                updates["prompt_tokens"] = pt
+            cr = _int_ge0(um.get("cachedContentTokenCount"))
+            if cr is not None:
+                updates["cache_read_tokens"] = cr
+            rt = _int_ge0(um.get("thoughtsTokenCount"))
+            if rt is not None:
+                updates["reasoning_tokens"] = rt
+            ct = _int_ge0(um.get("candidatesTokenCount"))
+            if ct is not None or rt is not None:
+                if ct is not None and rt is not None:
+                    updates["completion_tokens"] = ct + rt
+                elif ct is not None:
+                    # 后续帧若只发 candidatesTokenCount，保留此前帧已累计的 reasoning_tokens
+                    prev_rt = _int_ge0(usage.get("reasoning_tokens")) or 0
+                    updates["completion_tokens"] = ct + prev_rt
+                else:
+                    prev_comp = _int_ge0(usage.get("completion_tokens")) or 0
+                    updates["completion_tokens"] = max(prev_comp, rt)
+            if not any(updates.values()) and um.get("totalTokenCount") is not None:
+                tot = _int_ge0(um.get("totalTokenCount"))
+                if tot is not None:
+                    updates["prompt_tokens"] = tot
+            if updates:
+                usage.update(updates)
+                usage.setdefault("prompt_tokens", 0)
+                usage.setdefault("completion_tokens", 0)
             return
         u = data.get("usage")
         if not isinstance(u, dict) or not u:

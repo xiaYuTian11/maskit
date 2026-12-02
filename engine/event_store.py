@@ -58,11 +58,23 @@ def _connect(schema=False):
     """
     conn = sqlite3.connect(DB_PATH, timeout=5)
     try:
+        # 先设 busy_timeout 再切 WAL：双进程（panel + mitmdump）并发初始化时，
+        # WAL 切换可能遇到短暂写锁；放后面会导致 timeout 未生效就先抛 locked。
+        conn.execute("PRAGMA busy_timeout=5000")
         # PRAGMA journal_mode 会真的去读文件头，是「文件不是数据库」这类损坏的
         # 报错点。这里补一层 close：_connect 抛异常时调用方拿不到 conn，
-        # 不关就会泄漏到 GC 才释放。
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        # 不关就会泄漏到 GC 才释放。仅对瞬态 locked/busy 做短暂有界重试，
+        # 损坏错误（not a database / malformed）立即关闭并抛出以触发既有自愈。
+        for attempt, delay in enumerate((0.05, 0.1, 0.2)):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 2:
+                    time.sleep(delay)
+                    continue
+                raise
     except Exception:
         conn.close()
         raise

@@ -23,6 +23,7 @@ ROOT_DIR = ENGINE_DIR.parent
 # mitmproxy 动态 import 较多，必须收集全部子模块
 mitmproxy_hidden = collect_submodules('mitmproxy')
 mitmproxy_data = collect_data_files('mitmproxy')
+certifi_data = collect_data_files('certifi')
 
 hiddenimports = (
     mitmproxy_hidden
@@ -90,6 +91,8 @@ hiddenimports = (
         # mitmproxy 某些运行路径动态依赖 unittest（截图报错 No module named 'unittest'）
         # PyInstaller 分析遗漏时会在打包机正常、用户机启动代理失败。
         'unittest',
+        # 官方订阅通道 combined-ca.pem 合并标准 Mozilla 根证书束
+        'certifi',
     ]
 )
 
@@ -134,6 +137,7 @@ def _skill_bundle(root_dir):
 
 datas = (
     mitmproxy_data
+    + certifi_data
     # 这几个必须以**明文源文件**随包分发：transparent.py 是被 mitmdump 当脚本加载的，
     # 它在自己的模块空间里 import 下面几个，靠 PYTHONPATH 指向 _BUNDLE_ROOT 才找得到，
     # 打进 PYZ 它够不着。代价是引擎规则对用户可见——这是架构决定的，改不了。

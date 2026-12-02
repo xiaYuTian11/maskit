@@ -234,3 +234,23 @@ def protected_fields(carrier, obj) -> frozenset:
         return frozenset({field} if field else ())
     return frozenset(s for s in carrier.slots
                      if isinstance(obj.get(s), str) and obj.get(s))
+
+
+def restorable_locked_keys(obj, key, parent, path, role, in_business=False) -> frozenset:
+    """响应侧整树还原时按同一契约锁住 `slot` 作用域不可改写字段。
+
+    仅锁契约定义的槽位（如 `candidates[].content.parts[].thoughtSignature`），
+    业务区（如 `functionCall.args.thoughtSignature`）仍照常还原。
+    """
+    if in_business or not isinstance(obj, dict):
+        return frozenset()
+    effective_role = role
+    if (effective_role is None and key == "parts"
+            and parent in ("content", "contents")
+            and isinstance(path, tuple) and "candidates" in path):
+        # 少数 Gemini/CCPA 响应块省略 `content.role`，candidates 语义下默认即 model
+        effective_role = "model"
+    carrier = match(obj, key, parent, path, effective_role, in_business)
+    if carrier is None or carrier.scope != "slot":
+        return frozenset()
+    return protected_fields(carrier, obj)

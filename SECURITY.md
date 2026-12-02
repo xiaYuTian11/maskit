@@ -242,6 +242,16 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 > 面板端口的两个名字 `LLM_SHIELD_PANEL_PORT`（引擎侧）与 `SHIELD_ENGINE_PORT`
 > （壳层早期用法）现在都能被壳识别，优先前者。
 
+### 官方订阅显式通道（端口 5802）
+
+为兼容依赖 OAuth / 固定上游主机、不可配置 `base_url` 的官方订阅 CLI（首发适配 Google Antigravity `agy` CLI），Maskit 支持在同一 `mitmdump` 进程内与现有反代端口（`18701–18703`）并行开启显式代理通道：
+
+1. **严格回环绑定**：显式代理端口 `5802` 默认仅绑定 `127.0.0.1`，**不跟随 `lan_access` 开关对局域网开放**，避免把可接收 `CONNECT` 隧道的显式代理暴露成局域网开放代理。
+2. **端口级 SNI 白名单过滤**：`tls_clienthello` 钩子仅对来自 `5802` 的连接校验白名单 SNI（如 `daily-cloudcode-pa.googleapis.com`）；其余全部 HTTPS 域名（如 `github.com`、OAuth/登录域名、包管理源）直接在 TLS ClientHello 阶段 `ignore_connection = True` 纯 TCP 直通、零 MITM、零触碰；现有 `18701–18703` 反代流量完全隔离不受影响。
+3. **控制面放行与推理 fail-closed**：白名单宿主内枚举的控制面/配额查询 RPC（`/v1internal:loadCodeAssist`、`fetchAdminControls`、`fetchUserInfo`、`fetchAvailableModels`、`retrieveUserQuotaSummary`、`listExperiments`、`writeTrajectoryAcls`）记录 `BYPASS`（`reason=subscription_control_plane`）后原样透传；推理端点（`:streamGenerateContent`、`:generateContent`）及同宿主下未知 `POST` 请求一律经过 fail-closed 脱敏与还原管线，绝不静默放行原文。
+4. **作用域隔离（不碰系统代理与第三方全局配置）**：接入订阅通道**严禁**写入 Windows `SYSTEM_PROXY`、`HKCU\Environment` 或 `~/.claude/settings.json` / `~/.codex/config.toml`。仅在 `<DATA_ROOT>/combined-ca.pem` 生成联合根证书束（Mozilla 标准根 + 本机 mitmproxy CA），并通过需用户确认的局部启动封装（带 `.maskit.bak` 原文件备份与一键恢复）或进程级环境变量片段注入，只在目标 CLI 进程作用域生效。`/api/subscription/wrapper` 在远程模式（`REMOTE_MODE`）下强制返回 403 禁止写入本机脚本。
+5. **暂停与退出边界**：软件运行中用户暂停代理时，`5802` 按 `stop_mode` 提供 `CONNECT` 透传隧道（阻断回环自指与向 `5801` 面板端口的转发）或 `503` 明确拒连；**Maskit 主程序退出（`skip_fallback=1` 或进程终止）时彻底关闭 `5802` 监听**，严格 fail-closed，绝不留下常驻未脱敏转发。
+
 ### 信任边界（明确不防什么）
 
 - **不防本机恶意程序**：任何以当前用户权限运行的进程都可以读事件库/配置。数据目录 ACL 只挡其他用户，不挡同用户进程。

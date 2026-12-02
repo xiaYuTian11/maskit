@@ -64,6 +64,99 @@ export interface EgressProxy {
   url: string
 }
 
+export interface SubscriptionProfileConfig {
+  enabled: boolean
+  mitm_hosts: string[]
+  inference_paths?: string[]
+  control_paths?: string[]
+  preserve_accept_encoding?: boolean
+  skip_enum_clean?: boolean
+}
+
+export interface SubscriptionProxyConfig {
+  enabled: boolean
+  port: number
+  egress_mode: 'auto' | 'custom' | 'direct'
+  egress_url: string
+  profiles: Record<string, SubscriptionProfileConfig>
+}
+
+export interface SubscriptionCliFileStatus {
+  path: string
+  exists: boolean
+  managed: boolean
+  has_backup: boolean
+}
+
+export interface SubscriptionCliStatus {
+  cli: string
+  native_binary: string
+  target_dir: string
+  installed: boolean
+  existing_any: boolean
+  has_backup: boolean
+  files: Record<string, SubscriptionCliFileStatus>
+  registry_recorded: boolean
+  wrapper_in_path: boolean
+  precedes_native: boolean
+}
+
+export interface SubscriptionStatusResponse {
+  ok: boolean
+  subscription_proxy: SubscriptionProxyConfig
+  listening_5802: boolean
+  proxy_running: boolean
+  fallback_mode: string
+  effective_egress: string
+  egress_source: string
+  egress_reachable: boolean
+  ca_cert_exists: boolean
+  combined_ca_path: string
+  combined_ca_exists: boolean
+  combined_ca_sha256: string
+  remote_mode: boolean
+  cli_status: SubscriptionCliStatus
+  env_preview: Record<string, string>
+  snippets: {
+    powershell: string
+    cmd: string
+    bash: string
+  }
+}
+
+export interface SubscriptionPrepareResponse {
+  ok: boolean
+  proxy_url?: string
+  combined_ca?: { path: string; sha256: string; size: number }
+  env?: Record<string, string>
+  orca_env?: Record<string, string>
+  snippets?: {
+    powershell: string
+    cmd: string
+    bash: string
+  }
+  error?: string
+}
+
+export interface SubscriptionWrapperRequest {
+  action: 'install' | 'uninstall'
+  cli?: 'agy'
+  target_dir?: string
+  confirm: true
+  overwrite_existing?: boolean
+}
+
+export interface SubscriptionWrapperResponse {
+  ok: boolean
+  action?: 'install' | 'uninstall'
+  cli_status?: SubscriptionCliStatus
+  restored?: string[]
+  removed?: string[]
+  skipped?: string[]
+  error?: string
+  files?: string[]
+}
+
 export interface ProxyStatus {
   version: string
   panel_pid: number
@@ -176,6 +269,9 @@ export interface ProxyStatus {
   lan_urls?: string[]
   /** MASKIT_PANEL_TOKEN 太短/非 ASCII 被忽略（面板改用随机 token），前端弹一次性提醒 */
   panel_token_env_rejected?: boolean
+  subscription_enabled?: boolean
+  subscription_port_listening?: boolean
+  subscription_egress?: string
 }
 
 // ========== 事件（/api/logs） ==========
@@ -583,6 +679,7 @@ export interface ShieldConfig {
   builtin_rules?: Record<string, boolean>
   secret_prefixes?: string[]
   audit?: Record<string, unknown>
+  subscription_proxy?: SubscriptionProxyConfig
   _meta?: {
     builtin_rule_meta: Record<string, unknown>
     transport_capabilities?: TransportCapabilities
