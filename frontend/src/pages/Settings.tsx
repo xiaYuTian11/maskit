@@ -37,6 +37,7 @@ import {
   Search,
   ChevronRight,
   Globe,
+  KeyRound,
   Download,
   Upload,
 } from 'lucide-react'
@@ -86,7 +87,6 @@ import { WordsImportDialog } from '@/components/settings/WordsImportDialog'
 
 import { BackgroundCard } from '@/components/settings/BackgroundCard'
 import { ExtBridgeCard } from '@/components/settings/ExtBridgeCard'
-import { SubscriptionChannelCard } from '@/components/settings/SubscriptionChannelCard'
 import { VisualMaskingCard } from '@/components/settings/VisualMaskingCard'
 import { hasUnseenSettingsTabFeature, readSeenFeatures } from '@/lib/whatsNew'
 
@@ -1381,20 +1381,36 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   <Input className="h-7 w-24 font-mono text-xs" placeholder={t('settings.clients.pathPrefixPh')} value={testPathPrefix} onChange={(e) => setTestPathPrefix(e.target.value)} />
           </div>
 
-          {/* 网页版 AI 扩展引导 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3.5 py-2.5 text-xs text-muted-foreground shadow-card">
-            <div className="flex items-center gap-2">
-              <Globe className="h-4 w-4 shrink-0 text-primary-ink" />
-              <span>{t('settings.clients.extBridgeTip')}</span>
+          {/* 网页版 AI 扩展与官方订阅通道独立页引导 */}
+          <div className="grid gap-2 md:grid-cols-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3.5 py-2.5 text-xs text-muted-foreground shadow-card">
+              <div className="flex min-w-0 items-center gap-2">
+                <Globe className="h-4 w-4 shrink-0 text-primary-ink" />
+                <span className="truncate">{t('settings.clients.extBridgeTip')}</span>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0"
+                onClick={() => navigate('/extension')}
+              >
+                {t('settings.clients.goToExtBridge')}
+              </Button>
             </div>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7"
-              onClick={() => navigate('/extension')}
-            >
-              {t('settings.clients.goToExtBridge')}
-            </Button>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3.5 py-2.5 text-xs text-muted-foreground shadow-card">
+              <div className="flex min-w-0 items-center gap-2">
+                <KeyRound className="h-4 w-4 shrink-0 text-primary-ink" />
+                <span className="truncate">{t('settings.clients.subscriptionTip')}</span>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0"
+                onClick={() => navigate('/subscription')}
+              >
+                {t('settings.clients.goToSubscription')}
+              </Button>
+            </div>
           </div>
 
           {hasUnconfiguredEgress && (
@@ -1551,7 +1567,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               </Card>
             )}
           </div>
-          <SubscriptionChannelCard cfg={cfg} status={status} save={save} saving={saving} />
           {/* 占位符 Skill（行为契约）与本地试验台：都收在接入页——它们服务的对象
               是“刚接上这些客户端的人”，与上面的客户端列表同一屏。试在前、包在后。 */}
           <LabCard />

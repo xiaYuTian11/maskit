@@ -275,5 +275,44 @@ class UiHintsTests(unittest.TestCase):
         self.assertFalse((panel.DATA_ROOT / 'onboarding-hints.tmp').exists())
 
 
+class SubscriptionOnboardingContractsTests(unittest.TestCase):
+    """官方订阅新功能的新手引导（What's New + 首次安装向导 + 帮助中心）静态契约。"""
+
+    def test_subscription_registered_in_whats_new_first_run_and_help_center(self):
+        src = Path(__file__).resolve().parents[1] / 'frontend' / 'src'
+        read = lambda rel: (src / rel).read_text(encoding='utf-8')
+
+        whats_new = read('lib/whatsNew.ts')
+        self.assertIn("id: 'subscription-channel'", whats_new)
+        self.assertIn("route: '/subscription'", whats_new)
+        self.assertIn("navId: 'subscription'", whats_new)
+        self.assertIn("targetId: 'subscription-one-click-card'", whats_new)
+        self.assertIn("icon: 'subscription'", whats_new)
+
+        dlg = read('components/onboarding/WhatsNewDialog.tsx')
+        self.assertIn("kind === 'subscription'", dlg)
+
+        layout = read('components/layout/AppLayout.tsx')
+        self.assertIn("routeLocation.pathname === '/subscription'", layout)
+        self.assertIn("markFeatureSeen('subscription-channel')", layout)
+
+        section = read('components/patterns/Section.tsx')
+        self.assertIn('data-feature-id={featureId}', section)
+
+        sub_page = read('pages/Subscription.tsx')
+        self.assertIn('featureId="subscription-one-click-card"', sub_page)
+
+        wizard = read('components/onboarding/OnboardingWizard.tsx')
+        self.assertIn("path: '/subscription'", wizard)
+        self.assertIn("onboarding.step4.title", wizard)
+
+        self.assertIn('isFirstInstallRun', whats_new)
+        self.assertIn('isFirstInstallRun', layout)
+
+        help_src = read('components/help/HelpCenter.tsx')
+        self.assertIn("help.page.subscription.title", help_src)
+        self.assertIn("help.page.subscription.description", help_src)
+
+
 if __name__ == '__main__':
     unittest.main()

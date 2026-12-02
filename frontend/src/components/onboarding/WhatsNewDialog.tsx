@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Check, FileLock2, ListChecks, RotateCcw, ScanText, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, FileLock2, KeyRound, ListChecks, RotateCcw, ScanText, Sparkles, X } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -45,6 +45,7 @@ type WhatsNewDialogProps = {
 }
 
 function FeatureIcon({ kind }: { kind: FeatureHighlight['icon'] }) {
+  if (kind === 'subscription') return <KeyRound className="h-4 w-4 text-primary-ink" />
   if (kind === 'files') return <FileLock2 className="h-4 w-4 text-primary-ink" />
   return <ScanText className="h-4 w-4 text-primary-ink" />
 }

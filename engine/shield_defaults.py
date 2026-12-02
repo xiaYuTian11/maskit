@@ -153,6 +153,11 @@ DEFAULT_SUBSCRIPTION_PROFILES = {
     "antigravity": {
         "id": "antigravity",
         "name": "Google Antigravity (agy)",
+        "vendor": "Google",
+        "cli": "agy",
+        "command_hint": "agy",
+        "summary_zh": "Google Antigravity 官方 CLI（OAuth 登录 + CCPA 推理协议）",
+        "summary_en": "Google Antigravity official CLI (OAuth + CCPA inference protocol)",
         "protocol": "ccpa_gemini",
         "enabled": True,
         "mitm_hosts": [
@@ -248,6 +253,35 @@ def normalize_subscription_proxy_config(raw_sub):
         "egress_url": str(raw.get("egress_url") or "").strip(),
         "profiles": profiles,
     }
+
+
+def subscription_profile_catalog(cfg_sub=None):
+    """返回基于注册表与当前配置合并后的只读客户端清单（供控制台 Tab 与 API 扩展驱动）。"""
+    norm = normalize_subscription_proxy_config(cfg_sub)
+    sub_enabled = bool(norm.get("enabled"))
+    raw_profiles = norm.get("profiles") or {}
+    out = []
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        prof = raw_profiles.get(pid) if isinstance(raw_profiles.get(pid), dict) else {}
+        prof_enabled = bool(prof.get("enabled"))
+        cli_id = str(meta.get("cli") or "").strip()
+        out.append({
+            "id": pid,
+            "name": meta.get("name") or pid,
+            "vendor": meta.get("vendor") or "",
+            "protocol": meta.get("protocol") or "",
+            "cli": cli_id,
+            "command_hint": meta.get("command_hint") or cli_id or pid,
+            "summary_zh": meta.get("summary_zh") or "",
+            "summary_en": meta.get("summary_en") or "",
+            "enabled": prof_enabled,
+            "active": bool(sub_enabled and prof_enabled),
+            "mitm_hosts": list(prof.get("mitm_hosts") or meta.get("mitm_hosts") or []),
+            "default_mitm_hosts": list(meta.get("mitm_hosts") or []),
+            "inference_paths": list(meta.get("inference_paths") or []),
+            "control_paths": list(meta.get("control_paths") or []),
+        })
+    return out
 
 
 def subscription_mitm_hosts(cfg_sub):

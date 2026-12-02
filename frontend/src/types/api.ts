@@ -101,9 +101,30 @@ export interface SubscriptionCliStatus {
   precedes_native: boolean
 }
 
+export interface SubscriptionProfileDescriptor {
+  id: string
+  name: string
+  vendor: string
+  protocol: string
+  cli: string
+  command_hint: string
+  summary_zh: string
+  summary_en: string
+  enabled: boolean
+  active: boolean
+  mitm_hosts: string[]
+  default_mitm_hosts: string[]
+  inference_paths?: string[]
+  control_paths?: string[]
+  has_cli_adapter: boolean
+  cli_status: SubscriptionCliStatus | null
+}
+
 export interface SubscriptionStatusResponse {
   ok: boolean
   subscription_proxy: SubscriptionProxyConfig
+  profiles?: SubscriptionProfileDescriptor[]
+  wrappers?: Record<string, SubscriptionCliStatus>
   listening_5802: boolean
   proxy_running: boolean
   fallback_mode: string
@@ -140,7 +161,7 @@ export interface SubscriptionPrepareResponse {
 
 export interface SubscriptionWrapperRequest {
   action: 'install' | 'uninstall'
-  cli?: 'agy'
+  cli?: string
   target_dir?: string
   confirm: true
   overwrite_existing?: boolean
@@ -153,6 +174,29 @@ export interface SubscriptionWrapperResponse {
   restored?: string[]
   removed?: string[]
   skipped?: string[]
+  error?: string
+  files?: string[]
+}
+
+export interface SubscriptionToggleRequest {
+  profile_id: string
+  enabled: boolean
+  confirm: true
+  overwrite_existing?: boolean
+  target_dir?: string
+}
+
+export interface SubscriptionToggleResponse {
+  ok: boolean
+  profile_id?: string
+  enabled?: boolean
+  wrapper_state?: string
+  cli_status?: SubscriptionCliStatus | null
+  combined_ca?: { path: string; sha256: string; size: number } | null
+  proxy_restarted?: boolean
+  proxy_running?: boolean
+  subscription_proxy?: SubscriptionProxyConfig
+  profiles?: SubscriptionProfileDescriptor[]
   error?: string
   files?: string[]
 }

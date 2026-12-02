@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, ChevronLeft, ChevronRight, ShieldCheck, Sparkles, TestTube2 } from 'lucide-react'
+import { ArrowRight, Check, ChevronLeft, ChevronRight, KeyRound, ShieldCheck, Sparkles, TestTube2 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,7 +25,7 @@ type OnboardingWizardProps = {
   backendCompleted?: boolean
 }
 
-/** 首次使用的三步引导：只解释最短可用路径，不替用户修改客户端或上游配置。 */
+/** 首次使用的四步引导：覆盖 API Key 反向代理与官方订阅一键接入两种最短可用路径，不自动修改任何配置。 */
 export function OnboardingWizard({ open, onOpenChange, firstRun, backendCompleted }: OnboardingWizardProps) {
   const { t } = useI18n()
   const navigate = useNavigate()
@@ -93,10 +93,17 @@ export function OnboardingWizard({ open, onOpenChange, firstRun, backendComplete
       path: '/clients',
     },
     {
-      icon: TestTube2,
+      icon: KeyRound,
       title: t('onboarding.step3.title'),
       description: t('onboarding.step3.description'),
       action: t('onboarding.step3.action'),
+      path: '/subscription',
+    },
+    {
+      icon: TestTube2,
+      title: t('onboarding.step4.title'),
+      description: t('onboarding.step4.description'),
+      action: t('onboarding.step4.action'),
       path: '/',
     },
   ]
@@ -117,7 +124,10 @@ export function OnboardingWizard({ open, onOpenChange, firstRun, backendComplete
         <div className="space-y-5 py-2">
           <div className="flex items-center gap-2" aria-label={t('onboarding.progressLabel')}>
             {steps.map((item, index) => (
-              <div key={item.title} className="flex flex-1 items-center gap-2">
+              <div
+                key={item.title}
+                className={index < steps.length - 1 ? 'flex flex-1 items-center gap-2' : 'flex shrink-0 items-center'}
+              >
                 <button
                   type="button"
                   aria-label={`${index + 1}`}

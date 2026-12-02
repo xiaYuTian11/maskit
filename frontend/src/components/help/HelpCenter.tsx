@@ -22,6 +22,7 @@ const PAGES = [
   { titleKey: 'help.page.stats.title', descKey: 'help.page.stats.description' },
   { titleKey: 'help.page.clients.title', descKey: 'help.page.clients.description' },
   { titleKey: 'help.page.extension.title', descKey: 'help.page.extension.description' },
+  { titleKey: 'help.page.subscription.title', descKey: 'help.page.subscription.description' },
   { titleKey: 'help.page.files.title', descKey: 'help.page.files.description' },
   { titleKey: 'help.page.words.title', descKey: 'help.page.words.description' },
   { titleKey: 'help.page.audit.title', descKey: 'help.page.audit.description' },

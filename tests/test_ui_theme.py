@@ -74,7 +74,7 @@ class UIThemeEnhancementTests(unittest.TestCase):
 
         for rel in (
             "components/settings/ExtBridgeCard.tsx",
-            "components/settings/SubscriptionChannelCard.tsx",
+            "pages/Subscription.tsx",
             "components/settings/VisualMaskingCard.tsx",
             "components/settings/VerificationCard.tsx",
         ):

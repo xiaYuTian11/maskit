@@ -61,6 +61,7 @@ from shield_defaults import (
     DEFAULT_SUBSCRIPTION_PROXY,
     normalize_subscription_proxy_config,
     subscription_mitm_hosts,
+    subscription_profile_catalog,
     BUILTIN_RULE_META,
     validate_command_regex,
     parse_egress_proxy,
@@ -2927,11 +2928,19 @@ def _points_to_self_proxy(url, cfg=None):
     return False
 
 
-def _probe_tcp_reachable(host, port, timeout=0.35, fresh=False):
-    """带 5s TTL 缓存的真实 TCP 端口探活（支持回环与非回环代理主机）。"""
-    key = (str(host or "").strip().lower(), int(port or 0))
+def _is_loopback_probe_host(host):
+    h = str(host or "").strip().strip("[]").lower().rstrip(".")
+    return h in {"127.0.0.1", "localhost", "::1"} or h.startswith("127.")
+
+
+def _probe_tcp_reachable(host, port, timeout=None, fresh=False):
+    """带 5s TTL 缓存的真实 TCP 端口探活（回环 0.35s / 非回环 2.5s，避免远程 VPN/Tailscale 出口抖动误判）。"""
+    h = str(host or "").strip().strip("[]").lower().rstrip(".")
+    key = (h, int(port or 0))
     if not key[0] or key[1] <= 0 or key[1] > 65535:
         return False
+    is_loopback = _is_loopback_probe_host(h)
+    eff_timeout = (0.35 if is_loopback else 2.5) if timeout is None else float(timeout)
     now = time.monotonic()
     if not fresh:
         with _egress_probe_cache["lock"]:
@@ -2939,13 +2948,24 @@ def _probe_tcp_reachable(host, port, timeout=0.35, fresh=False):
             if rec and (now - rec[0]) < 5.0:
                 return bool(rec[1])
     ok = False
-    try:
-        with socket.create_connection((key[0], key[1]), timeout=timeout):
-            ok = True
-    except Exception:
-        ok = False
+    # 非回环出口（如 Tailscale/VPN 代理）偶发单次 SYN 丢包时在 fresh 复核场景重试一次，
+    # 避免短暂抖动触发整个混合 mitmdump 重启，造成 187xx 端口全量 ECONNREFUSED 闪断。
+    attempts = 2 if (fresh and not is_loopback) else 1
+    for idx in range(attempts):
+        try:
+            with socket.create_connection((key[0], key[1]), timeout=eff_timeout):
+                ok = True
+                break
+        except (TimeoutError, socket.timeout):
+            if idx + 1 < attempts:
+                time.sleep(0.05)
+                continue
+            ok = False
+        except Exception:
+            ok = False
+            break
     with _egress_probe_cache["lock"]:
-        _egress_probe_cache["data"][key] = (now, ok)
+        _egress_probe_cache["data"][key] = (time.monotonic(), ok)
     return ok
 
 
@@ -4529,7 +4549,7 @@ def _watchdog(generation=None):
                     if not desired_upstream:
                         snap = state.get("subscription_egress_cfg_snapshot")
                         cfg_arg = snap if isinstance(snap, dict) and snap else {}
-                        desired_upstream, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=False)
+                        desired_upstream, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=True)
                     current_upstream = state.get("upstream", "")
                     if desired_upstream != current_upstream:
                         sub_egress_mismatch_streak += 1
@@ -4557,7 +4577,7 @@ def _watchdog(generation=None):
         elif cm == "reverse" and state.get("subscription_enabled") and state.get("subscription_egress_mode") == "auto":
             snap = state.get("subscription_egress_cfg_snapshot")
             cfg_arg = snap if isinstance(snap, dict) and snap else {}
-            desired_sub, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=False)
+            desired_sub, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=True)
             current_sub = state.get("subscription_egress", "")
             if desired_sub != current_sub:
                 sub_egress_mismatch_streak += 1
@@ -6654,6 +6674,43 @@ def _apply_config_patch(cfg, key, op, path, value, match=None):
     return cfg
 
 
+def _apply_config_side_effects(
+    cfg,
+    ports_before,
+    sub_sig_before,
+    stop_mode_before,
+    allow_before,
+    pause_reason="订阅配置更新",
+):
+    """在释放 cfg_lock 后按端口/订阅签名/allow_hosts 变更决定去抖重启或刷新兜底。"""
+    restarted = False
+    try:
+        ports_after = set(_expected_listen_ports(cfg))
+        sub_sig_after = _subscription_restart_signature(cfg)
+        stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
+        ports_or_sub_changed = (
+            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
+        )
+        running = bool(proc["p"] and proc["p"].poll() is None)
+        if running and ports_or_sub_changed:
+            _emit_log(
+                f"[panel] 监听端口或订阅出口签名变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
+                f"合并短时间内的多次变更后重启代理"
+            )
+            # 合并重启（2026-11-02）：配置保存是逐项的，这里只登记，由 debounce 计时器合并执行。
+            restarted = bool(_schedule_restart_for_ports("监听端口或订阅配置变化"))
+        if not running:
+            _refresh_fallback_if_paused(
+                pause_reason,
+                ports_or_sub_changed or (stop_mode_before is not None and stop_mode_after != stop_mode_before),
+            )
+        if not restarted:
+            restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
+    except Exception as e:
+        _emit_log(f"[panel] 端口变化检测失败: {_safe_public_text(e, 240)}")
+    return restarted
+
+
 @app.post("/api/config/patch")
 def api_patch_config():
     """按「路径 + 操作」增量修改单个配置项，避免整对象覆盖并发写入。
@@ -6699,33 +6756,9 @@ def api_patch_config():
     _emit_log(f"[panel] 配置增量已保存（{key} / {op}）")
     for w in warnings:
         _emit_log(f"[panel] 配置调整：{w}")
-    restarted = False
-    try:
-        ports_after = set(_expected_listen_ports(cfg))
-        sub_sig_after = _subscription_restart_signature(cfg)
-        stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
-        ports_or_sub_changed = (
-            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
-        )
-        running = bool(proc["p"] and proc["p"].poll() is None)
-        if running and ports_or_sub_changed:
-            _emit_log(f"[panel] 监听端口或订阅出口签名变化 {sorted(ports_before)} -> {sorted(ports_after)}，"
-                      f"合并短时间内的多次变更后重启代理")
-            # 合并重启（2026-11-02）：配置保存是逐项的，每改一个 upstream 都改变
-            # 端口集合，于是「3→2→1 个客户端」会触发三次完整 stop→start。实测
-            # （2026-11-01 真机 engine.log）升级后连续重启 4 次，中间还撞上
-            # 「0 个 upstream」的非法中间态 → 启动失败 → 6 份崩溃转储，用户感知
-            # 就是「升级完代理一直在重连」。这里只登记，由 debounce 计时器合并执行。
-            restarted = bool(_schedule_restart_for_ports("监听端口或订阅配置变化"))
-        if not running:
-            _refresh_fallback_if_paused(
-                "订阅配置更新",
-                ports_or_sub_changed or (stop_mode_before is not None and stop_mode_after != stop_mode_before),
-            )
-        if not restarted:
-            restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
-    except Exception as e:
-        _emit_log(f"[panel] 端口变化检测失败: {_safe_public_text(e, 240)}")
+    restarted = _apply_config_side_effects(
+        cfg, ports_before, sub_sig_before, stop_mode_before, allow_before, pause_reason="订阅配置更新"
+    )
     return jsonify({"ok": True, "config": cfg, "warnings": warnings,
                     "proxy_restarted": restarted})
 
@@ -11035,9 +11068,36 @@ def _is_maskit_wrapper_file(path):
         return False
 
 
+# 表驱动官方订阅 CLI 适配注册表：后续新增官方订阅 CLI（如 claude / codex 等）
+# 只需在此登记查找规则与脚本名，状态检查、局部封装安装/卸载与一键开关均自动生效。
+_SUBSCRIPTION_CLI_SPECS = {
+    "agy": {
+        "cli": "agy",
+        "profile_id": "antigravity",
+        "proxy_env_var": "AGY_PROXY",
+        "real_env_var": "AGY_REAL",
+        "posix_name": "agy",
+        "cmd_name": "agy.cmd",
+        "win_candidates": lambda local_app: [Path(local_app) / "agy" / "bin" / "agy.exe"],
+        "win_exe_names": ("agy.exe", "agy"),
+        "posix_exe_names": ("agy",),
+    },
+}
+
+
+def _expected_wrapper_names(cli="agy"):
+    spec = _SUBSCRIPTION_CLI_SPECS.get(cli)
+    if not spec:
+        return []
+    if sys.platform == "win32":
+        return [spec["posix_name"], spec["cmd_name"]]
+    return [spec["posix_name"]]
+
+
 def _find_real_cli_binary(cli, skip_dirs=()):
     """定位真实的原生 CLI 二进制，显式跳过目标封装目录与已托管脚本防自循环。"""
-    if cli != "agy":
+    spec = _SUBSCRIPTION_CLI_SPECS.get(cli)
+    if not spec:
         return None
     skip_resolved = set()
     for d in (skip_dirs or ()):
@@ -11048,10 +11108,12 @@ def _find_real_cli_binary(cli, skip_dirs=()):
     candidates = []
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
-        exe_names = ("agy.exe", "agy")
+        win_fn = spec.get("win_candidates")
+        if callable(win_fn):
+            candidates.extend(win_fn(local_app))
+        exe_names = spec.get("win_exe_names") or (f"{cli}.exe", cli)
     else:
-        exe_names = ("agy",)
+        exe_names = spec.get("posix_exe_names") or (cli,)
     for entry in (os.environ.get("PATH") or "").split(os.pathsep):
         entry = entry.strip()
         if not entry:
@@ -11133,8 +11195,13 @@ def _save_wrapper_registry(data):
     )
 
 
-def _wrapper_file_specs(target_dir, real_bin, combined_ca_path):
+def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     """生成受控局部封装脚本内容（Windows .cmd + Git-Bash POSIX wrapper）。"""
+    spec = _SUBSCRIPTION_CLI_SPECS.get(cli) or _SUBSCRIPTION_CLI_SPECS["agy"]
+    proxy_var = spec["proxy_env_var"]
+    real_var = spec["real_env_var"]
+    posix_name = spec["posix_name"]
+    cmd_name = spec["cmd_name"]
     proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
     ca_win = str(combined_ca_path)
     ca_bash = _win_forward_path(ca_win) if sys.platform == "win32" else ca_win
@@ -11142,41 +11209,41 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path):
     cmd_lines = [
         "@echo off",
         "setlocal",
-        f"REM {_WRAPPER_MARKER}: scoped proxy+CA for agy; does not alter global env or system proxy.",
-        f'set "AGY_PROXY={proxy_url}"',
-        'set "HTTP_PROXY=%AGY_PROXY%"',
-        'set "HTTPS_PROXY=%AGY_PROXY%"',
-        'set "ALL_PROXY=%AGY_PROXY%"',
-        'set "http_proxy=%AGY_PROXY%"',
-        'set "https_proxy=%AGY_PROXY%"',
-        'set "all_proxy=%AGY_PROXY%"',
+        f"REM {_WRAPPER_MARKER}: scoped proxy+CA for {cli}; does not alter global env or system proxy.",
+        f'set "{proxy_var}={proxy_url}"',
+        f'set "HTTP_PROXY=%{proxy_var}%"',
+        f'set "HTTPS_PROXY=%{proxy_var}%"',
+        f'set "ALL_PROXY=%{proxy_var}%"',
+        f'set "http_proxy=%{proxy_var}%"',
+        f'set "https_proxy=%{proxy_var}%"',
+        f'set "all_proxy=%{proxy_var}%"',
         'set "NO_PROXY=127.0.0.1,localhost,::1"',
         'set "no_proxy=127.0.0.1,localhost,::1"',
         f'set "SSL_CERT_FILE={ca_win}"',
         f'set "NODE_EXTRA_CA_CERTS={ca_win}"',
-        f'set "AGY_REAL={real_bin}"',
-        'if not exist "%AGY_REAL%" (',
-        '  echo [agy maskit wrapper] missing %AGY_REAL% 1>&2',
+        f'set "{real_var}={real_bin}"',
+        f'if not exist "%{real_var}%" (',
+        f'  echo [{cli} maskit wrapper] missing %{real_var}% 1>&2',
         "  exit /b 127",
         ")",
-        '"%AGY_REAL%" %*',
+        f'"%{real_var}%" %*',
         "exit /b %ERRORLEVEL%",
     ]
     sh_lines = [
         "#!/usr/bin/env bash",
-        f"# {_WRAPPER_MARKER}: scoped proxy+CA for agy; does not alter global env or system proxy.",
-        f'AGY_PROXY="${{AGY_PROXY:-{proxy_url}}}"',
-        'export HTTP_PROXY="$AGY_PROXY" HTTPS_PROXY="$AGY_PROXY" ALL_PROXY="$AGY_PROXY"',
-        'export http_proxy="$AGY_PROXY" https_proxy="$AGY_PROXY" all_proxy="$AGY_PROXY"',
+        f"# {_WRAPPER_MARKER}: scoped proxy+CA for {cli}; does not alter global env or system proxy.",
+        f'{proxy_var}="${{{proxy_var}:-{proxy_url}}}"',
+        f'export HTTP_PROXY="${proxy_var}" HTTPS_PROXY="${proxy_var}" ALL_PROXY="${proxy_var}"',
+        f'export http_proxy="${proxy_var}" https_proxy="${proxy_var}" all_proxy="${proxy_var}"',
         'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
         f'export SSL_CERT_FILE="{ca_bash}"',
         f'export NODE_EXTRA_CA_CERTS="{ca_bash}"',
-        f'AGY_REAL="{real_bash}"',
-        'exec "$AGY_REAL" "$@"',
+        f'{real_var}="{real_bash}"',
+        f'exec "${real_var}" "$@"',
     ]
-    files = {"agy": "\n".join(sh_lines) + "\n"}
+    files = {posix_name: "\n".join(sh_lines) + "\n"}
     if sys.platform == "win32":
-        files["agy.cmd"] = "\r\n".join(cmd_lines) + "\r\n"
+        files[cmd_name] = "\r\n".join(cmd_lines) + "\r\n"
     return {target_dir / name: content for name, content in files.items()}
 
 
@@ -11186,7 +11253,7 @@ def _subscription_cli_status(cli="agy", target_dir=None):
     except ValueError:
         tdir = _default_wrapper_dir()
     real_bin = _find_real_cli_binary(cli, skip_dirs=(tdir,))
-    expected_names = ["agy", "agy.cmd"] if sys.platform == "win32" else ["agy"]
+    expected_names = _expected_wrapper_names(cli)
     files_info = {}
     managed_all = False
     existing_any = False
@@ -11216,6 +11283,109 @@ def _subscription_cli_status(cli="agy", target_dir=None):
     }
 
 
+def _install_cli_wrapper(cli, target_dir, overwrite=False, ca_info=None):
+    """幂等安装受控局部封装；未带 overwrite 时若发现非托管脚本返回 409。"""
+    if cli not in _SUBSCRIPTION_CLI_SPECS:
+        return {"ok": False, "error": "unsupported_cli"}, 400
+    if ca_info is None:
+        try:
+            ca_info = _ensure_combined_ca()
+        except Exception as e:
+            return {"ok": False, "error": _safe_public_text(e, 240)}, 500
+    real_bin = _find_real_cli_binary(cli, skip_dirs=(target_dir,))
+    if not real_bin:
+        return {"ok": False, "error": "native_cli_not_found"}, 400
+    specs = _wrapper_file_specs(target_dir, real_bin, ca_info["path"], cli=cli)
+    unmanaged = [
+        str(fp) for fp in specs
+        if fp.exists() and not _is_maskit_wrapper_file(fp)
+    ]
+    if unmanaged and not overwrite:
+        return {
+            "ok": False,
+            "error": "existing_unmanaged_wrapper",
+            "files": unmanaged,
+        }, 409
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with _sub_fs_lock:
+        reg = _load_wrapper_registry()
+        entry = {"cli": cli, "target_dir": str(target_dir), "native_binary": real_bin, "files": {}}
+        for fp, content in specs.items():
+            bak_path = fp.with_name(fp.name + ".maskit.bak")
+            if fp.exists() and not _is_maskit_wrapper_file(fp) and not bak_path.exists():
+                shutil.copy2(fp, bak_path)
+            file_mode = 0o755 if (sys.platform != "win32" and fp.suffix == "") else None
+            _sub_atomic_write_text(fp, content, encoding="utf-8", newline="", mode=file_mode)
+            sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            entry["files"][fp.name] = {
+                "path": str(fp),
+                "sha256": sha,
+                "backup": str(bak_path) if bak_path.is_file() else "",
+            }
+        reg.setdefault("wrappers", {})[cli] = entry
+        _save_wrapper_registry(reg)
+    status_after = _subscription_cli_status(cli, target_dir)
+    _emit_log(f"[panel] 已安装 {cli} 局部封装到 {target_dir}")
+    return {"ok": True, "action": "install", "cli_status": status_after, "combined_ca": ca_info}, 200
+
+
+def _uninstall_cli_wrapper(cli, target_dir):
+    """卸载托管封装并原样还原 `.maskit.bak` 备份（绝不误删非托管文件）。"""
+    if cli not in _SUBSCRIPTION_CLI_SPECS:
+        return {"ok": False, "error": "unsupported_cli"}, 400
+    with _sub_fs_lock:
+        reg = _load_wrapper_registry()
+        rec = (reg.get("wrappers") or {}).get(cli) or {}
+        rec_files = rec.get("files") if isinstance(rec.get("files"), dict) else {}
+        expected_names = _expected_wrapper_names(cli)
+        restored = []
+        removed = []
+        skipped = []
+        for name in expected_names:
+            fp = target_dir / name
+            bak_path = target_dir / (name + ".maskit.bak")
+            rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
+            is_managed = _is_maskit_wrapper_file(fp)
+            if not is_managed and fp.is_file() and rec_meta.get("sha256"):
+                try:
+                    is_managed = hashlib.sha256(fp.read_bytes()).hexdigest() == rec_meta["sha256"]
+                except Exception:
+                    is_managed = False
+            if bak_path.is_file() and (is_managed or not fp.exists()):
+                os.replace(bak_path, fp)
+                restored.append(str(fp))
+            elif is_managed and fp.is_file():
+                fp.unlink()
+                removed.append(str(fp))
+            elif fp.is_file():
+                skipped.append(str(fp))
+        if isinstance(reg.get("wrappers"), dict):
+            reg["wrappers"].pop(cli, None)
+            _save_wrapper_registry(reg)
+    status_after = _subscription_cli_status(cli, target_dir)
+    _emit_log(f"[panel] 已卸载 {cli} 局部封装（restored={len(restored)}, removed={len(removed)}）")
+    return {
+        "ok": True,
+        "action": "uninstall",
+        "restored": restored,
+        "removed": removed,
+        "skipped": skipped,
+        "cli_status": status_after,
+    }, 200
+
+
+def _subscription_profiles_payload(sub_cfg):
+    wrappers = {cid: _subscription_cli_status(cid) for cid in _SUBSCRIPTION_CLI_SPECS}
+    profiles = []
+    for item in subscription_profile_catalog(sub_cfg):
+        cid = item.get("cli") or ""
+        enriched = dict(item)
+        enriched["has_cli_adapter"] = cid in _SUBSCRIPTION_CLI_SPECS
+        enriched["cli_status"] = wrappers.get(cid) if cid in _SUBSCRIPTION_CLI_SPECS else None
+        profiles.append(enriched)
+    return profiles, wrappers
+
+
 @app.get("/api/subscription/status")
 def api_subscription_status():
     cfg = load_config()
@@ -11231,9 +11401,13 @@ def api_subscription_status():
         except Exception:
             comb_sha = ""
     env_preview, snippets = _build_subscription_env(comb)
+    profiles, wrappers = _subscription_profiles_payload(sub)
+    default_cli = wrappers.get("agy") or next(iter(wrappers.values()), {})
     return jsonify({
         "ok": True,
         "subscription_proxy": sub,
+        "profiles": profiles,
+        "wrappers": wrappers,
         "listening_5802": PROXY_PORT in live_ports,
         "proxy_running": bool(proc["p"] and proc["p"].poll() is None),
         "fallback_mode": str(state.get("fallback_mode") or ""),
@@ -11245,7 +11419,7 @@ def api_subscription_status():
         "combined_ca_exists": comb_exists,
         "combined_ca_sha256": comb_sha,
         "remote_mode": bool(REMOTE_MODE),
-        "cli_status": _subscription_cli_status("agy"),
+        "cli_status": default_cli,
         "env_preview": env_preview,
         "snippets": snippets,
     })
@@ -11274,7 +11448,7 @@ def api_subscription_prepare():
 def api_subscription_wrapper():
     if REMOTE_MODE:
         return jsonify({"ok": False, "error": "remote_mode_forbidden"}), 403
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
     if body.get("confirm") is not True:
@@ -11283,7 +11457,7 @@ def api_subscription_wrapper():
     cli = str(body.get("cli") or "agy").strip().lower()
     if action not in ("install", "uninstall"):
         return jsonify({"ok": False, "error": "invalid_action"}), 400
-    if cli != "agy":
+    if cli not in _SUBSCRIPTION_CLI_SPECS:
         return jsonify({"ok": False, "error": "unsupported_cli"}), 400
     try:
         target_dir = _validate_wrapper_target_dir(body.get("target_dir"))
@@ -11292,85 +11466,127 @@ def api_subscription_wrapper():
 
     overwrite = bool(body.get("overwrite_existing"))
     if action == "install":
+        payload, code = _install_cli_wrapper(cli, target_dir, overwrite=overwrite)
+    else:
+        payload, code = _uninstall_cli_wrapper(cli, target_dir)
+    return jsonify(payload), code
+
+
+@app.post("/api/subscription/toggle")
+def api_subscription_toggle():
+    """按订阅客户端一键启用/停用：原子协调合并证书、局部 CLI 封装备份/还原与 5802 开关。"""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+    if body.get("confirm") is not True:
+        return jsonify({"ok": False, "error": "修改订阅通道与封装需显式确认：传 confirm=true"}), 400
+    profile_id = str(body.get("profile_id") or "").strip()
+    if profile_id not in DEFAULT_SUBSCRIPTION_PROFILES:
+        return jsonify({"ok": False, "error": "unknown_profile"}), 400
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        return jsonify({"ok": False, "error": "invalid_enabled"}), 400
+    overwrite = bool(body.get("overwrite_existing"))
+    try:
+        target_dir = _validate_wrapper_target_dir(body.get("target_dir"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+    meta = DEFAULT_SUBSCRIPTION_PROFILES[profile_id]
+    cli = str(meta.get("cli") or "").strip().lower()
+    ca_info = None
+    cli_status = None
+    wrapper_state = "not_required"
+
+    if enabled:
         try:
             ca_info = _ensure_combined_ca()
+        except FileNotFoundError as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
         except Exception as e:
             return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
-        real_bin = _find_real_cli_binary(cli, skip_dirs=(target_dir,))
-        if not real_bin:
-            return jsonify({"ok": False, "error": "native_cli_not_found"}), 400
-        specs = _wrapper_file_specs(target_dir, real_bin, ca_info["path"])
-        unmanaged = [
-            str(fp) for fp in specs
-            if fp.exists() and not _is_maskit_wrapper_file(fp)
-        ]
-        if unmanaged and not overwrite:
-            return jsonify({
-                "ok": False,
-                "error": "existing_unmanaged_wrapper",
-                "files": unmanaged,
-            }), 409
-        target_dir.mkdir(parents=True, exist_ok=True)
-        with _sub_fs_lock:
-            reg = _load_wrapper_registry()
-            entry = {"cli": cli, "target_dir": str(target_dir), "native_binary": real_bin, "files": {}}
-            for fp, content in specs.items():
-                bak_path = fp.with_name(fp.name + ".maskit.bak")
-                if fp.exists() and not _is_maskit_wrapper_file(fp) and not bak_path.exists():
-                    shutil.copy2(fp, bak_path)
-                file_mode = 0o755 if (sys.platform != "win32" and fp.suffix == "") else None
-                _sub_atomic_write_text(fp, content, encoding="utf-8", newline="", mode=file_mode)
-                sha = hashlib.sha256(fp.read_bytes()).hexdigest()
-                entry["files"][fp.name] = {
-                    "path": str(fp),
-                    "sha256": sha,
-                    "backup": str(bak_path) if bak_path.is_file() else "",
-                }
-            reg.setdefault("wrappers", {})[cli] = entry
-            _save_wrapper_registry(reg)
-        status_after = _subscription_cli_status(cli, target_dir)
-        _emit_log(f"[panel] 已安装 {cli} 局部封装到 {target_dir}")
-        return jsonify({"ok": True, "action": "install", "cli_status": status_after})
+        if cli in _SUBSCRIPTION_CLI_SPECS:
+            if REMOTE_MODE:
+                wrapper_state = "remote_mode_skipped"
+                cli_status = _subscription_cli_status(cli, target_dir)
+            else:
+                w_res, w_code = _install_cli_wrapper(cli, target_dir, overwrite=overwrite, ca_info=ca_info)
+                if w_code == 409:
+                    return jsonify(w_res), 409
+                if not w_res.get("ok"):
+                    if w_res.get("error") == "native_cli_not_found":
+                        wrapper_state = "native_not_found"
+                        cli_status = _subscription_cli_status(cli, target_dir)
+                    else:
+                        return jsonify(w_res), w_code
+                else:
+                    wrapper_state = "installed"
+                    cli_status = w_res.get("cli_status")
+    else:
+        if cli in _SUBSCRIPTION_CLI_SPECS:
+            if REMOTE_MODE:
+                wrapper_state = "remote_mode_skipped"
+                cli_status = _subscription_cli_status(cli, target_dir)
+            else:
+                cur_cli = _subscription_cli_status(cli, target_dir)
+                if cur_cli.get("installed") or cur_cli.get("has_backup") or cur_cli.get("registry_recorded"):
+                    u_res, u_code = _uninstall_cli_wrapper(cli, target_dir)
+                    if not u_res.get("ok"):
+                        return jsonify(u_res), u_code
+                    wrapper_state = "restored" if (u_res.get("restored") or []) else "uninstalled"
+                    cli_status = u_res.get("cli_status")
+                else:
+                    wrapper_state = "none"
+                    cli_status = cur_cli
 
-    # uninstall：仅还原/删除带 Maskit 标记或校验匹配的托管封装文件
-    with _sub_fs_lock:
-        reg = _load_wrapper_registry()
-        rec = (reg.get("wrappers") or {}).get(cli) or {}
-        rec_files = rec.get("files") if isinstance(rec.get("files"), dict) else {}
-        expected_names = ["agy", "agy.cmd"] if sys.platform == "win32" else ["agy"]
-        restored = []
-        removed = []
-        skipped = []
-        for name in expected_names:
-            fp = target_dir / name
-            bak_path = target_dir / (name + ".maskit.bak")
-            rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
-            is_managed = _is_maskit_wrapper_file(fp)
-            if not is_managed and fp.is_file() and rec_meta.get("sha256"):
-                try:
-                    is_managed = hashlib.sha256(fp.read_bytes()).hexdigest() == rec_meta["sha256"]
-                except Exception:
-                    is_managed = False
-            if bak_path.is_file() and (is_managed or not fp.exists()):
-                os.replace(bak_path, fp)
-                restored.append(str(fp))
-            elif is_managed and fp.is_file():
-                fp.unlink()
-                removed.append(str(fp))
-            elif fp.is_file():
-                skipped.append(str(fp))
-        if isinstance(reg.get("wrappers"), dict):
-            reg["wrappers"].pop(cli, None)
-            _save_wrapper_registry(reg)
-    status_after = _subscription_cli_status(cli, target_dir)
-    _emit_log(f"[panel] 已卸载 {cli} 局部封装（restored={len(restored)}, removed={len(removed)}）")
+    warnings = []
+    allow_before = None
+    sub_sig_before = None
+    stop_mode_before = None
+    try:
+        ports_before = set(_expected_listen_ports())
+    except Exception:
+        ports_before = set()
+    with cfg_lock:
+        cfg = _load_config_locked()
+        allow_before = _allow_hosts_of(cfg)
+        sub_sig_before = _subscription_restart_signature(cfg)
+        stop_mode_before = str(cfg.get("stop_mode") or "passthrough")
+        sub_obj = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
+        profs = sub_obj.setdefault("profiles", {})
+        profs.setdefault(profile_id, {"enabled": enabled, "mitm_hosts": list(meta.get("mitm_hosts") or [])})
+        profs[profile_id]["enabled"] = bool(enabled)
+        if enabled:
+            sub_obj["enabled"] = True
+        else:
+            any_prof = any(
+                bool((profs.get(pid) or {}).get("enabled"))
+                for pid in DEFAULT_SUBSCRIPTION_PROFILES
+            )
+            sub_obj["enabled"] = bool(any_prof)
+        cfg["subscription_proxy"] = sub_obj
+        cfg = save_config(cfg, warnings)
+
+    restarted = _apply_config_side_effects(
+        cfg, ports_before, sub_sig_before, stop_mode_before, allow_before,
+        pause_reason="官方订阅一键切换",
+    )
+    _emit_log(
+        f"[panel] 官方订阅一键{'启用' if enabled else '停用'}: profile={profile_id} "
+        f"sub_enabled={bool(cfg['subscription_proxy'].get('enabled'))} wrapper={wrapper_state}"
+    )
+    profiles, _wrappers = _subscription_profiles_payload(cfg.get("subscription_proxy"))
     return jsonify({
         "ok": True,
-        "action": "uninstall",
-        "restored": restored,
-        "removed": removed,
-        "skipped": skipped,
-        "cli_status": status_after,
+        "profile_id": profile_id,
+        "enabled": bool(enabled),
+        "wrapper_state": wrapper_state,
+        "cli_status": cli_status,
+        "combined_ca": ca_info,
+        "proxy_restarted": restarted,
+        "proxy_running": bool(proc["p"] and proc["p"].poll() is None),
+        "subscription_proxy": cfg["subscription_proxy"],
+        "profiles": profiles,
     })
 
 

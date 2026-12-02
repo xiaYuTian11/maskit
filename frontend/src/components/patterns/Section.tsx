@@ -20,6 +20,7 @@ import { Hint } from '@/components/common/Hint'
  */
 export function Section({
   id,
+  featureId,
   title,
   icon: Icon,
   hint,
@@ -30,6 +31,7 @@ export function Section({
   contentClassName,
 }: {
   id?: string
+  featureId?: string
   title: ReactNode
   /** 标题左侧图标（16px，单色） */
   icon?: ComponentType<{ className?: string }>
@@ -45,7 +47,7 @@ export function Section({
   contentClassName?: string
 }) {
   return (
-    <Card id={id} className={cn('border bg-card shadow-card', className)}>
+    <Card id={id} data-feature-id={featureId} className={cn('border bg-card shadow-card', className)}>
       <CardHeader className="space-y-1">
         <div className="flex items-center gap-2">
           {Icon ? <Icon className="h-4 w-4 shrink-0 text-muted-foreground" /> : null}

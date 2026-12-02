@@ -28,6 +28,7 @@ import {
   AlertTriangle,
   X,
   Globe,
+  KeyRound,
   Heart,
   FileLock2,
 } from 'lucide-react'
@@ -47,6 +48,7 @@ import { FeatureSpotlight, WhatsNewDialog } from '@/components/onboarding/WhatsN
 import {
   countUnseenFeatures,
   hasUnseenNavFeature,
+  isFirstInstallRun,
   markFeatureSeen,
   readSeenFeatures,
   reconcileUiHints,
@@ -86,6 +88,7 @@ const NAV_ITEMS = [
   { to: '/stats', key: 'stats', icon: BarChart3 },
   { to: '/clients', key: 'clients', icon: Network },
   { to: '/extension', key: 'extension', icon: Globe },
+  { to: '/subscription', key: 'subscription', icon: KeyRound },
   { to: '/files', key: 'files', icon: FileLock2 },
   { to: '/words', key: 'words', icon: ScanSearch },
   { to: '/audit', key: 'audit', icon: ShieldCheck },
@@ -314,6 +317,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
     if (routeLocation.pathname === '/files') {
       setSeenFeatures(markFeatureSeen('files-workbench'))
     }
+    if (routeLocation.pathname === '/subscription') {
+      setSeenFeatures(markFeatureSeen('subscription-channel'))
+    }
   }, [routeLocation.pathname])
   // 后台自动检查发现的新版本号。null = 没有新版/还没查。
   // 更新入口原本只在「设置 → 工具」里，且必须用户主动点「检查更新」才知道有新版——
@@ -389,6 +395,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     if (p === '/words') return t('nav.words')
     if (p === '/clients') return t('nav.clients')
     if (p === '/extension') return t('nav.extension')
+    if (p === '/subscription') return t('nav.subscription')
     if (p === '/files') return t('nav.files')
     if (p === '/audit') return t('nav.audit')
     if (p === '/settings') return t('nav.settings')
@@ -846,14 +853,14 @@ export function AppLayout({ children }: { children: ReactNode }) {
       <OnboardingWizard
         open={onboardingOpen}
         onOpenChange={setOnboardingOpen}
-        firstRun={status ? (status.upstreams?.length ?? 0) === 0 : undefined}
+        firstRun={status ? isFirstInstallRun(status, ONBOARDING_STORAGE_KEY) : undefined}
         backendCompleted={status?.ui_hints?.onboarding_completed}
       />
       <WhatsNewDialog
         open={whatsNewOpen}
         onOpenChange={setWhatsNewOpen}
         currentVersion={status?.version || shellVersion}
-        firstRun={status ? (status.upstreams?.length ?? 0) === 0 : undefined}
+        firstRun={status ? isFirstInstallRun(status, ONBOARDING_STORAGE_KEY) : undefined}
         uiHints={status?.ui_hints}
       />
       <FeatureSpotlight onOpenList={() => setWhatsNewOpen(true)} />

@@ -17,6 +17,7 @@ const AuditPage = lazy(() => import('@/pages/Audit'))
 const WordsPage = lazy(() => import('@/pages/Words'))
 const ClientsPage = lazy(() => import('@/pages/Clients'))
 const ExtensionPage = lazy(() => import('@/pages/Extension'))
+const SubscriptionPage = lazy(() => import('@/pages/Subscription'))
 const FilesPage = lazy(() => import('@/pages/Files'))
 
 function App() {
@@ -170,6 +171,7 @@ function App() {
           <Route path="/words" element={<WordsPage />} />
           <Route path="/clients" element={<ClientsPage />} />
           <Route path="/extension" element={<ExtensionPage />} />
+          <Route path="/subscription" element={<SubscriptionPage />} />
           <Route path="/files" element={<FilesPage />} />
           <Route path="/audit" element={<AuditPage />} />
           <Route path="/settings" element={<SettingsPage />} />

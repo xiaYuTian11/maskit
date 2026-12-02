@@ -6,6 +6,8 @@ import type {
   ShieldConfig,
   SubscriptionPrepareResponse,
   SubscriptionStatusResponse,
+  SubscriptionToggleRequest,
+  SubscriptionToggleResponse,
   SubscriptionWrapperRequest,
   SubscriptionWrapperResponse,
   TodayStats,
@@ -354,6 +356,16 @@ export function manageSubscriptionWrapper(
   payload: SubscriptionWrapperRequest,
 ): Promise<SubscriptionWrapperResponse> {
   return shieldFetch<SubscriptionWrapperResponse>('/api/subscription/wrapper', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 30000,
+  })
+}
+
+export function toggleSubscriptionProfile(
+  payload: SubscriptionToggleRequest,
+): Promise<SubscriptionToggleResponse> {
+  return shieldFetch<SubscriptionToggleResponse>('/api/subscription/toggle', {
     method: 'POST',
     body: JSON.stringify(payload),
     timeoutMs: 30000,

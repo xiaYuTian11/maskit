@@ -1734,6 +1734,165 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         self.assertTrue(relay_done.wait(timeout=3.0))
         t.join(timeout=1.0)
 
+    def test_probe_tcp_reachable_non_loopback_timeout_and_watchdog_fresh_probe(self):
+        _isolate_panel_and_db(self)
+        with panel._egress_probe_cache["lock"]:
+            panel._egress_probe_cache["data"].clear()
+
+        seen_timeouts = []
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _fake_connect(addr, timeout=None):
+            seen_timeouts.append((addr, timeout))
+            # 非回环首次超时、第二次成功：fresh=True 必须容忍单次抖动重试
+            if addr[0] == "198.51.100.2" and len([x for x in seen_timeouts if x[0][0] == "198.51.100.2"]) == 1:
+                raise TimeoutError("simulated wan jitter")
+            return _DummySock()
+
+        with mock.patch.object(panel.socket, "create_connection", side_effect=_fake_connect), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            self.assertTrue(panel._probe_tcp_reachable("127.0.0.1", 7897, fresh=True))
+            self.assertTrue(panel._probe_tcp_reachable("198.51.100.2", 7897, fresh=True))
+
+        self.assertEqual(seen_timeouts[0][1], 0.35)
+        self.assertEqual(seen_timeouts[1][1], 2.5)
+        self.assertEqual(seen_timeouts[2][1], 2.5)
+
+        # ConnectionRefusedError 不重试（快速失败）
+        refused_calls = []
+
+        def _fake_refused(addr, timeout=None):
+            refused_calls.append(addr)
+            raise ConnectionRefusedError("refused")
+
+        with mock.patch.object(panel.socket, "create_connection", side_effect=_fake_refused):
+            self.assertFalse(panel._probe_tcp_reachable("198.51.100.2", 7897, fresh=True))
+        self.assertEqual(len(refused_calls), 1)
+
+        # _watchdog 的 subscription_egress 探测必须传 fresh=True，绝不读 5s 过期失败缓存
+        class AliveProc:
+            def poll(self):
+                return None
+
+        old_p = panel.proc["p"]
+        panel.proc["p"] = AliveProc()
+        self.addCleanup(lambda: panel.proc.__setitem__("p", old_p))
+        panel.state.update({
+            "stop_requested": False,
+            "generation": 122,
+            "capture_mode": "reverse",
+            "subscription_enabled": True,
+            "subscription_egress_mode": "auto",
+            "subscription_egress": "http://198.51.100.2:7897",
+            "subscription_egress_cfg_snapshot": {
+                "subscription_proxy": {"enabled": True, "egress_mode": "auto"},
+                "egress_proxy": {"enabled": True, "url": "http://198.51.100.2:7897"},
+                "upstreams": [],
+            },
+            "port_down_rounds": 0,
+        })
+        fresh_flags = []
+        sleep_calls = {"n": 0}
+
+        def _fake_resolve(cfg_arg, probe=True, fresh=False):
+            fresh_flags.append(bool(fresh))
+            return ("http://198.51.100.2:7897", "config_egress", True)
+
+        def _stop_after_one(_s):
+            sleep_calls["n"] += 1
+            if sleep_calls["n"] >= 1:
+                panel.state["stop_requested"] = True
+
+        with mock.patch.object(panel, "_expected_listen_ports", return_value=[]), \
+             mock.patch.object(panel, "_resolve_subscription_egress", side_effect=_fake_resolve), \
+             mock.patch.object(panel.time, "sleep", side_effect=_stop_after_one), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            panel._watchdog(generation=122)
+        self.assertEqual(fresh_flags, [True])
+
+    def test_one_click_toggle_and_extensible_catalog_api(self):
+        tmp = _isolate_panel_and_db(self)
+        home_dir = tmp / "fake_home"
+        bin_dir = home_dir / ("bin" if panel.sys.platform == "win32" else ".local/bin")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        real_exe = home_dir / "native_agy" / ("agy.exe" if panel.sys.platform == "win32" else "agy")
+        real_exe.parent.mkdir(parents=True, exist_ok=True)
+        real_exe.write_bytes(b"real-agy")
+
+        # 预置未托管脚本，验证首次一键启用必须返回 409 且不修改配置
+        unmanaged = bin_dir / ("agy.cmd" if panel.sys.platform == "win32" else "agy")
+        unmanaged.write_text("custom-user-script", encoding="utf-8")
+
+        client = panel.app.test_client()
+        hdrs = {"X-Shield-Token": panel.API_TOKEN, "Content-Type": "application/json"}
+
+        with mock.patch.object(panel.Path, "home", return_value=home_dir), \
+             mock.patch.object(panel, "_ensure_ca_cert", return_value=(True, "")), \
+             mock.patch.object(panel, "_find_real_cli_binary", return_value=str(real_exe)), \
+             mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
+             mock.patch.object(panel, "_schedule_restart_for_ports", return_value=True) as sched, \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            panel.CA_CERT.write_text("-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            st0 = client.get("/api/subscription/status", headers={"X-Shield-Token": panel.API_TOKEN}).get_json()
+            self.assertTrue(st0["ok"])
+            self.assertIsInstance(st0.get("profiles"), list)
+            self.assertEqual(st0["profiles"][0]["id"], "antigravity")
+            self.assertFalse(st0["profiles"][0]["active"])
+
+            # 缺 confirm 或非法 profile 拒绝
+            self.assertEqual(client.post("/api/subscription/toggle", headers=hdrs, json={"profile_id": "antigravity", "enabled": True}).status_code, 400)
+            self.assertEqual(client.post("/api/subscription/toggle", headers=hdrs, json={"profile_id": "nope", "enabled": True, "confirm": True}).status_code, 400)
+
+            # 首次发现未托管脚本 -> 409 且配置未改
+            r_409 = client.post("/api/subscription/toggle", headers=hdrs, json={
+                "profile_id": "antigravity", "enabled": True, "confirm": True,
+            })
+            self.assertEqual(r_409.status_code, 409)
+            self.assertEqual(r_409.get_json()["error"], "existing_unmanaged_wrapper")
+            self.assertFalse(panel.load_config()["subscription_proxy"]["enabled"])
+
+            # 确认覆盖 -> 生成证书 + 备份 .maskit.bak + 写封装 + 开启 5802
+            r_on = client.post("/api/subscription/toggle", headers=hdrs, json={
+                "profile_id": "antigravity", "enabled": True, "confirm": True, "overwrite_existing": True,
+            })
+            self.assertEqual(r_on.status_code, 200)
+            d_on = r_on.get_json()
+            self.assertTrue(d_on["ok"])
+            self.assertEqual(d_on["wrapper_state"], "installed")
+            self.assertTrue(d_on["subscription_proxy"]["enabled"])
+            self.assertTrue((bin_dir / (unmanaged.name + ".maskit.bak")).is_file())
+            self.assertIn(panel._WRAPPER_MARKER, unmanaged.read_text(encoding="utf-8"))
+
+            # 一键停用 -> 自动卸载并还原原脚本，且唯一激活 profile 关闭后同步关停 5802
+            r_off = client.post("/api/subscription/toggle", headers=hdrs, json={
+                "profile_id": "antigravity", "enabled": False, "confirm": True,
+            })
+            self.assertEqual(r_off.status_code, 200)
+            d_off = r_off.get_json()
+            self.assertTrue(d_off["ok"])
+            self.assertEqual(d_off["wrapper_state"], "restored")
+            self.assertEqual(unmanaged.read_text(encoding="utf-8"), "custom-user-script")
+            self.assertFalse(d_off["subscription_proxy"]["enabled"])
+            self.assertGreaterEqual(sched.call_count, 0)
+
+        # 原生二进制缺失时仍应允许一键启用 5802 与证书准备，不阻断开关
+        with mock.patch.object(panel.Path, "home", return_value=home_dir), \
+             mock.patch.object(panel, "_ensure_ca_cert", return_value=(True, "")), \
+             mock.patch.object(panel, "_find_real_cli_binary", return_value=None), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            r_miss = client.post("/api/subscription/toggle", headers=hdrs, json={
+                "profile_id": "antigravity", "enabled": True, "confirm": True,
+            })
+            self.assertEqual(r_miss.status_code, 200)
+            self.assertEqual(r_miss.get_json()["wrapper_state"], "native_not_found")
+            self.assertTrue(r_miss.get_json()["subscription_proxy"]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

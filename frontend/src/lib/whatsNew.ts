@@ -28,6 +28,35 @@ export function hadFirstSeenBeforeLoad(): boolean {
   return HAD_FIRST_SEEN_BEFORE_LOAD
 }
 
+/** 综合判断当前是否处于全新首次安装：
+ *  `default_config()` / `config.example.json` 预填了 3 条示例上游，`upstreams.length === 0` 在新装下恒为 false，
+ *  因此必须结合 `wizard_recommended` 与本地/后端引导痕迹识别真正的新装用户，避免老用户升级时误弹。 */
+export function isFirstInstallRun(
+  status: {
+    upstreams?: unknown[]
+    wizard_recommended?: boolean
+    ui_hints?: Partial<UiHints>
+  },
+  onboardingStorageKey = 'maskit_onboarding_completed',
+): boolean {
+  if ((status.upstreams?.length ?? 0) === 0) return true
+  if (!status.wizard_recommended) return false
+  if (status.ui_hints?.onboarding_completed) return false
+  if (status.ui_hints?.whats_new_seen_version) return false
+  if ((status.ui_hints?.whats_new_seen_features?.length ?? 0) > 0) return false
+  if (readSeenVersion()) return false
+  if (readSeenFeatures().size > 0) return false
+  if (HAD_FIRST_SEEN_BEFORE_LOAD) return false
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(onboardingStorageKey) === '1') {
+      return false
+    }
+  } catch {
+    // 忽略受限存储异常
+  }
+  return true
+}
+
 export interface FeatureHighlight {
   id: string
   since: string
@@ -35,7 +64,7 @@ export interface FeatureHighlight {
   navId?: string
   settingsTab?: string
   targetId: string
-  icon: 'files' | 'visual'
+  icon: 'files' | 'visual' | 'subscription'
   titleKey: string
   descKey: string
 }
@@ -51,6 +80,16 @@ export interface SpotlightPayload {
 }
 
 export const WHATS_NEW_ITEMS: FeatureHighlight[] = [
+  {
+    id: 'subscription-channel',
+    since: '0.22.1',
+    route: '/subscription',
+    navId: 'subscription',
+    targetId: 'subscription-one-click-card',
+    icon: 'subscription',
+    titleKey: 'whatsNew.item.subscription.title',
+    descKey: 'whatsNew.item.subscription.desc',
+  },
   {
     id: 'files-workbench',
     since: '0.22.0',
