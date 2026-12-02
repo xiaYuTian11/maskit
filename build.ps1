@@ -350,9 +350,10 @@ $signKey = Join-Path $env:USERPROFILE ".tauri\maskit-updater.key"
 # CI 可直接注入 TAURI_SIGNING_PRIVATE_KEY；本机才回退到仓库外的 key 文件。
 # 私钥只保存在当前 PowerShell 变量中，并仅通过 ProcessStartInfo 传给 tauri 子进程，
 # 不写入项目、不落盘到日志，也不污染父进程环境。
-$signKeyContent = $env:TAURI_SIGNING_PRIVATE_KEY
-$signKeyPassword = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-if ([string]::IsNullOrWhiteSpace($signKeyContent)) {
+# Unsigned validation builds do not inspect signing credentials at all.
+$signKeyContent = if ($Unsigned) { "" } else { $env:TAURI_SIGNING_PRIVATE_KEY }
+$signKeyPassword = if ($Unsigned) { "" } else { $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD }
+if (-not $Unsigned -and [string]::IsNullOrWhiteSpace($signKeyContent)) {
     if (-not (Test-Path $signKey) -and -not $Unsigned) {
         Restore-Version
         Write-Error "缺少更新签名私钥: $signKey`n生成: frontend\node_modules\.bin\tauri.cmd signer generate -w `"$signKey`" -p `"`""
@@ -546,11 +547,15 @@ if ($ReleaseOnly) {
     Write-Host "`n完成: 数据面具 Maskit v$newVer [$modeLabel] 已构建（未安装、未启动、未触碰运行中的实例）" -ForegroundColor Cyan
     Write-Host "安装包: $bundle" -ForegroundColor Cyan
 
-    # 自动组装 latest.json 更新元数据
-    $latestJsonPath = "src-tauri\target\release\bundle\nsis\latest.json"
+    # 预发布只生成 beta.json；不能与正式更新清单混用。
+    $manifestName = if ($newVer.Contains("-")) { "beta.json" } else { "latest.json" }
+    $manifestPath = Join-Path (Split-Path -Parent $bundle) $manifestName
     if (-not $unsignedBuild -and (Test-Path $sig)) {
-        & $py313 scripts\generate-latest-json.py (Split-Path -Parent $bundle) --tag "v$newVer"
-        Write-Host "已自动组装更新元数据: $latestJsonPath" -ForegroundColor Green
+        & $py313 scripts\generate-latest-json.py (Split-Path -Parent $bundle) --tag "v$newVer" --manifest $manifestName
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $manifestPath)) {
+            Restore-Version; Write-Error "更新清单生成失败: $manifestPath"; exit 1
+        }
+        Write-Host "已自动组装更新元数据: $manifestPath" -ForegroundColor Green
     }
 
     # 扩展 zip：桌面安装包不含扩展（bundle.resources 只有 resources/engine/），而网页版 AI

@@ -125,7 +125,18 @@ export interface SubscriptionStatusResponse {
   subscription_proxy: SubscriptionProxyConfig
   profiles?: SubscriptionProfileDescriptor[]
   wrappers?: Record<string, SubscriptionCliStatus>
+  /** 订阅通道是否正在监听（独立于主通道，供订阅页展示） */
+  listening: boolean
+  /** 当前运行环境是否支持本机订阅通道。Docker / 远程访问下为 false */
+  supported: boolean
+  /** 不支持时的原因码（如 remote_mode / container），支持时为空串 */
+  unsupported_reason: string
+  /** 兼容字段：早期前端按 5802 命名，值为订阅端口是否在监听 */
   listening_5802: boolean
+  /** 订阅通道独立进程是否存活（与主通道 proxy_running 正交） */
+  subscription_running: boolean
+  /** 订阅通道最近一次失败原因（空串 = 无错误）。订阅页用它展示 channelError */
+  last_error: string
   proxy_running: boolean
   fallback_mode: string
   effective_egress: string
@@ -231,6 +242,18 @@ export interface ProxyStatus {
   response_scan: boolean
   /** 敏感词统计是否记录明文（默认 true）。关闭后 daily_words 只存打码形态 */
   record_plaintext_words: boolean
+  /** 更新检查是否纳入 Beta 预发布版本（默认 false）。更新偏好，与代理启停无关 */
+  update_include_beta?: boolean
+  /** 订阅通道是否在配置里启用（用户意图，不代表进程已就绪） */
+  subscription_enabled?: boolean
+  /** 订阅通道独立进程是否存活。**与 proxy_running 正交**：主通道正常、订阅失败时
+   *  这里为 false 且 subscription_last_error 有值；总启停仍只由顶栏控制 */
+  subscription_running?: boolean
+  /** 订阅通道监听端口（默认 5803；旧显式通道仍为 5802） */
+  subscription_port?: number
+  subscription_port_listening?: boolean
+  /** 订阅通道最近一次失败原因（空串 = 无错误），不影响主代理 */
+  subscription_last_error?: string
   stream_response: boolean
   stream_exclude_hosts: string[]
   stop_mode: 'error' | 'passthrough' | 'block'
@@ -313,8 +336,6 @@ export interface ProxyStatus {
   lan_urls?: string[]
   /** MASKIT_PANEL_TOKEN 太短/非 ASCII 被忽略（面板改用随机 token），前端弹一次性提醒 */
   panel_token_env_rejected?: boolean
-  subscription_enabled?: boolean
-  subscription_port_listening?: boolean
   subscription_egress?: string
 }
 
@@ -663,6 +684,8 @@ export interface ShieldConfig {
   /** 更新检查源（留空 = 内置源：GitHub 静态 latest.json → GitHub API）。
    *  国内/内网服务器连不上 GitHub 时填镜像或自建中转。 */
   update_check_url?: string
+  /** 更新检查纳入预发布（Beta）版本，默认 false。与代理启停无关 */
+  update_include_beta?: boolean
   autostart: boolean
   auto_start_proxy: boolean
   start_minimized: boolean

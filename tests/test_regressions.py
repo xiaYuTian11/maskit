@@ -3195,7 +3195,8 @@ class StabilityFixTests(unittest.TestCase):
 
         attempts = {"n": 0}
 
-        def fake_start_proxy():
+        def fake_start_proxy(include_subscription=True):
+            self.assertFalse(include_subscription, "main watchdog must not restart subscription")
             attempts["n"] += 1
             panel.state["generation"] = panel.state.get("generation", 0) + 1  # 真实行为
             if attempts["n"] >= 3:

@@ -1,7 +1,7 @@
 /**
  * 官方订阅独立工作台（/subscription）：
  * - 由后端 `DEFAULT_SUBSCRIPTION_PROFILES` + `_SUBSCRIPTION_CLI_SPECS` 驱动多客户端标签页；
- * - 主流路径「一键启用 / 一键停用」自动串联：合并证书 + 受控 ~/.bin 封装备份写入/还原 + 5802 开关；
+ * - 「一键启用 / 一键停用」只配置合并证书与受控 ~/.bin 封装；代理运行统一由右上角启停控制；
  * - 出口代理、SNI 白名单与 Orca/Shell 环境变量默认收进「高级设置」，保持日常视图轻量直观。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -14,7 +14,6 @@ import {
   ChevronUp,
   Copy,
   KeyRound,
-  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -50,7 +49,7 @@ import {
   prepareSubscriptionChannel,
   toggleSubscriptionProfile,
 } from '@/api/settings'
-import { getStatus, startProxy } from '@/api/proxy'
+import { getStatus } from '@/api/proxy'
 import { useI18n } from '@/lib/i18n'
 import { ShieldApiError } from '@/lib/shield-fetch'
 import { toast } from '@/lib/toast'
@@ -73,7 +72,7 @@ const DEFAULT_SUB_HOSTS = ['daily-cloudcode-pa.googleapis.com']
 
 const DEFAULT_SUB_CFG: SubscriptionProxyConfig = {
   enabled: false,
-  port: 5802,
+  port: 5803,
   egress_mode: 'auto',
   egress_url: '',
   profiles: {
@@ -163,7 +162,6 @@ export default function SubscriptionPage() {
 
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [savingAdv, setSavingAdv] = useState(false)
-  const [startingProxy, setStartingProxy] = useState(false)
   const [preparing, setPreparing] = useState(false)
   const [wrapperBusy, setWrapperBusy] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -174,11 +172,16 @@ export default function SubscriptionPage() {
   const [draftEgressUrl, setDraftEgressUrl] = useState<string | null>(null)
   const [envFmt, setEnvFmt] = useState<EnvFormat>('orca')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [startingGrace, setStartingGrace] = useState(false)
   const delayedRefreshRef = useRef<number | null>(null)
+  const graceTimerRef = useRef<number | null>(null)
 
   useEffect(() => () => {
     if (delayedRefreshRef.current !== null) {
       window.clearTimeout(delayedRefreshRef.current)
+    }
+    if (graceTimerRef.current !== null) {
+      window.clearTimeout(graceTimerRef.current)
     }
   }, [])
 
@@ -199,11 +202,41 @@ export default function SubscriptionPage() {
     }, 1800)
   }
 
-  const listening5802 = Boolean(status?.subscription_port_listening ?? subData?.listening_5802)
+  const subscriptionRunning = Boolean(status?.subscription_running ?? subData?.subscription_running)
   const proxyRunning = Boolean(status?.proxy_running ?? subData?.proxy_running)
-  const fallbackMode = String(status?.fallback_mode ?? subData?.fallback_mode ?? '')
-  const remoteMode = Boolean(subData?.remote_mode)
-  const portNum = subCfg.port || 5802
+  const remoteMode = subData?.supported === false || Boolean(subData?.remote_mode)
+  const unsupportedHint = subData?.unsupported_reason === 'subscription_local_capture_not_supported'
+    ? t('subscription.localCaptureUnsupported') : t('settings.subscription.remoteModeNotice')
+  const portNum = subCfg.port || 5803
+  const subErrorRaw = useMemo(() => {
+    const raw = (status?.subscription_last_error || subData?.last_error || '').trim()
+    if (!raw || raw === 'remote_subscription_not_supported' || raw === 'subscription_local_capture_not_supported') {
+      return ''
+    }
+    return raw
+  }, [status?.subscription_last_error, subData?.last_error])
+  const subErrorText = (() => {
+    if (subErrorRaw.startsWith('subscription_port_occupied:')) {
+      return tf('subscription.errPortOccupied', { port: subErrorRaw.split(':')[1] || String(portNum) })
+    }
+    if (subErrorRaw === 'subscription_egress_unreachable') {
+      return t('subscription.errEgressUnreachable')
+    }
+    if (subErrorRaw === 'subscription_start_failed') {
+      return t('subscription.errStartFailed')
+    }
+    return subErrorRaw ? tf('subscription.channelError', { e: subErrorRaw }) : t('subscription.unavailableHint')
+  })()
+
+  useEffect(() => {
+    if (subscriptionRunning || subErrorRaw || !subCfg.enabled || !proxyRunning) {
+      setStartingGrace(false)
+      if (graceTimerRef.current !== null) {
+        window.clearTimeout(graceTimerRef.current)
+        graceTimerRef.current = null
+      }
+    }
+  }, [subscriptionRunning, subErrorRaw, subCfg.enabled, proxyRunning])
   const egressMode = (subCfg.egress_mode || 'auto') as 'auto' | 'custom' | 'direct'
   const uiEgressMode = draftMode ?? egressMode
   const uiEgressUrl = draftEgressUrl ?? (subCfg.egress_url ?? '')
@@ -269,6 +302,14 @@ export default function SubscriptionPage() {
       }
       setConflictModal(null)
       if (enable) {
+        setStartingGrace(true)
+        if (graceTimerRef.current !== null) {
+          window.clearTimeout(graceTimerRef.current)
+        }
+        graceTimerRef.current = window.setTimeout(() => {
+          graceTimerRef.current = null
+          setStartingGrace(false)
+        }, 2500)
         if (res.wrapper_state === 'native_not_found') {
           toast(tf('subscription.oneClickEnableOkNoBin', { cli: profile.command_hint || profile.id }))
           setAdvancedOpen(true)
@@ -330,24 +371,6 @@ export default function SubscriptionPage() {
       }
     } finally {
       setWrapperBusy(false)
-    }
-  }
-
-  const handleStartMainProxy = async () => {
-    if (startingProxy) return
-    setStartingProxy(true)
-    try {
-      const r = await startProxy()
-      if (!r.ok) {
-        toast(r.message || r.error || t('layout.proxyStartFail'), 'error')
-        return
-      }
-      toast(t('layout.proxyStartedToast'))
-      scheduleSettledRefresh()
-    } catch (e) {
-      toast(tf('layout.opFail', { e: String(e) }), 'error')
-    } finally {
-      setStartingProxy(false)
     }
   }
 
@@ -427,43 +450,10 @@ export default function SubscriptionPage() {
     return t('settings.subscription.egressSrcDirect')
   }
 
-  const channelStateBadge = () => {
-    if (!subCfg.enabled) {
-      return (
-        <Badge variant="outline" className="text-2xs text-muted-foreground">
-          {t('settings.subscription.stateDisabled')}
-        </Badge>
-      )
-    }
-    if (proxyRunning && listening5802) {
-      return (
-        <Badge variant="outline" className="gap-1 border-success/40 bg-success/10 text-2xs font-medium text-success-ink">
-          <CheckCircle2 className="h-3 w-3" />
-          {t('settings.subscription.stateListening')}
-        </Badge>
-      )
-    }
-    if (listening5802 && fallbackMode) {
-      return (
-        <Badge variant="outline" className="gap-1 border-warning/40 bg-warning/10 text-2xs font-medium text-warning-ink">
-          <AlertTriangle className="h-3 w-3" />
-          {fallbackMode === 'passthrough'
-            ? t('settings.subscription.statePassthrough')
-            : t('settings.subscription.stateErrorStandby')}
-        </Badge>
-      )
-    }
-    return (
-      <Badge variant="outline" className="text-2xs text-muted-foreground">
-        {t('settings.subscription.stateIdle')}
-      </Badge>
-    )
-  }
-
   const envBlockText = (() => {
     if (!subData) return ''
     if (envFmt === 'orca') return JSON.stringify(subData.env_preview ?? {}, null, 2)
-    return subData.snippets?.[envFmt] ?? ''
+    return (subData.snippets?.[envFmt] ?? '').replaceAll('__MASKIT_CLI__', activeProfile?.cli || 'agy')
   })()
 
   const verifyCommandFor = (profile: SubscriptionProfileDescriptor) => {
@@ -477,30 +467,6 @@ export default function SubscriptionPage() {
         title={t('subscription.pageTitle')}
         subtitle={t('subscription.pageSubtitle')}
         actions={
-          <>
-            {channelStateBadge()}
-            {!proxyRunning && subCfg.enabled && (
-              <Button size="sm" onClick={handleStartMainProxy} disabled={startingProxy}>
-                <Play className="mr-1 h-3.5 w-3.5" />
-                {t('subscription.startProxyNow')}
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void subQuery.refetch()}
-              disabled={subQuery.isFetching}
-            >
-              <RefreshCw className={cn('mr-1 h-3.5 w-3.5', subQuery.isFetching && 'animate-spin')} />
-              {t('common.refresh')}
-            </Button>
-          </>
-        }
-      />
-
-      {/* 通道运行摘要条 */}
-      <Toolbar
-        actions={
           <Button
             size="sm"
             variant="ghost"
@@ -512,44 +478,13 @@ export default function SubscriptionPage() {
             {advancedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </Button>
         }
-      >
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t('subscription.endpointLabel')}</span>
-            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-              127.0.0.1:{portNum}
-            </code>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t('subscription.egressLabel')}</span>
-            <span className="font-mono text-[11px]">
-              {effectiveEgress || t('settings.subscription.egressSrcDirect')}
-            </span>
-            <span className="text-2xs text-muted-foreground">({egressSourceLabel(egressSource)})</span>
-            {!egressReachable && (
-              <Badge variant="outline" className="border-destructive/40 bg-destructive/10 text-2xs text-destructive-ink">
-                {t('settings.subscription.egressUnreachable')}
-              </Badge>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">{t('subscription.caLabel')}</span>
-            <Badge
-              variant="outline"
-              className={cn(
-                'text-2xs',
-                subData?.combined_ca_exists
-                  ? 'border-success/40 bg-success/10 text-success-ink'
-                  : 'text-muted-foreground',
-              )}
-            >
-              {subData?.combined_ca_exists
-                ? t('settings.subscription.caReady')
-                : t('settings.subscription.caMissing')}
-            </Badge>
-          </div>
-        </div>
-      </Toolbar>
+      />
+
+      {remoteMode && (
+        <p role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+          {unsupportedHint}
+        </p>
+      )}
 
       {/* 客户端标签页（由后端 DEFAULT_SUBSCRIPTION_PROFILES 表驱动） */}
       <Tabs
@@ -560,30 +495,13 @@ export default function SubscriptionPage() {
         }}
         className="space-y-4"
       >
-        <div className="flex flex-wrap items-center gap-2">
+        {profiles.length > 1 && (
           <TabsList>
             {profiles.map((p) => (
-              <TabsTrigger key={p.id} value={p.id} className="gap-2">
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full',
-                    p.active ? 'bg-success' : 'bg-muted-foreground/40',
-                  )}
-                />
-                <span>{p.name}</span>
-                {p.protocol && (
-                  <span className="rounded bg-muted px-1 py-0.2 font-mono text-[10px] text-muted-foreground">
-                    {p.protocol}
-                  </span>
-                )}
-              </TabsTrigger>
+              <TabsTrigger key={p.id} value={p.id}>{p.name}</TabsTrigger>
             ))}
           </TabsList>
-          <div className="flex items-center gap-1 rounded-md border border-dashed px-2.5 py-1 text-2xs text-muted-foreground">
-            <span>{t('subscription.extensibleBadge')}</span>
-            <Hint text={t('subscription.extensibleHint')} />
-          </div>
-        </div>
+        )}
 
         {profiles.map((profile) => {
           const cliStatus = profile.cli_status ?? (profile.cli === 'agy' ? subData?.cli_status : null)
@@ -595,34 +513,12 @@ export default function SubscriptionPage() {
 
           return (
             <TabsContent key={profile.id} value={profile.id} className="space-y-4">
-              {/* 主工作区：一键启停 + 运行态与快速验证 */}
+              {/* 主工作区：订阅配置 + 快速验证 */}
               <Section
                 featureId="subscription-one-click-card"
                 title={profile.name}
                 icon={KeyRound}
                 hint={t('settings.subscription.scopeNotice')}
-                badge={
-                  <div className="flex items-center gap-1.5">
-                    {profile.vendor && (
-                      <Badge variant="outline" className="text-2xs">
-                        {profile.vendor}
-                      </Badge>
-                    )}
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        'text-2xs',
-                        profile.active
-                          ? 'border-success/40 bg-success/10 text-success-ink'
-                          : 'text-muted-foreground',
-                      )}
-                    >
-                      {profile.active
-                        ? (wrapperReady ? t('settings.subscription.wrapperInstalled') : t('subscription.activeEnvBadge'))
-                        : t('settings.subscription.stateDisabled')}
-                    </Badge>
-                  </div>
-                }
                 desc={summaryText}
               >
                 {!profile.active ? (
@@ -638,7 +534,7 @@ export default function SubscriptionPage() {
                     <Button
                       size="sm"
                       className="shrink-0"
-                      disabled={busy}
+                      disabled={busy || remoteMode}
                       loading={busy}
                       onClick={() => void handleOneClickToggle(profile, true)}
                     >
@@ -655,7 +551,8 @@ export default function SubscriptionPage() {
                           <p className="text-xs font-medium text-foreground">
                             {tf('subscription.activeBanner', { cmd: profile.command_hint || profile.id })}
                           </p>
-                          <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
+                          <p className="text-2xs leading-relaxed text-muted-foreground">{t('subscription.automaticHint')}</p>
+                          {advancedOpen && <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
                             <span>
                               {wrapperReady
                                 ? t('settings.subscription.wrapperInstalled')
@@ -669,7 +566,7 @@ export default function SubscriptionPage() {
                             {cliStatus?.target_dir && wrapperReady && (
                               <code className="truncate font-mono text-[11px]">{cliStatus.target_dir}</code>
                             )}
-                          </div>
+                          </div>}
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -715,9 +612,17 @@ export default function SubscriptionPage() {
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                           <span>{t('subscription.proxyStoppedHint')}</span>
                         </div>
-                        <Button size="xs" variant="outline" onClick={handleStartMainProxy} disabled={startingProxy}>
-                          {t('subscription.startProxyNow')}
-                        </Button>
+
+                      </div>
+                    )}
+
+                    {!remoteMode && proxyRunning && !subscriptionRunning && subCfg.enabled && (Boolean(subErrorRaw) || !startingGrace) && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-md border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning-ink"
+                      >
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{subErrorText}</span>
                       </div>
                     )}
 
@@ -735,37 +640,86 @@ export default function SubscriptionPage() {
                     )}
 
                     {/* 快捷验证命令 */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-2xs text-muted-foreground">{t('subscription.quickVerifyLabel')}</div>
-                        <code className="block truncate font-mono text-xs">{verifyCommandFor(profile)}</code>
+                    {!remoteMode && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-2xs text-muted-foreground">{t('subscription.quickVerifyLabel')}</div>
+                          <code className="block truncate font-mono text-xs">{verifyCommandFor(profile)}</code>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 shrink-0"
+                          onClick={() => void doCopy(`verify-${profile.id}`, verifyCommandFor(profile))}
+                        >
+                          {copiedKey === `verify-${profile.id}` ? (
+                            <Check className="mr-1 h-3 w-3 text-success-ink" />
+                          ) : (
+                            <Copy className="mr-1 h-3 w-3" />
+                          )}
+                          {t('subscription.copyVerifyCmd')}
+                        </Button>
                       </div>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-7 shrink-0"
-                        onClick={() => void doCopy(`verify-${profile.id}`, verifyCommandFor(profile))}
-                      >
-                        {copiedKey === `verify-${profile.id}` ? (
-                          <Check className="mr-1 h-3 w-3 text-success-ink" />
-                        ) : (
-                          <Copy className="mr-1 h-3 w-3" />
-                        )}
-                        {t('subscription.copyVerifyCmd')}
-                      </Button>
-                    </div>
+                    )}
                   </div>
                 )}
               </Section>
 
-              {/* 高级设置（默认折叠：5802 出口上游代理 + SNI 白名单 + 作用域 env 片段） */}
+              {/* 高级设置（默认折叠：5803 出口上游代理 + SNI 白名单 + 作用域 env 片段） */}
               {advancedOpen && (
                 <Section
                   title={t('subscription.advancedToggle')}
                   icon={SlidersHorizontal}
                   className="animate-page-enter"
                 >
-                  {/* 1. 5802 出口上游代理 */}
+                  {/* 日常隐藏诊断；故障时可在这里刷新端口、出口和证书状态。 */}
+                  <Toolbar
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => void subQuery.refetch()} disabled={subQuery.isFetching}>
+                        <RefreshCw className={cn('mr-1 h-3.5 w-3.5', subQuery.isFetching && 'animate-spin')} />
+                        {t('common.refresh')}
+                      </Button>
+                    }
+                  >
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground">{t('subscription.endpointLabel')}</span>
+                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                          127.0.0.1:{portNum}
+                        </code>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground">{t('subscription.egressLabel')}</span>
+                        <span className="font-mono text-[11px]">
+                          {effectiveEgress || t('settings.subscription.egressSrcDirect')}
+                        </span>
+                        <span className="text-2xs text-muted-foreground">({egressSourceLabel(egressSource)})</span>
+                        {!egressReachable && (
+                          <Badge variant="outline" className="border-destructive/40 bg-destructive/10 text-2xs text-destructive-ink">
+                            {t('settings.subscription.egressUnreachable')}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-muted-foreground">{t('subscription.caLabel')}</span>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            'text-2xs',
+                            subData?.combined_ca_exists
+                              ? 'border-success/40 bg-success/10 text-success-ink'
+                              : 'text-muted-foreground',
+                          )}
+                        >
+                          {subData?.combined_ca_exists
+                            ? t('settings.subscription.caReady')
+                            : t('settings.subscription.caMissing')}
+                        </Badge>
+                      </div>
+                    </div>
+                  </Toolbar>
+
+                  {/* 1. 5803 出口上游代理 */}
                   <div className="space-y-2 border-b border-border/60 pb-4">
                     <div className="flex items-center gap-1.5">
                       <Label className="text-xs font-semibold">{t('settings.subscription.egressTitle')}</Label>
@@ -847,7 +801,8 @@ export default function SubscriptionPage() {
                           <span>{host}</span>
                           <button
                             type="button"
-                            className="text-muted-foreground hover:text-destructive-ink"
+                            disabled={savingAdv}
+                            className="text-muted-foreground hover:text-destructive-ink disabled:opacity-40"
                             onClick={() =>
                               void patchSub(['profiles', profile.id, 'mitm_hosts'], [host], 'list_remove')
                             }
@@ -892,7 +847,7 @@ export default function SubscriptionPage() {
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={preparing}
+                        disabled={preparing || remoteMode}
                         onClick={() => void handlePrepareCa()}
                       >
                         <RefreshCw className={cn('mr-1 h-3 w-3', preparing && 'animate-spin')} />
@@ -908,12 +863,6 @@ export default function SubscriptionPage() {
                             sha256:{subData.combined_ca_sha256.slice(0, 12)}…
                           </code>
                         )}
-                      </div>
-                    )}
-
-                    {remoteMode && (
-                      <div className="rounded-md border border-border bg-muted/30 px-2.5 py-2 text-2xs text-muted-foreground">
-                        {t('settings.subscription.remoteModeNotice')}
                       </div>
                     )}
 

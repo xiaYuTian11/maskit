@@ -17,6 +17,10 @@ latest.json 的 `notes` 是**客户端更新弹窗**里唯一会显示给用户�
 4. 只截取**本版本**章节，不能越过下一个 `## [` 标题把别的版本的条目算进来。
 """
 import importlib.util
+import json
+import sys
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -153,6 +157,109 @@ class PickSignableTests(unittest.TestCase):
 
     def test_empty_input_returns_none(self):
         self.assertIsNone(glj._pick_sig([], "v1.0.0"))
+
+
+class ManifestChannelTests(unittest.TestCase):
+    """通道隔离：预发布只能产 beta.json，正式版才产 latest.json。
+
+    为什么必须在脚本内 fail-closed：`releases/latest` 永远指向最新正式版，一旦某个
+    预发布 Release 里出现 latest.json，全体现网正式版客户端的更新端点就会被指到
+    预发布上（发出去收不回）。只靠 workflow 里「记得别上传」是纸面约定——重跑、
+    手工补传、复制粘贴都会绕过它，所以脚本本身要拒绝。
+    """
+
+    def test_prerelease_tag_rule_matches_release_workflow(self):
+        for tag in ("v0.5.0-beta.1", "v1.2.3-dev", "v2.0.0-rc.1"):
+            self.assertTrue(glj.is_prerelease_tag(tag), tag)
+        for tag in ("v0.5.0", "v1.0.0", "0.22.10"):
+            self.assertFalse(glj.is_prerelease_tag(tag), tag)
+
+    def _run(self, tag, manifest, tmpdir):
+        sig = Path(tmpdir) / "Maskit_0.5.0-beta.1_x64-setup.exe.sig"
+        sig.write_text("sig", encoding="utf-8")
+        argv = ["generate-latest-json.py", str(tmpdir), "--tag", tag, "--manifest", manifest]
+        old = sys.argv
+        sys.argv = argv
+        try:
+            code = glj.main()
+        finally:
+            sys.argv = old
+        return code
+
+    def test_prerelease_cannot_emit_latest_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = self._run("v0.5.0-beta.1", "latest.json", tmp)
+            self.assertEqual(code, 1, "预发布产 latest.json 必须被拒绝（fail-closed）")
+            self.assertFalse((Path(tmp) / "latest.json").exists())
+
+    def test_prerelease_emits_beta_json_with_prerelease_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = self._run("v0.5.0-beta.1", "beta.json", tmp)
+            self.assertEqual(code, 0)
+            self.assertFalse((Path(tmp) / "latest.json").exists(), "Beta 通道不得产 latest.json")
+            data = json.loads((Path(tmp) / "beta.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["version"], "v0.5.0-beta.1")
+            self.assertTrue(data["prerelease"])
+            self.assertIn("windows-x86_64", data["platforms"])
+
+    def test_stable_emits_latest_json_without_prerelease_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sig = Path(tmp) / "Maskit_0.5.0_x64-setup.exe.sig"
+            sig.write_text("sig", encoding="utf-8")
+            old = sys.argv
+            sys.argv = ["generate-latest-json.py", tmp, "--tag", "v0.5.0"]
+            try:
+                self.assertEqual(glj.main(), 0)
+            finally:
+                sys.argv = old
+            data = json.loads((Path(tmp) / "latest.json").read_text(encoding="utf-8"))
+            self.assertFalse(data["prerelease"])
+            self.assertFalse((Path(tmp) / "beta.json").exists())
+
+
+class LocalBuildManifestTests(unittest.TestCase):
+    """Run the local build's manifest step without signing keys or installed processes."""
+
+    def run_step(self, version, fail=False):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            self.skipTest("PowerShell unavailable")
+        temp = tempfile.TemporaryDirectory(prefix="maskit-manifest-test-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / "scripts").mkdir()
+        (root / "bundle").mkdir()
+        for name in ("generate-latest-json.py", "release_notes.py"):
+            shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+        if fail:
+            (root / "scripts/generate-latest-json.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+        bundle = root / "bundle" / f"Maskit_{version}_x64-setup.exe"
+        Path(str(bundle) + ".sig").write_text("synthetic signature", encoding="utf-8")
+        source = (ROOT / "build.ps1").read_text(encoding="utf-8")
+        step = source.split("    # 预发布只生成 beta.json；", 1)[1].split("    # 扩展 zip：", 1)[0]
+        q = lambda value: "'" + str(value).replace("'", "''") + "'"
+        script = root / "step.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\nfunction Restore-Version {}\n"
+            + f"$newVer = {q(version)}\n$bundle = {q(bundle)}\n$sig = $bundle + '.sig'\n"
+            + f"$unsignedBuild = $false\n$py313 = {q(sys.executable)}\n"
+            + step.split("\n", 1)[1], encoding="utf-8-sig")
+        result = subprocess.run([shell, "-NoProfile", "-File", str(script)], cwd=root,
+                                capture_output=True, text=True, errors="replace", timeout=30)
+        return result, root
+
+    def test_local_signed_step_isolates_manifest_channels(self):
+        for version, manifest in (("0.5.0-beta.1", "beta.json"), ("0.5.0", "latest.json")):
+            with self.subTest(version=version):
+                result, root = self.run_step(version)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((root / "bundle" / manifest).is_file())
+                self.assertFalse((root / "bundle" / ("latest.json" if manifest == "beta.json" else "beta.json")).exists())
+
+    def test_local_manifest_failure_aborts_build(self):
+        result, root = self.run_step("0.5.0-beta.1", fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((root / "bundle/beta.json").exists())
 
 
 if __name__ == "__main__":

@@ -4,6 +4,22 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [0.23.0-beta.1] - 2026-12-02
+
+### 更新摘要 / Summary
+- 新增默认关闭的订阅接入与 Beta 更新选项，右上角总开关统一启停，测试版不影响稳定版更新。
+- 隔离新旧代理通道的出口与故障，简化订阅配置页并说明自动生效条件。
+- Added opt-in subscription access and Beta updates, with one top-right switch and stable update isolation.
+- Isolated proxy egress and failures, simplified subscription setup, and clarified automatic startup requirements.
+
+### 新增与修复 / Added and fixed
+- 订阅使用独立回环通道，端口或出口故障不影响旧代理；暂停订阅明确阻断，Docker 与远程接入限制清晰提示。
+- Added an isolated loopback subscription channel so port or egress failures do not affect the existing proxy; paused access is blocked and remote limits are explicit.
+- 收紧订阅请求的协议豁免边界，补齐响应代码与引用信息还原，避免并行文本块相互串字。
+- Tightened subscription protocol exemptions and restored response code and citations without mixing parallel text blocks.
+- Beta 更新默认关闭，独立清单与通道缓存防止误推，版本比较正确区分测试版与正式版。
+- Beta updates default off, with separate manifests and cache identity to prevent accidental rollout and correct prerelease ordering.
+
 ## [0.22.1] - 2026-11-30
 
 ### 更新摘要 / Summary

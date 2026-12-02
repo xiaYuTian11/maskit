@@ -10,6 +10,17 @@ updater 以 `{os}-{arch}-{bundle_type}` 查找，取错载体时 install_deb 会
 
 用法：
   python scripts/generate-latest-json.py <目录路径> [--tag <tag>] [--repo <owner/repo>]
+                                        [--manifest latest.json|beta.json]
+
+`--manifest` 决定产物文件名（也是 Release 上的资产名）：
+  - `latest.json`：正式版更新清单，只由 `releases/latest` 指向；
+  - `beta.json`：预发布（Beta）更新清单，随该预发布 Release 一起上传，
+    只有显式开启 Beta 通道的客户端才会读取它。
+
+**预发布绝不产出 latest.json**：`releases/latest` 永远指向最新正式版，一旦某个
+预发布 Release 里出现 latest.json，正式版客户端的更新端点就会指向它（不可撤回）。
+因此这里按 tag 判据（含 `-` 即预发布）做 fail-closed：预发布 + `--manifest
+latest.json` 直接报错退出，而不是「生成完再靠 workflow 记得别上传」。
 """
 import argparse
 import datetime
@@ -29,6 +40,16 @@ import release_notes as rn  # noqa: E402
 
 
 _VER_IN_NAME_RX = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?")
+
+# 与发版侧同口径：tag 里出现 `-` 即预发布（见 release.yml 的 is_prerelease）。
+MANIFEST_LATEST = "latest.json"
+MANIFEST_BETA = "beta.json"
+_ALLOWED_MANIFESTS = (MANIFEST_LATEST, MANIFEST_BETA)
+
+
+def is_prerelease_tag(tag: str) -> bool:
+    """tag 含 `-` 即预发布。与 `.github/workflows/release.yml` 的判据保持一致。"""
+    return "-" in str(tag or "")
 
 
 def _pick_sig(candidates, tag: str):
@@ -130,6 +151,12 @@ def main():
     parser.add_argument("dir", help="包含安装包及 .sig 文件的目录")
     parser.add_argument("--tag", default="", help="版本标签（如 v0.2.2，默认从环境变量或文件名解析）")
     parser.add_argument("--repo", default="xiaYuTian11/maskit", help="GitHub 仓库名（owner/repo）")
+    parser.add_argument(
+        "--manifest",
+        default=MANIFEST_LATEST,
+        choices=_ALLOWED_MANIFESTS,
+        help="产物文件名：正式版 latest.json（默认）/ 预发布 beta.json",
+    )
     args = parser.parse_args()
 
     root = Path(args.dir).resolve()
@@ -201,11 +228,24 @@ def main():
     tag = args.tag or os.environ.get("GITHUB_REF_NAME", "")
     if not tag:
         sample = (win_sigs or mac_sigs or linux_sigs or deb_sigs)[0].name
-        m = re.search(r"(\d+\.\d+\.\d+)", sample)
+        # 必须连预发布后缀一起取（`0.5.0-beta.1`）：只取 `\d+\.\d+\.\d+` 会把
+        # Beta 的 tag 退化成 `v0.5.0`，于是 beta.json 里的下载地址指向一个
+        # 不存在的 tag，客户端点更新直接 404。
+        m = _VER_IN_NAME_RX.search(sample)
         if m:
-            tag = f"v{m.group(1)}"
+            suffix = f"-{m.group(4)}" if m.group(4) else ""
+            tag = f"v{m.group(1)}.{m.group(2)}.{m.group(3)}{suffix}"
         else:
             tag = "latest"
+
+    # fail-closed：预发布不得产出 latest.json（详见模块 docstring）。
+    if args.manifest == MANIFEST_LATEST and is_prerelease_tag(tag):
+        print(
+            f"Refusing to write latest.json for pre-release tag {tag!r}; "
+            f"use --manifest {MANIFEST_BETA}",
+            file=sys.stderr,
+        )
+        return 1
 
     # 3. 组装平台数据
     platforms = {}
@@ -275,12 +315,15 @@ def main():
         "version": tag,
         "notes": _release_notes(tag),
         "pub_date": pub_date,
+        # 客户端与服务端据此判断通道（Rust 侧另有同口径的字符串判据）。
+        # 未知字段对 tauri-plugin-updater 无害（它只取 version/notes/pub_date/platforms）。
+        "prerelease": is_prerelease_tag(tag),
         "platforms": platforms,
     }
 
-    out_path = root / "latest.json"
+    out_path = root / args.manifest
     out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Successfully generated {out_path} for {tag}")
+    print(f"Successfully generated {out_path} for {tag} (prerelease={is_prerelease_tag(tag)})")
     return 0
 
 

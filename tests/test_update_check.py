@@ -275,5 +275,62 @@ class PanelCspAllowsGitHubApiTests(unittest.TestCase):
         self.assertNotIn("*", connect)
 
 
+
+class BetaUpdateIsolationTests(unittest.TestCase):
+    setUp = UpdateCheckEndpointTests.setUp
+    _set_source = UpdateCheckEndpointTests._set_source
+    def _channel(self, include_beta):
+        with panel.app.test_client() as client:
+            return client.get(f"/api/update/check?include_beta={int(include_beta)}", headers=self.headers)
+
+    def test_beta_default_off_and_semver_precedence(self):
+        self.assertIs(panel.default_config()["update_include_beta"], False)
+        self.assertLess(panel._update_version_key("0.23.0-beta.2"), panel._update_version_key("0.23.0-beta.10"))
+        self.assertLess(panel._update_version_key("0.23.0-beta.10"), panel._update_version_key("0.23.0"))
+        self.assertIsNone(panel._update_version_key("0.23.0-beta.01"))
+
+    def test_stable_rejects_beta_custom_source_and_never_queries_release_list(self):
+        self._set_source("https://mirror.example/latest.json")
+        calls = []
+        sources = {"https://mirror.example/latest.json": json.dumps({"version": "9.0.0-beta.1"}).encode(),
+                   panel.DEFAULT_UPDATE_STATIC_URL: json.dumps({"version": "0.22.1"}).encode()}
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(sources, calls)):
+            response = self._channel(False)
+        self.assertEqual(response.get_json()["version"], "0.22.1")
+        self.assertNotIn(panel.DEFAULT_UPDATE_RELEASES_URL, calls)
+
+    def test_beta_and_stable_cache_identity_and_ocr_exclusion(self):
+        releases = [
+            {"tag_name": "v0.23.0-beta.2", "prerelease": True, "assets": [{"name": "beta.json"}]},
+            {"tag_name": "v0.23.0-beta.10", "prerelease": True, "assets": [{"name": "beta.json"}]},
+            {"tag_name": "v99.0.0-beta.1", "prerelease": True, "draft": True, "assets": [{"name": "beta.json"}]},
+            {"tag_name": "ocr-v100.0.0", "assets": [{"name": "ocr.zip"}]},
+        ]
+        calls = []
+        sources = {panel.DEFAULT_UPDATE_STATIC_URL: json.dumps({"version": "0.22.1"}).encode(),
+                   panel.DEFAULT_UPDATE_RELEASES_URL: json.dumps(releases).encode()}
+        with mock.patch("urllib.request.urlopen", _fake_urlopen(sources, calls)):
+            stable = self._channel(False).get_json()
+            beta = self._channel(True).get_json()
+            repeated = self._channel(True).get_json()
+            switched_back = self._channel(False).get_json()
+        self.assertEqual(stable["version"], "0.22.1")
+        self.assertEqual(beta["version"], "v0.23.0-beta.10")
+        self.assertTrue(beta["prerelease"])
+        self.assertTrue(beta["manifest_url"].endswith("/v0.23.0-beta.10/beta.json"))
+        self.assertNotIn(panel.DEFAULT_UPDATE_API_URL, calls)
+        self.assertTrue(repeated["cached"])
+        self.assertEqual(switched_back["version"], "0.22.1")
+        self.assertFalse(switched_back["cached"])
+
+    def test_release_is_preferred_to_same_core_beta(self):
+        releases = [{"tag_name": "v0.23.0-beta.10", "assets": [{"name": "beta.json"}], "prerelease": True},
+                    {"tag_name": "v0.23.0", "assets": [{"name": "latest.json"}]}]
+        with mock.patch("urllib.request.urlopen", _fake_urlopen({"https://releases.example/list": json.dumps(releases).encode()}, [])):
+            data, error = panel._fetch_update_source("https://releases.example/list", include_beta=True)
+        self.assertEqual(error, "")
+        self.assertEqual(data["version"], "v0.23.0")
+        self.assertFalse(data["prerelease"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -183,6 +183,7 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 |------|------|------|---------|
 | `MASKIT_PANEL_HOST` | `127.0.0.1` | 面板监听地址；设 `0.0.0.0` 进入远程模式 | 远程模式只应暴露给可信网络 |
 | `MASKIT_LISTEN_HOST` | `127.0.0.1` | 反代/透传/兜底端口的监听地址 | 同上；Docker 下通常一起设为 `0.0.0.0` |
+| `MASKIT_SUBSCRIPTION_SIDECAR` | 不设置 | 仅由面板向独立订阅子进程注入 `1` | 内部进程隔离标记，不是系统环境开关；旧代理子进程会显式移除该标记 |
 | `MASKIT_PANEL_TOKEN` | 随机生成 | 固定面板令牌（<16 位直接忽略并回退随机） | 等价于面板控制权，勿写入镜像或仓库 |
 | `MASKIT_PANEL_TOKEN_FILE` | 无 | 从文件读取令牌（容器 secret 场景） | 文件权限须仅属主可读 |
 | `MASKIT_TRUST_PROXY` | `0` | 信任单跳 `X-Forwarded-Proto` / `X-Forwarded-Host` | **仅**在前置代理会覆盖（而非追加）这些头时开启 |
@@ -242,15 +243,20 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 > 面板端口的两个名字 `LLM_SHIELD_PANEL_PORT`（引擎侧）与 `SHIELD_ENGINE_PORT`
 > （壳层早期用法）现在都能被壳识别，优先前者。
 
-### 官方订阅显式通道（端口 5802）
+### 官方订阅显式通道（Beta，独立端口 5803）
 
-为兼容依赖 OAuth / 固定上游主机、不可配置 `base_url` 的官方订阅 CLI（首发适配 Google Antigravity `agy` CLI），Maskit 支持在同一 `mitmdump` 进程内与现有反代端口（`18701–18703`）并行开启显式代理通道：
+1. **单入口、进程隔离**：右上角总开关控制旧代理和已启用订阅；配置启用功能不会自行启动总开关。订阅采用独立子进程与探活、恢复、错误状态。端口冲突不杀占用者，订阅出口失败不重启旧代理；旧显式端口、反代出口和 LAN 监听保持原样。
+2. **仅本机作用域**：默认仅绑定 `127.0.0.1:5803`，不跟随 `lan_access`。仅订阅子进程使用配置的 SNI 白名单，非订阅 HTTPS 目标仍为原始隧道；旧代理不合并订阅白名单。不开系统代理、不写系统环境与第三方全局配置、不向系统证书库安装 CA；合并证书与 CLI 封装需用户确认，封装支持备份和恢复。
+3. **控制面与推理**：注册表列出的配额/控制面请求原样透传并记 BYPASS；推理与白名单宿主上的未知写请求经过 fail-closed 管线。签名/密文块仅在已识别的协议位置豁免，不能依据任意业务字段名称豁免。
+4. **暂停与退出**：暂停订阅时独立回环监听只返回 503，绝不连接上游；已有连接在停用后的请求也被阻断。退出应用完全回收该子进程与监听。旧通道的明文直连暂停策略保持不变，不承诺退出后继续转发。
+5. **Docker / 远程边界**：远程模式不启动订阅监听，一键启用返回不支持，禁止写宿主机 CLI 封装。容器回环地址和证书路径不能当宿主机接入参数；单纯映射端口不能修复该问题。仍支持现有反代与扩展，不开放无认证的 CONNECT 端口。
+6. **升级边界**：实验阶段旧共享 5802 封装不自动改写用户文件。旧试用者应先恢复封装，再启用独立通道；不得沿用旧封装并假设新订阅保护已生效。
 
-1. **严格回环绑定**：显式代理端口 `5802` 默认仅绑定 `127.0.0.1`，**不跟随 `lan_access` 开关对局域网开放**，避免把可接收 `CONNECT` 隧道的显式代理暴露成局域网开放代理。
-2. **端口级 SNI 白名单过滤**：`tls_clienthello` 钩子仅对来自 `5802` 的连接校验白名单 SNI（如 `daily-cloudcode-pa.googleapis.com`）；其余全部 HTTPS 域名（如 `github.com`、OAuth/登录域名、包管理源）直接在 TLS ClientHello 阶段 `ignore_connection = True` 纯 TCP 直通、零 MITM、零触碰；现有 `18701–18703` 反代流量完全隔离不受影响。
-3. **控制面放行与推理 fail-closed**：白名单宿主内枚举的控制面/配额查询 RPC（`/v1internal:loadCodeAssist`、`fetchAdminControls`、`fetchUserInfo`、`fetchAvailableModels`、`retrieveUserQuotaSummary`、`listExperiments`、`writeTrajectoryAcls`）记录 `BYPASS`（`reason=subscription_control_plane`）后原样透传；推理端点（`:streamGenerateContent`、`:generateContent`）及同宿主下未知 `POST` 请求一律经过 fail-closed 脱敏与还原管线，绝不静默放行原文。
-4. **作用域隔离（不碰系统代理与第三方全局配置）**：接入订阅通道**严禁**写入 Windows `SYSTEM_PROXY`、`HKCU\Environment` 或 `~/.claude/settings.json` / `~/.codex/config.toml`。仅在 `<DATA_ROOT>/combined-ca.pem` 生成联合根证书束（Mozilla 标准根 + 本机 mitmproxy CA），并通过需用户确认的局部启动封装（带 `.maskit.bak` 原文件备份与一键恢复）或进程级环境变量片段注入，只在目标 CLI 进程作用域生效。`/api/subscription/wrapper` 在远程模式（`REMOTE_MODE`）下强制返回 403 禁止写入本机脚本。
-5. **暂停与退出边界**：软件运行中用户暂停代理时，`5802` 按 `stop_mode` 提供 `CONNECT` 透传隧道（阻断回环自指与向 `5801` 面板端口的转发）或 `503` 明确拒连；**Maskit 主程序退出（`skip_fallback=1` 或进程终止）时彻底关闭 `5802` 监听**，严格 fail-closed，绝不留下常驻未脱敏转发。
+7. **透明捕获边界**：本机透明捕获默认仅排除捕获进程自身，新订阅子进程的外连可能被重复捕获。Beta 在 `capture_mode=local`（或旧本机透明进程仍运行）时禁止订阅启用，保持旧代理的系统网络选择器不变；支持反代或显式模式下的独立接入。
+
+### Beta 更新出站与隔离
+
+`update_include_beta` 默认关闭。只有用户主动启用时才请求 GitHub 应用 Release 列表，排除草稿与没有应用更新清单的 OCR 资源；Stable/Beta 与自定义源使用不同缓存标识。Beta 使用 `beta.json`，不生成或覆盖正式 `latest.json`，也不覆盖 Docker `latest`。安装仍需用户点击并验证原有更新签名；检查与安装锁定同一版本。关闭 Beta 不自动降级。更新请求仅包含版本元数据，不上传正文、日志或隐私映射。
 
 ### 信任边界（明确不防什么）
 

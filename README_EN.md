@@ -75,6 +75,12 @@ When using **Cursor, Claude Code, Codex, ChatGPT, or AI coding assistants**, con
 
 **macOS Gatekeeper notice**: if prompted about an unidentified developer, right-click and choose "Open", or run `xattr -cr /Applications/Maskit.app`.
 
+### 🧪 Stable and Beta updates
+
+Only stable updates are checked by default. Enable “Include Beta pre-releases” in Settings → About & Updates to opt in. Turning it off stops Beta checks without automatically downgrading. Beta uses its own update manifest and never replaces the stable manifest or Docker `latest` tag.
+
+Beta is intended for testers, not a direct replacement for a team's stable gateway. Choose a Release explicitly marked as a prerelease for manual downloads, and pin Docker tests to a full Beta version tag rather than `latest`. To roll back, opt out and manually reinstall the previous stable release, keeping a backup of the local data directory.
+
 ---
 
 ### 🐳 Docker Private Gateway (Teams & NAS)
@@ -95,6 +101,7 @@ Open `http://127.0.0.1:5801` to access the management dashboard.
 - Python 3.13+
 - Node.js 20+
 - Rust 1.80+ (if compiling the desktop shell)
+- PowerShell 7+ (run Windows packaging scripts with `pwsh`)
 
 #### Quick Run
 ```bash
@@ -126,6 +133,15 @@ python engine/panel.py     # default port 5801
 - **Sliding-window Placeholder Reuse**: Placeholders stay identical across long conversations. "Alice" receives the same token in turn 1 and turn 20, preserving model reasoning consistency;
 - **Local AI Entity Recognition (NER)**: Lightweight on-device ONNX model detects unstructured Chinese names, organizations, and addresses.
 
+### Official subscription access (Beta, disabled by default)
+
+- For official subscription clients that cannot change their Base URL. Enabling the feature on the subscription page only configures access; **the top-right switch starts or pauses all proxy channels together**. There is no second start/stop entry point.
+- The dedicated listener defaults to `127.0.0.1:5803` (an unused high port can be configured through `subscription_proxy.port`). The existing explicit `5802`, reverse ports, LAN binding, and egress are unchanged. Port or egress failures affect only the subscription channel and have separate error reporting.
+- Confirmed, local CLI wrappers or target-process environments provide the proxy and combined CA bundle. System proxy, system trust stores, and third-party global configuration are untouched. Do not export these variables into general-purpose shells or system environments.
+- Settings persist across restarts. App restarts follow Auto-start Proxy; automatic access after a computer reboot also requires Launch at Startup. No separate subscription start is needed. Pausing explicitly rejects requests; quitting leaves no background proxy, and disabling restores backed-up CLI files.
+- Local engines on Windows, Linux, and macOS can use this channel in reverse or explicit mode. Beta does not enable it alongside local transparent capture, avoiding re-interception of the new child process and global-network side effects. **One-click subscription access is not yet supported for Docker or remote panels**: container loopback addresses and certificate paths are not host paths. Do not publish this listener or expose it publicly. Existing reverse-proxy and browser-extension access remain available there.
+- Users of the experimental shared `5802` wrappers must first disable and restore them, then enable again to generate fresh wrappers. See `SECURITY.md` for signed reasoning, images, and protocol limits. Beta does not imply every client/platform has passed real-device certification.
+
 ### 🖼️ 2. On-Device Multimodal Masking (OCR Entity-Level Redaction)
 - **Universal Multi-Format Coverage**: Chat screenshots, browser extension uploads, Word (`.docx`) embedded pictures, and scanned/vector PDF pages;
 - **Entity-Level Precise Redaction**: Targets only sensitive strings with physical blacked-out pixel masking, **leaving structural labels (e.g. "Name:", "Phone:", "Dept:") intact** so models understand layouts;
@@ -139,7 +155,7 @@ python engine/panel.py     # default port 5801
 
 ### 🔒 4. 100% Local Processing & High Availability
 - **No Untrusted Root CA Required**: Standard local reverse proxy architecture avoids installing self-signed root certificates;
-- **Passthrough Fallback Guarantee**: If the proxy is stopped or closed, local ports maintain listeners and **automatically passthrough raw traffic** — your AI tools never disconnect;
+- **Pause Fallback**: While the app is running, pausing the existing proxy defaults to plaintext direct forwarding (explicit rejection is configurable). Quitting closes all listeners. Paused subscription requests are always blocked, never silently sent unmasked;
 - **Zero Telemetry & Compliance**: Runs 100% locally with zero external telemetry or user tracking; credentials are saved as hashes only.
 
 ### 📄 5. File Workbench (Word / PDF / Images / Text)

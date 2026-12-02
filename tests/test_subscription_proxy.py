@@ -1,4 +1,4 @@
-"""官方订阅显式代理通道（5802 + CCPA + 局部 CLI 封装）综合单测与契约验证。"""
+"""官方订阅显式代理通道（独立 5803 sidecar + CCPA + 局部 CLI 封装）综合单测与契约验证。"""
 import asyncio
 import copy
 import hashlib
@@ -6,8 +6,11 @@ import http.client
 import json
 import os
 import re
+import shlex
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -55,6 +58,7 @@ def _isolate_panel_and_db(case):
         "panel_lan": panel._LAN_ACCESS,
         "panel_listen_host": panel.LISTEN_HOST,
         "panel_state": copy.deepcopy(panel.state),
+        "panel_proc": dict(panel.proc),
         "egress_cache": saved_egress_cache,
         "netstat_cache": saved_netstat_cache,
         "tr_data_root": tr._DATA_ROOT,
@@ -85,6 +89,10 @@ def _isolate_panel_and_db(case):
         "command_block": copy.deepcopy(tr.COMMAND_BLOCK),
         "egress_proxy": tr.EGRESS_PROXY,
         "restore_pov_stats": dict(tr._RESTORE_POV_STATS),
+        # 订阅 sidecar 的全局状态：p/standby 是进程/监听句柄，不跨用例复活（见 restore）
+        "sub_state": {k: v for k, v in panel._subscription.items() if k not in ("p", "standby")},
+        "sub_sync_job": dict(panel._subscription_sync_job),
+        "sidecar": tr._SUBSCRIPTION_SIDECAR,
     }
 
     def _restore():
@@ -103,6 +111,33 @@ def _isolate_panel_and_db(case):
             panel._stop_passthrough()
         except Exception:
             pass
+        # 关闭本用例可能建出的真实 standby 监听。用带超时的后台 shutdown：
+        # 若某用例把 serve_forever 线程 mock 掉，直接 shutdown() 会永久等待。
+        try:
+            with panel._subscription_lock:
+                _p, panel._subscription["p"] = panel._subscription.get("p"), None
+                _srv, panel._subscription["standby"] = panel._subscription.get("standby"), None
+            try:
+                panel._stop_sidecar_process(_p)
+            except Exception:
+                pass
+            if _srv is not None:
+                _t = threading.Thread(target=_srv.shutdown, daemon=True)
+                _t.start()
+                _t.join(timeout=2.0)
+                try:
+                    _srv.server_close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        panel.proc.clear()
+        panel.proc.update(saved["panel_proc"])
+        panel._subscription.clear()
+        panel._subscription.update(saved["sub_state"])
+        panel._subscription_sync_job.clear()
+        panel._subscription_sync_job.update(saved["sub_sync_job"])
+        tr._SUBSCRIPTION_SIDECAR = saved["sidecar"]
         panel.DATA_ROOT = saved["panel_data_root"]
         panel.CONFIG_PATH = saved["panel_cfg_path"]
         panel.PID_FILE = saved["panel_pid_file"]
@@ -181,6 +216,7 @@ def _isolate_panel_and_db(case):
         "upstream": "",
         "capture_mode": "reverse",
         "stop_requested": False,
+        "proxy_requested": False,
         "last_error": "",
         "port_down_rounds": 0,
         "subscription_enabled": False,
@@ -188,6 +224,19 @@ def _isolate_panel_and_db(case):
         "subscription_egress": "",
         "subscription_egress_cfg_snapshot": {},
     })
+    panel._subscription.update({
+        "p": None, "generation": 0, "signature": None,
+        "port": sd.SUBSCRIPTION_PORT, "standby": None,
+        "last_error": "", "restarts": 0,
+    })
+    tr._SUBSCRIPTION_SIDECAR = False
+    # 后台订阅同步会真的拉起 mitmdump（可能撞用户端口），单测默认隔离掉，只记录调用。
+    case._subscription_sync_calls = []
+    _sync_patch = mock.patch.object(
+        panel, "_schedule_subscription_sync",
+        side_effect=lambda c: case._subscription_sync_calls.append(copy.deepcopy(c)))
+    _sync_patch.start()
+    case.addCleanup(_sync_patch.stop)
     return tmp
 
 
@@ -195,15 +244,23 @@ class ConstantAndConfigParityTests(unittest.TestCase):
     """1. 常量一致性、默认配置关闭、normalize 与 egress URL 解析边界。"""
 
     def test_port_constant_and_default_config_parity(self):
-        self.assertEqual(sd.SUBSCRIPTION_PORT, 5802)
-        self.assertEqual(panel.PROXY_PORT, sd.SUBSCRIPTION_PORT)
+        # 订阅通道已与主显式代理 5802 物理隔离，独占 5803
+        self.assertEqual(sd.SUBSCRIPTION_PORT, 5803)
+        self.assertEqual(panel.PROXY_PORT, 5802)
+        self.assertEqual(panel.PANEL_PORT, 5801)
         self.assertEqual(tr.SUBSCRIPTION_PORT, sd.SUBSCRIPTION_PORT)
 
         dflt = panel.default_config()
         self.assertIn("subscription_proxy", dflt)
         self.assertIs(dflt["subscription_proxy"]["enabled"], False)
-        self.assertEqual(dflt["subscription_proxy"]["port"], 5802)
+        self.assertEqual(dflt["subscription_proxy"]["port"], 5803)
         self.assertEqual(dflt["subscription_proxy"]["egress_mode"], "auto")
+
+        # 控制面 5801 / 主代理 5802 / 越界或非整数一律回落到独立默认端口
+        for bad in (5801, 5802, 80, 70000, True, "abc"):
+            self.assertEqual(
+                sd.normalize_subscription_proxy_config({"port": bad})["port"], 5803, bad)
+        self.assertEqual(sd.normalize_subscription_proxy_config({"port": 5900})["port"], 5900)
 
         example = json.loads((ROOT / "engine" / "config.example.json").read_text(encoding="utf-8"))
         self.assertIn("subscription_proxy", example)
@@ -243,17 +300,20 @@ class ConstantAndConfigParityTests(unittest.TestCase):
         self.assertEqual(v6_spec, ("http", ("::1", 7897)))
         self.assertEqual(sd.egress_proxy_url(v6_spec), "http://[::1]:7897")
 
-    def test_expected_listen_ports_reflects_subscription_switch(self):
+    def test_expected_listen_ports_excludes_subscription_channel(self):
+        # 主进程就绪判定只覆盖主代理自己的端口；订阅子进程独立探活
         cfg_off = panel.default_config()
         ports_off = panel._expected_listen_ports(cfg_off, "reverse")
+        self.assertNotIn(5803, ports_off)
         self.assertNotIn(5802, ports_off)
 
         cfg_on = panel.default_config()
         cfg_on["subscription_proxy"]["enabled"] = True
         ports_on = panel._expected_listen_ports(cfg_on, "reverse")
-        self.assertIn(5802, ports_on)
+        self.assertNotIn(5803, ports_on)
         for u in cfg_on["upstreams"]:
             self.assertIn(u["port"], ports_on)
+        self.assertEqual(panel._expected_listen_ports(cfg_on, "explicit"), [panel.PROXY_PORT])
 
 
 class SqliteConnectPragmaAndRetryTests(unittest.TestCase):
@@ -312,7 +372,7 @@ class SqliteConnectPragmaAndRetryTests(unittest.TestCase):
 class HybridStartupAndTlsFilterTests(unittest.TestCase):
     """3. 混合启动参数、防环路环境变量清洗与按端口 SNI 过滤。"""
 
-    def test_hybrid_start_args_no_allow_hosts_and_loopback_only_5802(self):
+    def test_hybrid_start_args_no_allow_hosts_and_subscription_sidecar_isolated(self):
         tmp = _isolate_panel_and_db(self)
         captured = {}
 
@@ -323,11 +383,13 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
             def poll(self):
                 return None
 
-        class FakeThread:
-            def __init__(self, *a, **kw):
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
                 pass
 
-            def start(self):
+            def kill(self):
                 pass
 
         cfg = panel.default_config()
@@ -336,6 +398,11 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         cfg["subscription_proxy"]["enabled"] = True
         cfg["subscription_proxy"]["egress_mode"] = "custom"
         cfg["subscription_proxy"]["egress_url"] = "http://127.0.0.1:7897"
+        # 本机临时空闲端口做订阅端口，避免撞用户真实运行的 5803
+        with socket.socket() as _s:
+            _s.bind(("127.0.0.1", 0))
+            sub_port = _s.getsockname()[1]
+        cfg["subscription_proxy"]["port"] = sub_port
         panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
 
         spawned = {"up": False}
@@ -349,22 +416,15 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         panel.LISTEN_HOST = "0.0.0.0"
         panel._LAN_ACCESS = True
 
-        saved_proc = dict(panel.proc)
-        saved_state = dict(panel.state)
-
-        def _cleanup_proc():
-            panel.proc.clear()
-            panel.proc.update(saved_proc)
-            panel.state.clear()
-            panel.state.update(saved_state)
-
-        self.addCleanup(_cleanup_proc)
-
-        with mock.patch.object(panel, "_listening_port_pids",
+        # 只替换读取线程与守护线程，不要替换全局 threading.Thread（会把兜底监听
+        # 的 serve_forever 线程一起吞掉，导致 server.shutdown() 永久阻塞）。
+        with mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_subscription_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_listening_port_pids",
                                lambda ports, fresh=False: ({int(p): {43210} for p in ports} if spawned["up"] else {})), \
              mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
              mock.patch.object(panel.subprocess, "Popen", fake_popen), \
-             mock.patch.object(panel.threading, "Thread", FakeThread), \
              mock.patch.object(panel, "_emit_log", lambda _m: None), \
              mock.patch.object(panel.time, "sleep", lambda _s: None):
             ok, err = panel._start_proxy_locked()
@@ -374,20 +434,59 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         self.assertNotIn("--allow-hosts", args)
         modes = [args[i + 1] for i, tok in enumerate(args) if tok == "--mode"]
         self.assertTrue(any(m.startswith("regular@0.0.0.0:18701") for m in modes))
-        self.assertIn("upstream:http://127.0.0.1:7897@127.0.0.1:5802", modes)
-        self.assertFalse(any("@0.0.0.0:5802" in m for m in modes))
+        # 主进程绝不接管订阅端口/订阅 upstream 模式
+        self.assertFalse(any(str(sub_port) in m or "5803" in m for m in modes))
+        self.assertFalse(any(m.startswith("upstream:") for m in modes))
+        self.assertNotIn("MASKIT_SUBSCRIPTION_SIDECAR", captured["env"])
 
-        # custom egress 不可达时必须明确拒绝启动，不静默直连
-        cfg["subscription_proxy"]["egress_url"] = "http://127.0.0.1:17999"
-        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
-        panel.proc["p"] = None
-        with mock.patch.object(panel, "_listening_port_pids", return_value={}), \
-             mock.patch.object(panel, "_probe_tcp_reachable", return_value=False), \
-             mock.patch.object(panel, "_start_fallback", return_value=0), \
-             mock.patch.object(panel, "_emit_log", lambda _m: None):
-            ok2, err2 = panel._start_proxy_locked()
-        self.assertFalse(ok2)
-        self.assertIn("不可达", err2 or "")
+        # 订阅通道由独立子进程承担：loopback 绑定 + 显式 sidecar 环境标记
+        captured.clear()
+        spawned["up"] = False
+        panel.state["proxy_requested"] = True
+        panel.proc["p"] = FakePopen()
+        seen = {"n": 0}
+
+        def _ports(ports, fresh=False):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return {}  # 启动前占用检查：端口空闲
+            # 就绪探测：监听 PID 属于 console-script 拉起的子 python，与 p.pid 不同
+            return {int(p): {99999} for p in ports}
+
+        with mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_subscription_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_stop_sidecar_process", lambda p: None), \
+             mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
+             mock.patch.object(panel, "_resolve_subscription_egress",
+                               return_value=("http://127.0.0.1:7897", "custom", True)), \
+             mock.patch.object(panel.subprocess, "Popen", fake_popen), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            self.assertTrue(panel._sync_subscription_proxy(cfg, watch=False))
+
+        sub_args = captured["args"]
+        self.assertEqual(sub_args[sub_args.index("--listen-host") + 1], "127.0.0.1")
+        self.assertEqual(sub_args[sub_args.index("-p") + 1], str(sub_port))
+        self.assertIn("upstream:http://127.0.0.1:7897", sub_args)
+        self.assertNotIn("--allow-hosts", sub_args)
+        self.assertEqual(captured["env"].get("MASKIT_SUBSCRIPTION_SIDECAR"), "1")
+        self.assertTrue(panel._subscription_running())
+        self.assertEqual(panel._subscription["signature"], panel._subscription_restart_signature(cfg))
+
+        # 出口不可达：订阅通道失败，但主进程 / 主出口都不受影响
+        main_p = panel.proc["p"]
+        with mock.patch.object(panel, "_stop_sidecar_process", lambda p: None), \
+             mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_resolve_subscription_egress",
+                               return_value=("", "custom", False)), \
+             mock.patch.object(panel.subprocess, "Popen",
+                               side_effect=AssertionError("must not spawn")), \
+             mock.patch.object(panel, "_SubscriptionStandbyServer", side_effect=OSError("busy")), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            self.assertFalse(panel._sync_subscription_proxy(cfg, watch=False))
+        self.assertIn("subscription_egress_unreachable", panel._subscription["last_error"])
+        self.assertIs(panel.proc["p"], main_p)
 
     def test_child_env_strips_self_proxy_in_both_frozen_and_source_branches(self):
         _isolate_panel_and_db(self)
@@ -411,7 +510,7 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
             self.assertEqual(env_map.get("HTTPS_PROXY"), "http://127.0.0.1:17897")
             self.assertIn("127.0.0.1", env_map.get("NO_PROXY", ""))
 
-    def test_tls_clienthello_port_and_sni_filter_and_hot_reload(self):
+    def test_tls_clienthello_scoped_to_subscription_sidecar_only(self):
         tmp = _isolate_panel_and_db(self)
         cfg_file = tmp / "config.json"
         cfg_data = panel.default_config()
@@ -420,51 +519,42 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         tr._cfg_mtime[0] = 0.0
         tr._maybe_reload(force=True)
 
-        def _hello(port, sni, use_proxy_mode=False):
-            if use_proxy_mode:
-                client = SimpleNamespace(
-                    sockname=None,
-                    proxy_mode=SimpleNamespace(listen_port=lambda: port),
-                )
-            else:
-                client = SimpleNamespace(sockname=("127.0.0.1", port) if port else None)
+        def _hello(sni):
             return SimpleNamespace(
-                context=SimpleNamespace(client=client),
+                context=SimpleNamespace(client=SimpleNamespace(sockname=("127.0.0.1", 5802))),
                 client_hello=SimpleNamespace(sni=sni),
                 ignore_connection=False,
             )
 
-        # 非 5802（如 18701）完全不受订阅 SNI 限制
-        d_rev = _hello(18701, "random.example.com")
-        tr.tls_clienthello(d_rev)
-        self.assertFalse(d_rev.ignore_connection)
+        # 主代理进程不做订阅 SNI 过滤（端口不再参与判定）
+        tr._SUBSCRIPTION_SIDECAR = False
+        d_main = _hello("github.com")
+        tr.tls_clienthello(d_main)
+        self.assertFalse(d_main.ignore_connection)
+        self.assertFalse(tr._is_subscription_flow(SimpleNamespace(client_conn=None)))
 
-        # sockname 缺失时绝不误杀
-        d_none = _hello(None, "random.example.com")
-        tr.tls_clienthello(d_none)
-        self.assertFalse(d_none.ignore_connection)
-
-        # 5802 仅放行白名单 SNI，非白名单与空 SNI 直接 ignore_connection
-        d_allow = _hello(5802, "Daily-CloudCode-PA.googleapis.com.")
+        # 订阅 sidecar：仅放行白名单 SNI，非白名单与空 SNI 直接 ignore_connection
+        tr._SUBSCRIPTION_SIDECAR = True
+        d_allow = _hello("Daily-CloudCode-PA.googleapis.com.")
         tr.tls_clienthello(d_allow)
         self.assertFalse(d_allow.ignore_connection)
 
-        d_other = _hello(5802, "github.com")
+        d_other = _hello("github.com")
         tr.tls_clienthello(d_other)
         self.assertTrue(d_other.ignore_connection)
 
-        d_empty = _hello(5802, "")
+        d_empty = _hello("")
         tr.tls_clienthello(d_empty)
         self.assertTrue(d_empty.ignore_connection)
+        self.assertTrue(tr._is_subscription_flow(SimpleNamespace(client_conn=None)))
 
         # 热重载新增域名后立刻生效
         cfg_data["subscription_proxy"]["profiles"]["antigravity"]["mitm_hosts"].append("cloudcode-pa.googleapis.com")
         cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
         tr._cfg_mtime[0] = 0.0
-        d_hot = _hello(5802, "cloudcode-pa.googleapis.com", use_proxy_mode=True)
+        d_hot = _hello("cloudcode-pa.googleapis.com")
         tr.tls_clienthello(d_hot)
         self.assertFalse(d_hot.ignore_connection)
-        self.assertFalse(tr._is_subscription_flow(SimpleNamespace(client_conn=SimpleNamespace(sockname=None))))
 
 
 class CcpaRequestAndMaskingTests(unittest.TestCase):
@@ -495,6 +585,8 @@ class CcpaRequestAndMaskingTests(unittest.TestCase):
         cfg["sensitive"] = {"INTERNAL": ["SECRET_WORD_77"]}
         (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         tr._cfg_mtime[0] = 0.0
+        # 订阅请求只由独立 sidecar 处理（主进程不再按端口嗅探订阅流量）
+        tr._SUBSCRIPTION_SIDECAR = True
         tr._maybe_reload(force=True)
         return tmp
 
@@ -629,6 +721,19 @@ class CcpaRequestAndMaskingTests(unittest.TestCase):
                 ],
             },
         }
+        # generationConfig.responseSchema 是定义区：结构键保留，enum/default/description 自然语言照扫
+        body["request"]["generationConfig"]["responseSchema"] = {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string",
+                    "enum": ["ArgSecret77"],
+                    "default": "RespSecret88",
+                    "description": "描述 ToolSchemaSecret66",
+                }
+            },
+        }
+
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
         # 1) _mask_pipeline_worker（代理生产入口：按顶层键递归）
@@ -645,11 +750,13 @@ class CcpaRequestAndMaskingTests(unittest.TestCase):
         out2 = json.loads(res2)
 
         for out in (out1, out2):
-            # 正向保留：控制元数据与 model thoughtSignature / id / name 必须完整不动
+            # 正向保留：CCPA 信封控制元数据与 model thoughtSignature / id / name 必须完整不动
             self.assertEqual(out["project"], "proj-alpha-01")
             self.assertEqual(out["requestId"], "UserSigSecret99")
             self.assertEqual(out["request"]["sessionId"], "UserSigSecret99")
-            self.assertEqual(out["request"]["labels"]["env"], "ArgSecret77")
+            # labels 是用户数据：整棵扫描（不再按 CCPA 位置豁免）
+            self.assertNotIn("ArgSecret77", out["request"]["labels"]["env"])
+            # generationConfig 只保结构：stopSequences 属于结构参数，保留
             self.assertEqual(out["request"]["generationConfig"]["stopSequences"], ["ArgSecret77"])
             m_part = out["request"]["contents"][1]["parts"][0]
             self.assertEqual(m_part["thoughtSignature"], "SigKeepModel123")
@@ -670,6 +777,47 @@ class CcpaRequestAndMaskingTests(unittest.TestCase):
             props = out["request"]["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]
             self.assertIn("command", props)
             self.assertNotIn("ToolSchemaSecret66", props["command"]["description"])
+            schema = out["request"]["generationConfig"]["responseSchema"]
+            self.assertEqual(schema["type"], "object")
+            self.assertIn("host", schema["properties"])
+            host_schema = schema["properties"]["host"]
+            self.assertEqual(host_schema["type"], "string")
+            self.assertNotIn("ArgSecret77", host_schema["enum"][0])
+            self.assertNotIn("RespSecret88", host_schema["default"])
+            self.assertNotIn("ToolSchemaSecret66", host_schema["description"])
+
+
+    def test_ccpa_control_keys_only_exempt_in_real_envelope(self):
+        _isolate_panel_and_db(self)
+        tr.CUSTOM_WORDS.update({"ArgSecret77": "SECRET"})
+        tr._refresh_custom_words_sorted()
+        tr._SUBSCRIPTION_SIDECAR = True
+        sid = "ccpa-envelope-shape"
+        tr._new_session(sid)
+
+        # 真 CCPA 信封（request.contents 为数组 + 顶层控制键）：project/requestId 豁免
+        real = {
+            "project": "ArgSecret77",
+            "requestId": "ArgSecret77",
+            "request": {"contents": [], "labels": {"env": "ArgSecret77"}},
+        }
+        raw = json.dumps(real).encode("utf-8")
+        out = json.loads(tr._mask_pipeline_worker(copy.deepcopy(real), sid, raw, False, False, True).masked_bytes)
+        self.assertEqual(out["project"], "ArgSecret77")
+        self.assertEqual(out["requestId"], "ArgSecret77")
+        self.assertNotIn("ArgSecret77", out["request"]["labels"]["env"])
+
+        # 非 CCPA 形态（request.contents 不是数组）：同名键不得豁免
+        fake = {
+            "project": "ArgSecret77",
+            "requestId": "ArgSecret77",
+            "request": {"contents": "ArgSecret77"},
+        }
+        raw2 = json.dumps(fake).encode("utf-8")
+        out2 = json.loads(tr._mask_pipeline_worker(copy.deepcopy(fake), sid, raw2, False, False, True).masked_bytes)
+        self.assertNotIn("ArgSecret77", out2["project"])
+        self.assertNotIn("ArgSecret77", out2["requestId"])
+        self.assertNotIn("ArgSecret77", out2["request"]["contents"])
 
 
 class CcpaStreamAndUsageTests(unittest.TestCase):
@@ -912,7 +1060,7 @@ class CcpaStreamAndUsageTests(unittest.TestCase):
 
 
 class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
-    """6. 5802 兜底 CONNECT 隧道/503/SSRF 防护、health_check 与退出释放。"""
+    """6. 主端口兜底 CONNECT 隧道/503/SSRF 防护、订阅 paused 503 与 health_check。"""
 
     def test_connect_passthrough_tunnel_ssrf_and_teardown(self):
         tmp = _isolate_panel_and_db(self)
@@ -948,9 +1096,12 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
         self.addCleanup(lambda: (stop_echo.set(), echo_srv.close()))
 
         cfg = panel.default_config()
-        cfg["capture_mode"] = "reverse"
+        # 主显式代理端口（PROXY_PORT）的兜底监听只在 explicit 模式存在；
+        # reverse 模式的兜底按 upstream 端口逐个起，订阅端口永不参与主兜底。
+        cfg["capture_mode"] = "explicit"
         cfg["stop_mode"] = "passthrough"
         cfg["upstreams"] = []
+        cfg["target_domains"] = ["daily-cloudcode-pa.googleapis.com"]
         cfg["subscription_proxy"]["enabled"] = True
         cfg["subscription_proxy"]["egress_mode"] = "direct"
         panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
@@ -993,7 +1144,8 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", test_sub_port), timeout=0.5).close()
 
-        # custom 出口不可达时：透传兜底期不得启动 5802（清空 upstreams 验证 5802 自身不监听）
+        # 订阅通道不参与主兜底：无论订阅出口是否可用，兜底只守主代理端口，
+        # 订阅端口既不由主进程监听、也不会被明文透传放出网。
         cfg_sub_only = dict(cfg)
         cfg_sub_only["upstreams"] = []
         cfg_sub_only["subscription_proxy"] = dict(
@@ -1005,7 +1157,8 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
         with mock.patch.object(panel, "_probe_tcp_reachable", return_value=False), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             panel._start_passthrough()
-        self.assertFalse(panel._fallback_holds_port(test_sub_port))
+        self.assertTrue(panel._fallback_holds_port(test_sub_port))
+        self.assertFalse(panel._fallback_holds_port(sd.SUBSCRIPTION_PORT))
         panel._stop_passthrough()
 
         # error 模式对 CONNECT 返回 503
@@ -1026,11 +1179,14 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
             conn503.close()
         panel._stop_passthrough()
 
-    def test_restart_signature_and_config_patch_triggers_restart(self):
+    def test_subscription_signature_change_never_restarts_healthy_main(self):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
         cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "custom"
+        cfg["subscription_proxy"]["egress_url"] = "http://127.0.0.1:7897"
         panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        sig_before = panel._subscription_restart_signature(cfg)
 
         class AliveProc:
             pid = 99999
@@ -1046,6 +1202,7 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
         client = panel.app.test_client()
         hdrs = {"X-Shield-Token": panel.API_TOKEN, "Content-Type": "application/json"}
         with mock.patch.object(panel, "_schedule_restart_for_ports", return_value=True) as sched, \
+             mock.patch.object(panel, "_restart_proxy_locked", side_effect=AssertionError("main must not restart")) as restart, \
              mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             r = client.post(
@@ -1054,8 +1211,138 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
                 json={"key": "subscription_proxy", "op": "set", "path": ["egress_mode"], "value": "direct"},
             )
         self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.get_json()["proxy_restarted"])
-        sched.assert_called()
+        # 订阅签名确实变了，但主代理健康运行：不得重启主进程
+        self.assertNotEqual(panel._subscription_restart_signature(panel.load_config()), sig_before)
+        self.assertFalse(r.get_json()["proxy_restarted"])
+        sched.assert_not_called()
+        restart.assert_not_called()
+        # 订阅同步必须被排程（独立通道自行重建）
+        self.assertTrue(self._subscription_sync_calls)
+
+    def test_subscription_restart_signature_disabled_is_constant(self):
+        _isolate_panel_and_db(self)
+        off1 = panel.default_config()
+        off2 = panel.default_config()
+        off2["subscription_proxy"]["egress_mode"] = "custom"
+        off2["subscription_proxy"]["egress_url"] = "http://127.0.0.1:7897"
+        off2["subscription_proxy"]["port"] = 5999
+        # 禁用配置不参与签名：主进程不会因订阅设置抖动而重启
+        self.assertEqual(panel._subscription_restart_signature(off1), (False,))
+        self.assertEqual(panel._subscription_restart_signature(off2), (False,))
+
+        on = copy.deepcopy(off2)
+        on["subscription_proxy"]["enabled"] = True
+        sig = panel._subscription_restart_signature(on)
+        self.assertEqual(sig[0], True)
+        self.assertIn(5999, sig)
+        self.assertIn("http://127.0.0.1:7897", sig)
+
+
+class LocalCaptureSubscriptionConflictTests(unittest.TestCase):
+    """local 透明捕获与订阅 sidecar 不能同时运行：禁止双重捕获，主 local 参数保持不变。"""
+
+    def test_local_capture_rejects_subscription_and_keeps_main_local_args(self):
+        tmp = _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["capture_mode"] = "local"
+        cfg["target_domains"] = ["daily-cloudcode-pa.googleapis.com"]
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "direct"
+        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+
+        # 1) 支持性判定：local（配置态或运行态）一律 unsupported
+        self.assertEqual(panel._subscription_support_reason(cfg),
+                         "subscription_local_capture_not_supported")
+        panel.state["capture_mode"] = "local"
+        panel.state["proxy_requested"] = True
+        panel.proc["p"] = mock.Mock(poll=lambda: None)
+        try:
+            running_cfg = dict(cfg, capture_mode="reverse")
+            self.assertEqual(panel._subscription_support_reason(running_cfg),
+                             "subscription_local_capture_not_supported")
+
+            # 2) 即便订阅 enabled 且已请求启动，也绝不拉起订阅子进程（防双重捕获）。
+            #    fail-closed 的 503 standby 允许存在（只回 503、不出网），但不占真实端口。
+            class _FakeStandby:
+                def __init__(self, *a, **kw):
+                    self.served = False
+
+                def serve_forever(self, **kw):
+                    self.served = True
+
+                def shutdown(self):
+                    pass
+
+                def server_close(self):
+                    pass
+
+            with mock.patch.object(panel.subprocess, "Popen",
+                                   side_effect=AssertionError("must not spawn")), \
+                 mock.patch.object(panel, "_SubscriptionStandbyServer", _FakeStandby), \
+                 mock.patch.object(panel, "_emit_log", lambda _m: None):
+                self.assertFalse(panel._sync_subscription_proxy(cfg, watch=False))
+            self.assertFalse(panel._subscription_running())
+            self.assertEqual(panel._subscription["last_error"],
+                             "subscription_local_capture_not_supported")
+        finally:
+            panel.proc["p"] = None
+            panel.state["capture_mode"] = "reverse"
+            panel.state["proxy_requested"] = False
+
+        client = panel.app.test_client()
+        hdrs = {"X-Shield-Token": panel.API_TOKEN, "Content-Type": "application/json"}
+
+        # 3) 状态接口：unsupported + 原因 + 不生成接入 env/snippets
+        st = client.get("/api/subscription/status", headers=hdrs).get_json()
+        self.assertTrue(st["ok"])
+        self.assertFalse(st["supported"])
+        self.assertEqual(st["unsupported_reason"], "subscription_local_capture_not_supported")
+        self.assertEqual(st["env_preview"], {})
+        self.assertEqual(st["snippets"], {})
+
+        # 4) 接入准备/一键启用都被拒；停止旧功能不被这条限制挡住
+        self.assertEqual(client.post("/api/subscription/prepare", headers=hdrs).status_code, 403)
+        self.assertEqual(client.post("/api/subscription/prepare", headers=hdrs)
+                         .get_json()["error"], "subscription_local_capture_not_supported")
+        r_on = client.post("/api/subscription/toggle", headers=hdrs, json={
+            "profile_id": "antigravity", "enabled": True, "confirm": True})
+        self.assertEqual(r_on.status_code, 409)
+        self.assertEqual(r_on.get_json()["error"], "subscription_local_capture_not_supported")
+
+        # 5) 主 local 启动参数仍原样：只有 --mode local，不掺入任何订阅/regular 端口模式
+        class FakePopen:
+            pid = 4321
+            stdout = mock.MagicMock(readline=lambda: b"")
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        captured = {}
+
+        def fake_popen(args, **kw):
+            captured["args"] = args
+            return FakePopen()
+
+        with mock.patch.object(panel, "is_admin", return_value=True), \
+             mock.patch.object(panel, "_listening_port_pids",
+                               lambda ports, fresh=False: {int(p): {4321} for p in ports}), \
+             mock.patch.object(panel.subprocess, "Popen", fake_popen), \
+             mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            ok, err = panel._start_proxy_locked()
+        self.assertTrue(ok, err)
+        args = captured["args"]
+        modes = [args[i + 1] for i, tok in enumerate(args) if tok == "--mode"]
+        self.assertEqual(modes, ["local"])
+        self.assertNotIn("--allow-hosts", args)
+        self.assertFalse(any("upstream:" in m or m.startswith("regular@") for m in modes))
+        # 主进程环境绝不带订阅 sidecar 标记
+        self.assertNotIn("MASKIT_SUBSCRIPTION_SIDECAR", captured.get("args"))
 
 
 class SubscriptionApisAndVerificationTests(unittest.TestCase):
@@ -1175,6 +1462,72 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
                 self.assertEqual((bin_dir / "agy.cmd").read_bytes(), orig_cmd_bytes)
                 self.assertFalse((bin_dir / "agy.cmd.maskit.bak").exists())
 
+    def test_env_snippets_use_cli_placeholder_and_quote_unsafe_paths(self):
+        _isolate_panel_and_db(self)
+        # 路径里同时带空格、$ 与单引号：若未正确 quote，bash 会做命令替换/截断
+        marker = tmp_marker = "SHOULD_NOT_RUN_$(" + "echo pwned" + ")"
+        ca_path = Path(tempfile.gettempdir()) / f"ca dir 'x' {marker}" / "combined-ca.pem"
+        env, snippets = panel._build_subscription_env(ca_path)
+
+        # 环境字典保持原值（不做 shell 编码）
+        self.assertEqual(env["SSL_CERT_FILE"], str(ca_path))
+        self.assertEqual(env["HTTP_PROXY"], f"http://127.0.0.1:{panel._subscription_port()}")
+
+        # 三种 snippet 都以占位符 __MASKIT_CLI__ 结尾，绝不内联具体 CLI 命令
+        for shell in ("powershell", "cmd", "bash"):
+            self.assertIn("__MASKIT_CLI__", snippets[shell], shell)
+        self.assertIn("& __MASKIT_CLI__", snippets["powershell"])
+        self.assertTrue(snippets["cmd"].rstrip().endswith('& __MASKIT_CLI__"'))
+        self.assertTrue(snippets["bash"].rstrip().endswith(" __MASKIT_CLI__"))
+
+        # bash 片段里证书路径必须被单引号安全包裹，$() 不得裸露为可执行替换。
+        # Windows 下片段用正斜杠形态（MSYS 会破坏反斜杠 Win32 路径）。
+        ca_bash = panel._win_forward_path(str(ca_path)) if sys.platform == "win32" else str(ca_path)
+        bash = snippets["bash"]
+        quoted = shlex.quote(f"SSL_CERT_FILE={ca_bash}")
+        self.assertIn(quoted, bash)
+        self.assertNotIn(f"SSL_CERT_FILE={ca_bash} ", bash)
+        # 整段 env 赋值解析回来必须逐项等值（含空格/$/单引号原样保留）
+        parsed = shlex.split(bash.split("__MASKIT_CLI__")[0])
+        self.assertEqual(parsed[0], "env")
+        self.assertIn(f"SSL_CERT_FILE={ca_bash}", parsed)
+        self.assertIn(f"NODE_EXTRA_CA_CERTS={ca_bash}", parsed)
+        self.assertTrue(quoted.startswith("'"))
+        self.assertIn("'\"'\"'", quoted)  # 单引号已按 shell 语义转义
+
+        # 局部 shell 模拟：把占位符替换为 echo，验证 $() 未被执行、参数原样透传。
+        # 优先用 MASKIT_BASH（门禁环境显式指定 Git Bash）；否则 shutil.which("bash")
+        # 在 Windows 上可能解析到没有 /bin/bash 的 WSL 垫片，先探活再决定是否实测。
+        bash_exe = os.environ.get("MASKIT_BASH") or shutil.which("bash")
+        bash_ok = False
+        if bash_exe and Path(bash_exe).is_file():
+            try:
+                probe = subprocess.run([bash_exe, "-c", "echo ok"], capture_output=True, text=True, timeout=20)
+                bash_ok = probe.returncode == 0 and "ok" in probe.stdout
+            except Exception:
+                bash_ok = False
+        # 显式指定 MASKIT_BASH 的门禁环境必须真的能跑：探活失败视为环境错误而非跳过。
+        if os.environ.get("MASKIT_BASH"):
+            self.assertTrue(bash_ok, "MASKIT_BASH 指向的 bash 不可执行")
+        if bash_ok:
+            argv_prefix = shlex.split(bash.split("__MASKIT_CLI__")[0])
+            proc = subprocess.run(argv_prefix + ["echo", "ok"], capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("ok", proc.stdout)
+            self.assertNotIn("pwned", proc.stdout)
+
+        # POSIX wrapper 同样必须对 CA / real-bin 使用 shlex.quote
+        real_bin = Path(tempfile.gettempdir()) / f"bin dir 'q' $({marker})" / "agy"
+        specs = panel._wrapper_file_specs(Path(tempfile.gettempdir()) / "out", real_bin, ca_path)
+        sh_text = next(iter(specs.values()))
+        real_bash = panel._win_forward_path(str(real_bin)) if sys.platform == "win32" else str(real_bin)
+        self.assertIn(f"export SSL_CERT_FILE={shlex.quote(ca_bash)}", sh_text)
+        self.assertIn(f"AGY_REAL={shlex.quote(real_bash)}", sh_text)
+        self.assertIn('exec "$AGY_REAL" "$@"', sh_text)
+        if bash_ok:
+            syntax = subprocess.run([bash_exe, "-n", "-c", sh_text], capture_output=True, text=True, timeout=20)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
     def test_onboarding_verification_accepts_enabled_subscription_profile(self):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
@@ -1288,11 +1641,13 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         panel.state["capture_mode"] = "reverse"
         self.addCleanup(lambda: panel.proc.__setitem__("p", old_p))
 
-        # 1) explicit + subscription_enabled + auto/custom/direct 且 detect_upstream() == "" 不误重启
-        for mode_cfg, up_val in (
-            ("auto", "http://127.0.0.1:7897"),
-            ("custom", "http://127.0.0.1:17899"),
-            ("direct", ""),
+        # 1) 主 watchdog 不再按订阅出口做任何判定：订阅通道由独立 watchdog 守护。
+        #    explicit 且 detect_upstream() == "" 时主出口未变 -> 不重启。
+        for sub_on, mode_cfg, up_val in (
+            (True, "auto", "http://127.0.0.1:7897"),
+            (True, "custom", "http://127.0.0.1:17899"),
+            (True, "direct", ""),
+            (False, "auto", ""),
         ):
             restarts = []
 
@@ -1303,12 +1658,12 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
                 "stop_requested": False,
                 "generation": 120,
                 "capture_mode": "explicit",
-                "upstream": up_val,
-                "subscription_enabled": True,
+                "upstream": "",
+                "subscription_enabled": sub_on,
                 "subscription_egress_mode": mode_cfg,
                 "subscription_egress": up_val,
                 "subscription_egress_cfg_snapshot": {
-                    "subscription_proxy": {"enabled": True, "egress_mode": mode_cfg, "egress_url": up_val},
+                    "subscription_proxy": {"enabled": sub_on, "egress_mode": mode_cfg, "egress_url": up_val},
                     "egress_proxy": {"enabled": False, "url": ""},
                     "upstreams": [],
                 },
@@ -1316,50 +1671,79 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             })
             with mock.patch.object(panel, "_expected_listen_ports", return_value=[]), \
                  mock.patch.object(panel, "detect_upstream", return_value=""), \
-                 mock.patch.object(panel, "_resolve_subscription_egress", return_value=(up_val, mode_cfg, True)), \
+                 mock.patch.object(panel, "_resolve_subscription_egress",
+                                   side_effect=AssertionError("main watchdog must not probe subscription egress")), \
                  mock.patch.object(panel, "load_config", side_effect=AssertionError("watchdog must not read disk")), \
                  mock.patch.object(panel, "_restart_proxy_locked", side_effect=lambda r: restarts.append(r) or True), \
                  mock.patch.object(panel.time, "sleep", side_effect=one_sleep), \
                  mock.patch.object(panel, "_emit_log", lambda _m: None):
                 panel._watchdog(generation=120)
-            self.assertEqual(restarts, [], f"mode={mode_cfg} triggered unexpected restart")
+            self.assertEqual(restarts, [], f"sub_on={sub_on} mode={mode_cfg} triggered unexpected restart")
 
-        # 2) reverse + subscription_enabled + auto 需要连续 2 次变化才重启，且不调用 load_config
+        # 2) explicit 主出口真的变了 -> 重启主代理（与订阅无关）
         restarts = []
-        seq = [
-            ("http://127.0.0.1:19991", "system_proxy", True),  # 第 1 次波动 -> 不重启
-            ("http://127.0.0.1:19991", "system_proxy", True),  # 第 2 次确认 -> 重启
-        ]
-        sleep_calls = {"n": 0}
 
         def two_sleeps(_s):
-            sleep_calls["n"] += 1
-            if sleep_calls["n"] >= 3:
+            if len(restarts) == 0:
                 panel.state["stop_requested"] = True
 
         panel.state.update({
             "stop_requested": False,
             "generation": 121,
-            "capture_mode": "reverse",
+            "capture_mode": "explicit",
+            "upstream": "",
             "subscription_enabled": True,
             "subscription_egress_mode": "auto",
             "subscription_egress": "http://127.0.0.1:7897",
-            "subscription_egress_cfg_snapshot": {
-                "subscription_proxy": {"enabled": True, "egress_mode": "auto"},
-                "egress_proxy": {"enabled": False, "url": ""},
-                "upstreams": [],
-            },
             "port_down_rounds": 0,
         })
         with mock.patch.object(panel, "_expected_listen_ports", return_value=[]), \
-             mock.patch.object(panel, "_resolve_subscription_egress", side_effect=seq), \
-             mock.patch.object(panel, "load_config", side_effect=AssertionError("watchdog must not read disk")), \
+             mock.patch.object(panel, "detect_upstream", return_value="http://127.0.0.1:19991"), \
+             mock.patch.object(panel, "_resolve_subscription_egress",
+                               side_effect=AssertionError("main watchdog must not probe subscription egress")), \
              mock.patch.object(panel, "_restart_proxy_locked", side_effect=lambda r: restarts.append(r) or True), \
              mock.patch.object(panel.time, "sleep", side_effect=two_sleeps), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             panel._watchdog(generation=121)
-        self.assertEqual(len(restarts), 1)
-        self.assertEqual(sleep_calls["n"], 2)
+        self.assertEqual(restarts, ["显式代理出口变化"])
+
+    def test_subscription_watchdog_uses_fresh_port_and_signature_probe(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "direct"
+        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        panel.state["proxy_requested"] = True
+        panel._subscription.update({
+            "p": mock.Mock(poll=lambda: None, pid=1234),
+            "generation": 7,
+            "signature": panel._subscription_restart_signature(cfg),
+            "port": cfg["subscription_proxy"]["port"],
+        })
+
+        # 独立 watchdog 必须每次 fresh=True 真探端口，不吃 3s 缓存
+        fresh_flags = []
+        calls = {"n": 0}
+
+        def _ports(ports, fresh=False):
+            fresh_flags.append(bool(fresh))
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                panel.state["proxy_requested"] = False  # 第二轮后退出
+            return {int(p): {1234} for p in ports}
+
+        def _stop_after(_s):
+            if calls["n"] >= 2:
+                panel.state["proxy_requested"] = False
+
+        with mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
+             mock.patch.object(panel.time, "sleep", side_effect=_stop_after), \
+             mock.patch.object(panel, "_sync_subscription_proxy",
+                               side_effect=AssertionError("healthy channel must not resync")), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            panel._subscription_watchdog(generation=7)
+        self.assertTrue(fresh_flags)
+        self.assertTrue(all(fresh_flags))
 
     def test_listening_port_pids_does_not_poison_cache_across_subsets(self):
         _isolate_panel_and_db(self)
@@ -1559,14 +1943,36 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         panel.state["capture_mode"] = "reverse"
         self.addCleanup(lambda: panel.proc.__setitem__("p", old_p))
         rev_ports = {int(u.get("port")): {4242} for u in cfg["upstreams"] if u.get("port")}
+        sub_port = panel._subscription_port(cfg)
         with mock.patch.object(panel, "_listening_port_pids", return_value=rev_ports), \
              mock.patch.object(panel, "_system_proxy_points_to_shield", return_value=(False, "")), \
              mock.patch.object(panel, "_user_env_points_to_shield", return_value=[]):
             hc = panel.health_check()
-        self.assertIn(f"subscription_port_down:{panel.PROXY_PORT}", hc.get("port_issues") or [])
-        self.assertTrue(any(c.get("id") == f"port_{panel.PROXY_PORT}" and not c.get("ok") for c in hc.get("checks") or []))
+        # 订阅是独立进程：它的端口/存活由独立 check 反映，不并入主代理 port_issues，
+        # 更不会拿主代理端口号冒充订阅端口。
+        self.assertFalse(any(str(x).startswith("subscription_port_down:") for x in (hc.get("port_issues") or [])))
+        self.assertFalse(any(c.get("id") == f"port_{panel.PROXY_PORT}" for c in hc.get("checks") or []))
+        sub_checks = [c for c in hc.get("checks") or [] if c.get("id") == f"subscription_{sub_port}"]
+        self.assertEqual(len(sub_checks), 1)
+        self.assertFalse(sub_checks[0]["fixable"])
+        # 暂停态（proxy_requested=False）：订阅本就不该在跑，不能算故障
+        self.assertFalse(panel.state.get("proxy_requested"))
+        self.assertTrue(sub_checks[0]["ok"])
+        # 用户已请求启动但订阅进程未起来时，同一 check 必须报 not ok
+        panel.state["proxy_requested"] = True
+        try:
+            with mock.patch.object(panel, "_listening_port_pids", return_value=rev_ports), \
+                 mock.patch.object(panel, "_system_proxy_points_to_shield", return_value=(False, "")), \
+                 mock.patch.object(panel, "_user_env_points_to_shield", return_value=[]):
+                hc_on = panel.health_check()
+        finally:
+            panel.state["proxy_requested"] = False
+        sub_on_checks = [c for c in hc_on.get("checks") or [] if c.get("id") == f"subscription_{sub_port}"]
+        self.assertEqual(len(sub_on_checks), 1)
+        self.assertFalse(sub_on_checks[0]["ok"])
+        self.assertFalse(sub_on_checks[0]["fixable"])
 
-    def test_transparent_local_priority_debounce_and_safety_settings_list_exempt(self):
+    def test_subscription_control_plane_requires_sidecar_and_safety_list_scope(self):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
         cfg["capture_mode"] = "local"
@@ -1581,26 +1987,42 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         tr._maybe_reload(force=True)
         self.assertTrue(tr._SUBSCRIPTION_EVER_ENABLED)
 
-        # 1) local 模式下即使 target_domains 也含订阅宿主，控制面仍优先匹配订阅 BYPASS
+        def _ctrl_flow():
+            return SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="daily-cloudcode-pa.googleapis.com",
+                    host="daily-cloudcode-pa.googleapis.com",
+                    path="/v1internal:loadCodeAssist",
+                    method="POST", scheme="https", port=443,
+                    headers={"content-type": "application/json", "accept-encoding": "gzip"},
+                    content=b"{}",
+                ),
+                response=None, metadata={}, client_conn=None,
+            )
+
+        # 1) 主进程（非 sidecar）即使目标域名命中订阅宿主，也不能走订阅控制面 BYPASS；
+        #    订阅控制面放行只属于独立子进程。
         events = []
-        f_ctrl = SimpleNamespace(
-            request=SimpleNamespace(
-                pretty_host="daily-cloudcode-pa.googleapis.com",
-                host="daily-cloudcode-pa.googleapis.com",
-                path="/v1internal:loadCodeAssist",
-                method="POST", scheme="https", port=443,
-                headers={"content-type": "application/json", "accept-encoding": "gzip"},
-                content=b"{}",
-            ),
-            response=None, metadata={}, client_conn=None,
-        )
         with mock.patch.object(tr, "_maybe_reload", lambda: None), \
              mock.patch.object(tr, "_emit", lambda typ, **kw: events.append((typ, kw))):
-            _drive_request(f_ctrl)
+            _drive_request(_ctrl_flow())
+        self.assertNotIn(("BYPASS", events[0][1]) if events else None,
+                         [(t, kw) for t, kw in events if kw.get("reason") == "subscription_control_plane"])
+        self.assertFalse(any(kw.get("reason") == "subscription_control_plane" for _t, kw in events))
+
+        # 2) sidecar 内同一条控制面请求必须 BYPASS 且不触碰反向路由/出口
+        tr._SUBSCRIPTION_SIDECAR = True
+        events.clear()
+        with mock.patch.object(tr, "_maybe_reload", lambda: None), \
+             mock.patch.object(tr, "_emit", lambda typ, **kw: events.append((typ, kw))), \
+             mock.patch.object(tr, "apply_reverse_routing",
+                               side_effect=AssertionError("reverse routing must not run")):
+            _drive_request(_ctrl_flow())
         self.assertEqual(events[0][0], "BYPASS")
         self.assertEqual(events[0][1]["reason"], "subscription_control_plane")
+        tr._SUBSCRIPTION_SIDECAR = False
 
-        # 2) safetySettings 列表在 request/root 下整表豁免，而在 functionCall.args 业务区内照常脱敏
+        # 3) safetySettings 列表在 request/root 下整表豁免，而在 functionCall.args 业务区内照常脱敏
         sid = "safety-list-sid"
         tr._new_session(sid)
         body = {
@@ -1636,26 +2058,14 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         self.assertNotIn("SecretArg91", masked["request"]["contents"][0]["parts"][0]["functionResponse"]["response"]["out"])
         self.assertNotIn("SecretArg91", masked["request"]["contents"][0]["parts"][1]["functionCall"]["args"]["safetySettings"][0]["category"])
 
-        # 3) explicit 曾开启订阅、刚关闭但 1.2s 防抖尚未重启期间，tls_clienthello 仍须拦截非白名单 SNI
-        cfg["capture_mode"] = "explicit"
-        cfg["subscription_proxy"]["enabled"] = False
-        (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        tr._cfg_mtime[0] = 0.0
-        d_other = SimpleNamespace(
-            context=SimpleNamespace(client=SimpleNamespace(sockname=None, proxy_mode=SimpleNamespace(listen_port=lambda: 5802), address=("127.0.0.1", 55555))),
-            client_hello=SimpleNamespace(sni="unrelated.example.com"),
-            ignore_connection=False,
-        )
-        tr.tls_clienthello(d_other)
-        self.assertTrue(d_other.ignore_connection)
-
         # 4) _sock_port 在 allow_address_fallback=True 且 sockname 缺失时仍优先 proxy_mode.listen_port
         conn_only_pm = SimpleNamespace(
             sockname=None,
-            proxy_mode=SimpleNamespace(listen_port=lambda: 5802),
+            proxy_mode=SimpleNamespace(listen_port=lambda: 5803),
             address=("127.0.0.1", 54321),
         )
-        self.assertEqual(tr._sock_port(conn_only_pm, allow_address_fallback=True), 5802)
+        self.assertEqual(tr._sock_port(conn_only_pm, allow_address_fallback=True), 5803)
+
 
     def test_relay_bidirectional_handles_ssl_want_read_and_pending_without_blocking(self):
         _isolate_panel_and_db(self)
@@ -1775,7 +2185,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             self.assertFalse(panel._probe_tcp_reachable("198.51.100.2", 7897, fresh=True))
         self.assertEqual(len(refused_calls), 1)
 
-        # _watchdog 的 subscription_egress 探测必须传 fresh=True，绝不读 5s 过期失败缓存
+        # 主 watchdog 不再探测订阅出口（订阅由独立 watchdog 负责），且不得因此读盘/重启
         class AliveProc:
             def poll(self):
                 return None
@@ -1797,24 +2207,19 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             },
             "port_down_rounds": 0,
         })
-        fresh_flags = []
-        sleep_calls = {"n": 0}
-
-        def _fake_resolve(cfg_arg, probe=True, fresh=False):
-            fresh_flags.append(bool(fresh))
-            return ("http://198.51.100.2:7897", "config_egress", True)
+        restarts = []
 
         def _stop_after_one(_s):
-            sleep_calls["n"] += 1
-            if sleep_calls["n"] >= 1:
-                panel.state["stop_requested"] = True
+            panel.state["stop_requested"] = True
 
         with mock.patch.object(panel, "_expected_listen_ports", return_value=[]), \
-             mock.patch.object(panel, "_resolve_subscription_egress", side_effect=_fake_resolve), \
+             mock.patch.object(panel, "_resolve_subscription_egress",
+                               side_effect=AssertionError("main watchdog must not probe subscription egress")), \
+             mock.patch.object(panel, "_restart_proxy_locked", side_effect=lambda r: restarts.append(r) or True), \
              mock.patch.object(panel.time, "sleep", side_effect=_stop_after_one), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             panel._watchdog(generation=122)
-        self.assertEqual(fresh_flags, [True])
+        self.assertEqual(restarts, [])
 
     def test_one_click_toggle_and_extensible_catalog_api(self):
         tmp = _isolate_panel_and_db(self)

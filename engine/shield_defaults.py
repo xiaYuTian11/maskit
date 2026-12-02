@@ -147,7 +147,7 @@ DEFAULT_PATHS = [
 DEFAULT_TTL = 600
 
 # 官方订阅显式代理通道（panel 与 transparent 共用唯一注册表与纯判据）
-SUBSCRIPTION_PORT = 5802
+SUBSCRIPTION_PORT = 5803
 
 DEFAULT_SUBSCRIPTION_PROFILES = {
     "antigravity": {
@@ -227,6 +227,12 @@ def normalize_subscription_proxy_config(raw_sub):
     mode = str(raw.get("egress_mode") or "auto").strip().lower()
     if mode not in ("auto", "custom", "direct"):
         mode = "auto"
+    try:
+        port = int(raw.get("port", SUBSCRIPTION_PORT))
+        if isinstance(raw.get("port"), bool) or not 1024 <= port <= 65535 or port in (5801, 5802):
+            port = SUBSCRIPTION_PORT
+    except (TypeError, ValueError):
+        port = SUBSCRIPTION_PORT
     raw_profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
     profiles = {}
     for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
@@ -248,7 +254,7 @@ def normalize_subscription_proxy_config(raw_sub):
         }
     return {
         "enabled": is_true(raw.get("enabled")),
-        "port": SUBSCRIPTION_PORT,
+        "port": port,
         "egress_mode": mode,
         "egress_url": str(raw.get("egress_url") or "").strip(),
         "profiles": profiles,

@@ -5,7 +5,7 @@
  */
 import { invoke } from '@tauri-apps/api/core'
 import { isTauri, shieldFetch, ShieldApiError } from './shield-fetch'
-import { normalizeVersion } from './utils'
+import { compareSemver, normalizeVersion } from './utils'
 import { pickUserNotes } from './releaseNotes'
 
 export interface EngineState {
@@ -83,6 +83,10 @@ export interface UpdateCheck {
   current_version?: string
   notes?: string
   pub_date?: string
+  /** 该版本是否为预发布（Beta 通道才可能为 true）。来自引擎与 Rust 侧同口径判据。 */
+  prerelease?: boolean
+  /** Beta 清单地址（`releases/download/<tag>/beta.json`），安装时原样回传给 Rust。 */
+  manifest_url?: string
   error?: string
 }
 
@@ -91,18 +95,6 @@ export interface UpdateProgress {
   version?: string
   downloaded?: number
   total?: number | null
-}
-
-function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0)
-  const pb = b.replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const na = pa[i] ?? 0
-    const nb = pb[i] ?? 0
-    if (na > nb) return 1
-    if (na < nb) return -1
-  }
-  return 0
 }
 
 /** 浏览器直连 GitHub API 探测最新版本（超时 8s）。
@@ -139,20 +131,64 @@ async function fetchLatestFromGitHub(): Promise<{ version?: string; notes?: stri
   }
 }
 
+/** 引擎 `/api/update/check` 的响应（服务端归一化后的形态） */
+interface EngineUpdatePayload {
+  version?: string
+  notes?: string
+  pub_date?: string
+  prerelease?: boolean
+  manifest_url?: string
+}
+
 /**
  * 检查更新。
- * 桌面端（Tauri）走 Rust Updater 插件并校验签名；
- * Web / Docker 容器端先由浏览器直连 GitHub API，失败再问本机引擎
- * `/api/update/check`（服务端出网探测），覆盖「浏览器能通/服务器能通」两种部署环境。
+ *
+ * 通道语义（`includeBeta` 必须由调用方显式传入，默认 false）：
+ *  - 稳定通道：只用 `releases/latest/download/latest.json`（`releases/latest`
+ *    永远只指向正式版），预发布版本一律拒绝——这是「默认关闭 Beta」的落点；
+ *  - Beta 通道：先问引擎 `/api/update/check?include_beta=1`，由服务端拉
+ *    `releases?per_page=30`、排除 draft / 无 `beta.json` 资产 / OCR 预发布，
+ *    再用完整 SemVer 取最大版本，并把该版本对应的清单地址下发；
+ *    桌面端把清单地址交给 Rust Updater（签名仍由 tauri.conf.json 的 pubkey 校验）。
+ *
+ * 桌面端（Tauri）走 Rust Updater 插件并校验签名；Web / Docker 容器端先由浏览器
+ * 直连 GitHub API（仅稳定通道），失败再问本机引擎，覆盖「浏览器能通/服务器能通」
+ * 两种部署环境。
  * 约定：网络/服务端异常返回 ok=false 而不是抛异常——检查更新失败不该弹错误框打断用户。
  */
-export async function checkUpdate(currentVersion?: string): Promise<UpdateCheck> {
+export async function checkUpdate(currentVersion?: string, includeBeta = false): Promise<UpdateCheck> {
   if (isTauri()) {
     try {
-      const r = await invoke<UpdateCheck>('check_update')
-      // 归一化版本形态：Rust 侧来自 latest.json（纯 semver），但显示模板统一写 `v{v}`，
+      // Beta 通道的版本选择在引擎侧完成（它能看到整个 releases 列表并做 SemVer 排序）。
+      // Beta 检查失败要如实显示失败，不能悄悄用稳定源的结果冒充已检查 Beta。
+      let manifestUrl: string | undefined
+      let engineInfo: EngineUpdatePayload | undefined
+      if (includeBeta) {
+        engineInfo = await shieldFetch<EngineUpdatePayload>('/api/update/check?include_beta=1', {
+          timeoutMs: 20000,
+        })
+        manifestUrl = engineInfo.manifest_url
+        if (!manifestUrl) throw new Error('Beta update manifest unavailable')
+      }
+      const r = manifestUrl
+        ? await invoke<UpdateCheck>('check_update', { manifestUrl })
+        : await invoke<UpdateCheck>('check_update')
+      // 归一化版本形态：Rust 侧来自清单（纯 semver），但显示模板统一写 `v{v}`，
       // 统一成不带 v 才能保证渲染出「更新到 v0.11.0」而不是「vv0.11.0」。
-      return { ...r, version: normalizeVersion(r.version), current_version: normalizeVersion(r.current_version) }
+      const merged: UpdateCheck = {
+        ...r,
+        version: normalizeVersion(r.version),
+        current_version: normalizeVersion(r.current_version),
+      }
+      // 清单地址必须**无条件回填**：Beta 通道选出的可能是更高的正式版
+      // （清单是 `/<tag>/latest.json`），若只在 prerelease 时回填，安装阶段就会
+      // 丢掉清单地址、回落到 `releases/latest`，与用户看到的版本不一致
+      // （Rust 侧会因此拒绝安装，表现为「检查有更新但装不上」）。
+      merged.manifest_url = manifestUrl
+      // 预发布标记以引擎为准（Rust 只看清单 version 串，两者口径一致，这里只是
+      // 让 UI 在清单缺 `prerelease` 字段时也有值）。
+      if (engineInfo?.prerelease) merged.prerelease = true
+      return merged
     } catch (e) {
       return { ok: false, has_update: false, error: String(e) }
     }
@@ -171,15 +207,19 @@ export async function checkUpdate(currentVersion?: string): Promise<UpdateCheck>
 
     // 先试浏览器直连（用户的浏览器能上 GitHub 时最直接、不占服务器出口），
     // 失败再退到服务端代理（服务器能上 GitHub、浏览器不能时兜底）。
-    let data: { version?: string; notes?: string; pub_date?: string }
+    // Beta 通道**不能**走浏览器直连：`releases/latest` 永远只指向正式版，
+    // 而且浏览器的匿名 API 配额与筛选逻辑无法与引擎保持一致。
+    const engineUrl = includeBeta ? '/api/update/check?include_beta=1' : '/api/update/check'
+    let data: EngineUpdatePayload
     let browserErr = ''
     try {
+      if (includeBeta) throw new Error('beta 通道需由引擎选择版本')
       data = await fetchLatestFromGitHub()
     } catch (e) {
       browserErr = e instanceof Error ? e.message : String(e)
       try {
-        data = await shieldFetch<{ version?: string; notes?: string; pub_date?: string }>(
-          '/api/update/check',
+        data = await shieldFetch<EngineUpdatePayload>(
+          engineUrl,
           { timeoutMs: 20000 }, // 比服务端 15s 探测超时略宽，让服务端先给出可读错误
         )
       } catch (e2) {
@@ -205,27 +245,41 @@ export async function checkUpdate(currentVersion?: string): Promise<UpdateCheck>
     }
 
     const latestTag = String(data.version || '').trim()
-    const cleanLatest = latestTag.replace(/^v/, '')
-    const cleanCur = (curVer || '').replace(/^v/, '')
-    const hasUpdate = Boolean(cleanLatest && cleanCur && compareSemver(cleanLatest, cleanCur) > 0)
+    const cleanLatest = normalizeVersion(latestTag)
+    const cleanCur = normalizeVersion(curVer)
+    // 完整 SemVer：`0.22.0-beta.1` 与 `0.22.0` 不再判为相等，关掉 Beta 后
+    // 稳定源上的低版本不会被当成「有新版」（否则会提示用户降级）。
+    const hasUpdate = Boolean(
+      cleanLatest && cleanCur && compareSemver(cleanLatest, cleanCur) > 0,
+    )
 
     return {
       ok: true,
       has_update: hasUpdate,
-      // 归一化为纯 semver：GitHub 的 tag_name 带 v，与 Tauri 侧形态对齐（见 normalizeVersion）
-      version: normalizeVersion(latestTag),
-      current_version: normalizeVersion(curVer),
-      notes: data.notes || '',
+      version: cleanLatest,
+      current_version: cleanCur,
+      notes: pickUserNotes(data.notes || ''),
       pub_date: data.pub_date,
+      prerelease: Boolean(data.prerelease),
+      manifest_url: data.manifest_url,
     }
   } catch (e) {
     return { ok: false, has_update: false, error: String(e) }
   }
 }
 
-/** 下载并安装更新，完成后应用自动重启（调用后本进程即将退出，不要期待返回值）。 */
-export async function installUpdate(): Promise<void> {
-  await invoke('install_update')
+/**
+ * 下载并安装更新，完成后应用自动重启（调用后本进程即将退出，不要期待返回值）。
+ *
+ * `expectedVersion` / `manifestUrl` 由上一次 `checkUpdate` 的结果原样回传：
+ * Rust 侧会核对清单里的版本与用户确认的版本是否一致，不一致直接拒绝并要求
+ * 重新检查——避免「用户点的是 Beta，装上去的却是另一个版本」。
+ */
+export async function installUpdate(expectedVersion?: string, manifestUrl?: string): Promise<void> {
+  const args: Record<string, string> = {}
+  if (expectedVersion) args.expectedVersion = expectedVersion
+  if (manifestUrl) args.manifestUrl = manifestUrl
+  await invoke('install_update', args)
 }
 
 /** 订阅下载进度。返回取消订阅函数。 */

@@ -1339,7 +1339,11 @@ fn normalize_proxy_url(raw: &str) -> String {
 ///   「浏览器手动下载能成功、应用内更新必失败」。下载路径的 TCP 连接仍保持
 ///   15s 快速失败（configure_client 在插件设置完 timeout 之后执行，只补连接超时，
 ///   不覆盖总超时）。
-fn updater_with_proxy(app: &AppHandle, for_download: bool) -> Result<tauri_plugin_updater::Updater, String> {
+fn updater_with_proxy(
+    app: &AppHandle,
+    for_download: bool,
+    manifest_url: Option<&str>,
+) -> Result<tauri_plugin_updater::Updater, String> {
     use tauri_plugin_updater::UpdaterExt;
     let timeout = if for_download {
         Duration::from_secs(900)
@@ -1347,6 +1351,17 @@ fn updater_with_proxy(app: &AppHandle, for_download: bool) -> Result<tauri_plugi
         Duration::from_secs(12)
     };
     let mut builder = app.updater_builder().timeout(timeout);
+    // Beta 清单地址由引擎侧 `/api/update/check?include_beta=1` 给出
+    // （`releases/download/<tag>/beta.json`）。在这里覆盖 endpoint，而不是
+    // 改 tauri.conf.json：正式版端点必须恒为 `releases/latest/download/latest.json`，
+    // 那是 `releases/latest` 永远只指向稳定版的保证；把 Beta 写进构建期配置会让
+    // 打包出来的正式客户端永久指向 Beta 源。
+    if let Some(raw) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = validate_update_manifest_url(raw)?;
+        builder = builder
+            .endpoints(vec![parsed])
+            .map_err(|e| format!("更新清单地址不被接受: {e}"))?;
+    }
     if for_download {
         builder = builder
             .configure_client(|c| c.connect_timeout(Duration::from_secs(15)));
@@ -1360,22 +1375,103 @@ fn updater_with_proxy(app: &AppHandle, for_download: bool) -> Result<tauri_plugi
     builder.build().map_err(|e| format!("更新器未配置: {e}"))
 }
 
+/// 允许作为更新清单来源的仓库前缀（本项目官方发布地址）。
+const UPDATE_MANIFEST_REPO_PREFIX: &str = "https://github.com/xiaYuTian11/maskit/releases/download/";
+
+/// 校验更新清单地址：必须是官方 GitHub Release 下载路径下、与 tag 通道自洽的清单。
+///
+/// 为什么必须白名单而不是「能解析成 URL 就放行」：清单里带着**安装包下载地址与
+/// 签名**，签名虽然仍由 `tauri.conf.json` 的 pubkey 校验，但把 endpoint 指向任意
+/// 主机等于允许前端（或被注入的页面脚本）把更新器引向第三方清单——最坏情况是
+/// 拿到一个签名无法验证、却诱导用户下载的地址，或者把请求打到内网主机。
+/// 所以只接受 `https://github.com/<官方仓库>/releases/download/<tag>/<manifest>`：
+/// 协议固定 https、主机与仓库路径固定、单 tag、无 query/fragment。
+///
+/// 文件名必须与 tag 通道自洽（**不是**只认 beta.json）：
+///  - 预发布 tag（含 `-`）→ `beta.json`；
+///  - 正式 tag → `latest.json`。
+///
+/// 为什么正式版也要允许走这条路：Beta 通道的候选集里可能选出一个**更高的正式版**
+/// （例如用户停在 0.22.1，最新预发布是 0.23.0-beta.1 而同时存在正式版 0.23.0）。
+/// 引擎此时返回 `/<tag>/latest.json`，把它固定到用户看到的那一个 tag 上比回落到
+/// `releases/latest` 更准确（`releases/latest` 按发布时间取，不保证是 SemVer 最大）。
+/// 反过来，若允许预发布 tag 指向 latest.json，就等于让预发布清单混入正式通道
+/// ——那正是发版侧 fail-closed 要拦的事，这里同样拒绝。
+fn validate_update_manifest_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("更新清单地址非法: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("更新清单地址必须是 https".to_string());
+    }
+    // tail 形如 `<tag>/<manifest>`；拒绝 `../`、查询串与多重路径。
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("更新清单地址不允许携带查询串或锚点".to_string());
+    }
+    let text = parsed.as_str();
+    let Some(tail) = text.strip_prefix(UPDATE_MANIFEST_REPO_PREFIX) else {
+        return Err("更新清单地址不在官方发布路径下".to_string());
+    };
+    let mut parts = tail.split('/');
+    let tag = parts.next().unwrap_or("");
+    let file = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || tag.is_empty()
+        || tag.contains("..")
+        || tag.starts_with('.')
+    {
+        return Err("更新清单地址必须是 <tag>/<manifest>".to_string());
+    }
+    let expected = if is_prerelease_version(tag) {
+        "beta.json"
+    } else {
+        "latest.json"
+    };
+    if file != expected {
+        return Err(format!(
+            "更新清单与版本通道不匹配：{tag} 只能使用 {expected}"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// 版本号归一化：只剥 tag 形态的前导 `v`（`v0.23.0-beta.1` → `0.23.0-beta.1`）。
+fn normalize_update_version(raw: &str) -> String {
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+/// 是否预发布：与发版侧口径一致（版本串里出现 `-` 即预发布）。
+/// 同时用于判定清单文件名（预发布 `beta.json` / 正式 `latest.json`）。
+///
+/// 用字符串判据而不是引入 `semver` 依赖：项目里三处发版判定
+/// （`release.yml` 的 `is_prerelease`、docker `latest` 别名、`docker-publish.yml`）
+/// 都是「tag 含 `-`」，这里保持同一口径才不会出现「发版算 Beta、客户端算正式」。
+fn is_prerelease_version(version: &str) -> bool {
+    version.contains('-')
+}
+
 /// 检查更新：命中 tauri.conf.json 的 plugins.updater.endpoints（签名由 pubkey 校验）
 ///
 /// 返回给前端的字段刻意做成「无更新也是成功」而不是报错——检查更新失败（断网、
 /// 服务器挂了）不能变成打断用户的错误弹窗，UI 按 `ok` 决定要不要提示。
 #[tauri::command]
-async fn check_update(app: AppHandle) -> Result<serde_json::Value, String> {
-    let updater = updater_with_proxy(&app, false)?;
+async fn check_update(
+    app: AppHandle,
+    manifest_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let updater = updater_with_proxy(&app, false, manifest_url.as_deref())?;
     match updater.check().await {
-        Ok(Some(update)) => Ok(serde_json::json!({
-            "ok": true,
-            "has_update": true,
-            "version": update.version,
-            "current_version": update.current_version,
-            "notes": update.body,
-            "pub_date": update.date.map(|d| d.to_string()),
-        })),
+        Ok(Some(update)) => {
+            let version = normalize_update_version(&update.version);
+            let current = normalize_update_version(&update.current_version);
+            Ok(serde_json::json!({
+                "ok": true,
+                "has_update": true,
+                "version": version,
+                "current_version": current,
+                "notes": update.body,
+                "pub_date": update.date.map(|d| d.to_string()),
+                "prerelease": is_prerelease_version(&version),
+            }))
+        }
         Ok(None) => Ok(serde_json::json!({"ok": true, "has_update": false})),
         Err(e) => Ok(serde_json::json!({"ok": false, "has_update": false, "error": e.to_string()})),
     }
@@ -1413,9 +1509,13 @@ fn restart_after_update(app: &AppHandle) -> ! {
 /// 否则大包下载期间界面完全没有反馈，用户会以为卡死然后强杀——
 /// 强杀发生在 NSIS 替换文件的窗口期就会装坏。
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<serde_json::Value, String> {
+async fn install_update(
+    app: AppHandle,
+    expected_version: Option<String>,
+    manifest_url: Option<String>,
+) -> Result<serde_json::Value, String> {
     use tauri::Emitter;
-    let updater = updater_with_proxy(&app, true)?;
+    let updater = updater_with_proxy(&app, true, manifest_url.as_deref())?;
     let update = updater
         .check()
         .await
@@ -1423,6 +1523,22 @@ async fn install_update(app: AppHandle) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "当前已是最新版本".to_string())?;
 
     let version = update.version.clone();
+    // 安装必须绑定「用户看到并点下确认的那个版本」，因此 expected_version 必填。
+    // 检查与安装之间隔着一次网络往返（用户可能隔了几分钟才点），期间源上的清单
+    // 可能已经变了；若不核对，用户点的是 v0.23.0-beta.1，实际装上的可能是另一个
+    // 版本——升级/降级都会变成「没被告知就换了版本」。这里直接拒绝而不是静默改装，
+    // 让前端重新检查。做成必填而不是 Option：漏传就等于放弃这道校验，而漏传是
+    // 最容易被后续改动引入的回归（新增调用方时不会报错）。
+    let expected = normalize_update_version(expected_version.as_deref().unwrap_or(""));
+    if expected.is_empty() {
+        return Err("缺少待安装版本号，请重新检查更新".to_string());
+    }
+    if normalize_update_version(&version) != expected {
+        return Err(format!(
+            "更新源版本已变化（期望 {expected}，实际 {}），请重新检查更新",
+            normalize_update_version(&version)
+        ));
+    }
     let mut downloaded: u64 = 0;
     let _ = app.emit(
         "update://progress",
@@ -2128,6 +2244,74 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod update_version_tests {
+    use super::{is_prerelease_version, normalize_update_version, validate_update_manifest_url};
+
+    #[test]
+    fn strips_only_leading_tag_prefix() {
+        assert_eq!(normalize_update_version("v0.23.0"), "0.23.0");
+        assert_eq!(normalize_update_version("  V1.2.3 "), "1.2.3");
+        assert_eq!(normalize_update_version("0.23.0-beta.1"), "0.23.0-beta.1");
+        // 中间/尾部的 v 不属于 tag 前缀，不能被吃掉
+        assert_eq!(normalize_update_version("0.23.0-beta.dev"), "0.23.0-beta.dev");
+    }
+
+    /// 与发版侧同口径：版本串里出现 `-` 即预发布（含 `-dev`、`-rc.1`）。
+    #[test]
+    fn prerelease_matches_release_pipeline_rule() {
+        for v in ["0.23.0-beta.1", "0.23.0-dev", "1.0.0-rc.1", "2.0.0-x"] {
+            assert!(is_prerelease_version(v), "{v} 应判为预发布");
+        }
+        for v in ["0.23.0", "1.2.3", "0.22.10"] {
+            assert!(!is_prerelease_version(v), "{v} 应判为正式版");
+        }
+    }
+
+    /// 清单地址白名单：只接受官方仓库 Release 下载路径，且文件名与 tag 通道自洽。
+    /// 这是防止更新器被引向任意主机的唯一一道结构性防线（签名仍由 pubkey 校验，
+    /// 但 endpoint 一旦放开，请求就会先打到别人的服务器上）。
+    #[test]
+    fn accepts_only_official_channel_manifests() {
+        for ok in [
+            // 预发布 → beta.json
+            "https://github.com/xiaYuTian11/maskit/releases/download/v0.23.0-beta.1/beta.json",
+            // Beta 通道选到更高正式版 → 该 tag 的 latest.json（契约边界，必须放行）
+            "https://github.com/xiaYuTian11/maskit/releases/download/v0.23.0/latest.json",
+        ] {
+            assert!(validate_update_manifest_url(ok).is_ok(), "{ok} 应通过校验");
+        }
+
+        for bad in [
+            // 非 https
+            "http://github.com/xiaYuTian11/maskit/releases/download/v0.23.0-beta.1/beta.json",
+            // 其他仓库 / 其他主机 / 仿冒子域
+            "https://github.com/attacker/maskit/releases/download/v0.23.0/beta.json",
+            "https://evil.example/xiaYuTian11/maskit/releases/download/v0.23.0/beta.json",
+            "https://github.com.evil.example/xiaYuTian11/maskit/releases/download/v0.23.0/beta.json",
+            // 内网地址
+            "https://127.0.0.1/xiaYuTian11/maskit/releases/download/v0.23.0/beta.json",
+            // 通道与文件名不自洽：预发布 tag 不得取 latest.json（会让预发布混入正式通道）
+            "https://github.com/xiaYuTian11/maskit/releases/download/v0.23.0-beta.1/latest.json",
+            // 正式 tag 不得取 beta.json（会绕过发版侧的通道隔离）
+            "https://github.com/xiaYuTian11/maskit/releases/download/v0.23.0/beta.json",
+            // 其他文件名一律拒绝
+            "https://github.com/xiaYuTian11/maskit/releases/download/v0.23.0/manifest.json",
+            // 路径穿越 / 多余层级 / 缺 tag
+            "https://github.com/xiaYuTian11/maskit/releases/download/../beta.json",
+            "https://github.com/xiaYuTian11/maskit/releases/download/v1.0.0/extra/beta.json",
+            "https://github.com/xiaYuTian11/maskit/releases/download//beta.json",
+            // 查询串
+            "https://github.com/xiaYuTian11/maskit/releases/download/v1.0.0/beta.json?x=1",
+        ] {
+            assert!(
+                validate_update_manifest_url(bad).is_err(),
+                "{bad} 不应通过清单地址校验"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]

@@ -329,11 +329,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
   // 手动检查完成后如果已是最新，按钮就地展示 2.5 秒「已是最新版本」绿色反馈，
   // 避免用户只看右上角按钮没注意右上/右下角提示而以为没反应
   const [upToDateNotice, setUpToDateNotice] = useState(false)
+  // Beta 通道偏好取自**已落盘配置**（/api/status.update_include_beta），
+  // 不用本地临时状态：顶栏与设置页必须看到同一个通道，否则会出现
+  // 「设置页已关 Beta，顶栏仍提示 Beta 版本」。
+  const includeBeta = Boolean(status?.update_include_beta)
   const checkForUpdate = async () => {
     setCheckingUpdate(true)
     setUpToDateNotice(false)
     try {
-      const r = await checkUpdate(status?.version)
+      const r = await checkUpdate(status?.version, includeBeta)
       if (!r.ok) {
         toast(r.error || t('layout.checkFail'), 'error')
       } else if (r.has_update) {
@@ -360,12 +364,18 @@ export function AppLayout({ children }: { children: ReactNode }) {
   //
   // 延迟 8 秒首查是为了不和启动时的引擎拉起抢资源；6 小时的周期与
   // 客户端策略拉取同频，不额外增加服务器压力。
+  // includeBeta 放 ref：定时器不能因为偏好变化被反复重建（会重置 6 小时周期），
+  // 但每次探测必须用**当前**通道，否则关掉 Beta 后顶栏仍按 Beta 源查询。
+  const includeBetaRef = useRef(includeBeta)
+  includeBetaRef.current = includeBeta
+  const probeSeqRef = useRef(0)
   useEffect(() => {
     let cancelled = false
     const probe = async () => {
+      const seq = ++probeSeqRef.current
       try {
-        const r = await checkUpdate(status?.version)
-        if (cancelled || !r.ok) return
+        const r = await checkUpdate(status?.version, includeBetaRef.current)
+        if (cancelled || seq !== probeSeqRef.current || !r.ok) return
         // 没有更新时要**清掉**旧值，否则用户手动装完新版，
         // 顶栏还挂着上一次查到的版本号不消失
         setUpdateVersion(r.has_update ? (r.version ?? null) : null)
@@ -382,6 +392,35 @@ export function AppLayout({ children }: { children: ReactNode }) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 通道切换（设置页保存 Beta 偏好）后立即作废旧探测结果并按新通道重查。
+  //
+  // 不这么做会留下一个互相矛盾的顶栏：用户关掉 Beta 后，顶栏仍挂着上一次
+  // 查到的预发布版本号，点进去还会走到 Beta 的安装流程。这里先清空再重查，
+  // 并用 probeSeqRef 让在途的旧通道结果作废（不能只靠 cancelled——那是卸载标志）。
+  const betaChannelPrimed = useRef(false)
+  useEffect(() => {
+    if (!betaChannelPrimed.current) {
+      betaChannelPrimed.current = true
+      return
+    }
+    probeSeqRef.current += 1
+    setUpdateVersion(null)
+    const t = setTimeout(() => {
+      void (async () => {
+        const seq = ++probeSeqRef.current
+        try {
+          const r = await checkUpdate(status?.version, includeBetaRef.current)
+          if (seq !== probeSeqRef.current || !r.ok) return
+          setUpdateVersion(r.has_update ? (r.version ?? null) : null)
+        } catch {
+          /* 静默 */
+        }
+      })()
+    }, 300)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [includeBeta])
 
   // 页面标题（从路由映射，i18n）
   // 必须用 useLocation() 而不是全局 window.location：应用跑在 HashRouter 下，

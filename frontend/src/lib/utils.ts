@@ -158,3 +158,59 @@ export function normalizeVersion(v?: string | null): string | undefined {
   return s || undefined
 }
 
+/**
+ * 完整 SemVer 2.0 优先级比较（含预发布标识），返回值语义同 Array#sort 比较器。
+ *
+ * 为什么不能用「按 `.` 切开再 parseInt」：那种写法会把 `0.22.0-beta.1` 的
+ * `0-beta` 解析成 0，于是 `0.22.0-beta.1` 与 `0.22.0` 判为相等、
+ * `0.23.0-beta.1` 与 `0.22.9` 的相对关系也失真。后果是具体的：
+ *  - 用户在 Beta 通道装过 `0.23.0-beta.1` 后关掉 Beta，稳定源 `0.22.x`
+ *    会被误判成「有新版」→ 顶栏提示「更新到 v0.22.9」，点下去就是**降级**；
+ *  - Beta 通道里 `0.23.0-beta.2` 与 `0.23.0-beta.10` 会排成后者更小，
+ *    选不到真正的最新预发布。
+ *
+ * 规则（SemVer §11）：主次修订按数值比；有预发布 < 无预发布；预发布逐段比，
+ * 纯数字段按数值比且小于字母数字段，字母数字段按 ASCII 字典序，段数少者更小。
+ * 非法版本返回 0（调用方应先用 normalizeVersion 判空，不要让脏值参与排序）。
+ */
+export function compareSemver(a?: string | null, b?: string | null): number {
+  const parse = (raw?: string | null) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+      String(raw ?? '').trim(),
+    )
+    if (!m) return null
+    return {
+      core: [Number(m[1]), Number(m[2]), Number(m[3])] as const,
+      pre: m[4] ? m[4].split('.') : ([] as string[]),
+    }
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) return 0
+  for (let i = 0; i < 3; i++) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1
+  }
+  if (!pa.pre.length && !pb.pre.length) return 0
+  if (!pa.pre.length) return 1
+  if (!pb.pre.length) return -1
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+    const x = pa.pre[i]
+    const y = pb.pre[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) {
+      const d = Number(x) - Number(y)
+      if (d) return d < 0 ? -1 : 1
+    } else if (xn) {
+      return -1
+    } else if (yn) {
+      return 1
+    } else if (x !== y) {
+      return x < y ? -1 : 1
+    }
+  }
+  return 0
+}
+

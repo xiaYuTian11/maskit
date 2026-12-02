@@ -360,3 +360,47 @@ class SseBufCapTests(unittest.TestCase):
             payload = {"choices": [choice(0, token)]}
             out = stream(("data: " + json.dumps(payload) + "\n\n").encode())
             self.assertIn("Carol", out.decode())
+
+
+class GeminiSnapshotAndPartTests(unittest.TestCase):
+    setUp = SseChoiceChannelTests.setUp
+    restore_events = SseChoiceChannelTests.restore_events
+
+    def test_simultaneous_parts_do_not_share_partial_token_buffers(self):
+        a, b = self.tokens
+        def frame(left, right):
+            return {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": left}, {"text": right}]}}]}
+        restored = self.restore_events([frame(a[:9], b[:9]), frame(a[9:], b[9:]), "[DONE]"])
+        texts = ["", ""]
+        for event in restored:
+            for candidate in event.get("candidates", []):
+                for index, part in enumerate(candidate["content"]["parts"]):
+                    texts[index] += part.get("text", "")
+        self.assertEqual(texts, list(self.originals))
+        self.assertEqual(tr.sessions[self.sid]["pending"], {})
+
+    def test_code_and_citation_snapshots_restore_with_or_without_text(self):
+        import copy
+        token = self.tokens[0]
+        for wrapped in (False, True):
+            for with_text in (False, True):
+                parts = [{"executableCode": {"language": "PYTHON", "code": token}},
+                         {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": token}},
+                         {"thoughtSignature": token}]
+                if with_text:
+                    parts.insert(0, {"text": "clean"})
+                candidate = {"content": {"role": "model", "parts": parts},
+                    "citationMetadata": {"citationSources": [{"title": token, "uri": token}]},
+                    "groundingMetadata": {"webSearchQueries": [token], "searchEntryPoint": {"renderedContent": token}}}
+                inner = {"candidates": [copy.deepcopy(candidate)]}
+                event = {"response": inner} if wrapped else inner
+                result = self.restore_events([event])[0]
+                result = result["response"] if wrapped else result
+                restored = result["candidates"][0]
+                output_parts = restored["content"]["parts"]
+                offset = 1 if with_text else 0
+                self.assertEqual(output_parts[offset]["executableCode"]["code"], self.originals[0])
+                self.assertEqual(output_parts[offset+1]["codeExecutionResult"]["output"], self.originals[0])
+                self.assertEqual(output_parts[offset+2]["thoughtSignature"], token)
+                self.assertEqual(restored["citationMetadata"]["citationSources"][0]["uri"], self.originals[0])
+                self.assertEqual(restored["groundingMetadata"]["webSearchQueries"], [self.originals[0]])

@@ -525,5 +525,53 @@ class SkipAccountingTests(ContractTestBase):
         self.assertEqual(rpt["completeness"], ins.COMPLETE, "契约内豁免不降完整度")
 
 
+
+class CcpaEnvelopeBoundaryTests(ContractTestBase):
+    def test_same_named_generic_fields_are_not_opaque_controls(self):
+        body = {key: WORD for key in ("project", "requestId", "userAgent", "requestType")}
+        body["request"] = {"sessionId": WORD}
+        masked = self.mask_body(body)
+        for key in ("project", "requestId", "userAgent", "requestType"):
+            self.assert_scanned(masked[key], key)
+        self.assert_scanned(masked["request"]["sessionId"], "generic sessionId")
+
+    def test_envelope_controls_preserved_but_labels_and_schema_values_scanned(self):
+        body = {"project": WORD, "requestId": WORD, "request": {
+            "sessionId": WORD, "contents": [{"role": "user", "parts": [{"text": WORD}]}],
+            "labels": {"owner": WORD}, "generationConfig": {
+                "stopSequences": [WORD], "temperature": 0.5,
+                "responseSchema": {"properties": {WORD: {"type": "string", "enum": [WORD], "default": WORD}}}}}}
+        masked = self.mask_body(body)
+        self.assert_untouched(masked["project"], WORD, "CCPA project")
+        self.assert_untouched(masked["request"]["sessionId"], WORD, "CCPA sessionId")
+        self.assert_scanned(masked["request"]["labels"]["owner"], "labels.owner")
+        schema = masked["request"]["generationConfig"]["responseSchema"]["properties"]
+        self.assertIn(WORD, schema, "schema property names must not be renamed")
+        self.assert_scanned(schema[WORD]["enum"][0], "schema enum")
+        self.assert_scanned(schema[WORD]["default"], "schema default")
+        self.assertEqual(masked["request"]["generationConfig"]["stopSequences"], [WORD])
+
+
+class FlatGeminiWorkerScopeTests(ContractTestBase):
+    def test_worker_and_root_preserve_generation_structure_and_scan_schema_values(self):
+        import copy
+        body = {"contents": [{"role": "user", "parts": [{"text": WORD}]}],
+                "generationConfig": {"responseMimeType": "application/" + WORD,
+                    "responseSchema": {"properties": {WORD: {"type": "string", "default": WORD, "enum": [WORD]}}}}}
+        root_result = self.mask_body(body)
+        sid = self.SID + "-worker"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+        raw = json.dumps(body).encode()
+        outcome = tr._mask_pipeline_worker(copy.deepcopy(body), sid, raw, False, False, True)
+        worker_result = json.loads(outcome.masked_bytes or raw)
+        for result in (root_result, worker_result):
+            self.assertEqual(result["generationConfig"]["responseMimeType"], "application/" + WORD)
+            schema = result["generationConfig"]["responseSchema"]["properties"]
+            self.assertIn(WORD, schema)
+            self.assert_scanned(schema[WORD]["default"], "flat schema default")
+            self.assert_scanned(schema[WORD]["enum"][0], "flat schema enum")
+            self.assert_scanned(result["contents"][0]["parts"][0]["text"], "flat content")
+
 if __name__ == "__main__":
     unittest.main()

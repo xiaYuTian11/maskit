@@ -568,7 +568,7 @@ jobs:
               for a in assets:
                   name = a["name"]
                   low = name.lower()
-                  if name == "latest.json" or name.startswith("SHA256SUMS-") or name == "UNSIGNED.txt":
+                  if name in ("latest.json", "beta.json") or name.startswith("SHA256SUMS-") or name == "UNSIGNED.txt":
                       continue
                   if any(low.endswith(ext) for ext in keep_exts):
                       continue
@@ -580,18 +580,31 @@ jobs:
           # 仅上传合法且非空的 Release 资产文件（安装包、压缩包、签名、校验和），杜绝任何中间临时文件被误传
           while IFS= read -r -d '' file; do
             gh release upload "$GITHUB_REF_NAME" "$file" --clobber
-          done < <(find release-assets -type f -size +0c \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage*' -o -name '*.zip' -o -name '*.sig' -o -name '*.tar.gz' -o -name 'SHA256SUMS-*.txt' -o -name 'UNSIGNED.txt' \) ! -name 'latest.json' -print0)
+          done < <(find release-assets -type f -size +0c \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage*' -o -name '*.zip' -o -name '*.sig' -o -name '*.tar.gz' -o -name 'SHA256SUMS-*.txt' -o -name 'UNSIGNED.txt' \) ! -name 'latest.json' ! -name 'beta.json' -print0)
 
-          # 若存在已签名安装包（.sig），且非 Beta 预发布版本，自动组装并上传 latest.json 更新元数据
-          # Beta 预发布版本绝对不上传 latest.json，防止现网普通客户端误检测到更新
+          # 更新清单按通道隔离（同一个生成器，只换产物名）：
+          #   正式版 → latest.json（`releases/latest` 指向它，全量客户端默认读这里）
+          #   预发布 → beta.json（只被显式开启 Beta 通道的客户端读取）
+          # 预发布**绝不产出 latest.json**：一旦出现，正式版客户端的更新端点会被指到
+          # 预发布上，而 `releases/latest` 是不可撤回的。生成器自身也 fail-closed。
           if [ "$is_prerelease" = false ]; then
-            python3 scripts/generate-latest-json.py release-assets
+            python3 scripts/generate-latest-json.py release-assets --manifest latest.json
             if [ -f release-assets/latest.json ]; then
               gh release upload "$GITHUB_REF_NAME" release-assets/latest.json --clobber
               echo "Uploaded latest.json for $GITHUB_REF_NAME"
             fi
           else
-            echo "Pre-release $GITHUB_REF_NAME detected; skipped generating latest.json to isolate auto-updates."
+            python3 scripts/generate-latest-json.py release-assets --manifest beta.json --tag "$GITHUB_REF_NAME"
+            if [ -f release-assets/beta.json ]; then
+              gh release upload "$GITHUB_REF_NAME" release-assets/beta.json --clobber
+              echo "Uploaded beta.json for pre-release $GITHUB_REF_NAME"
+            fi
+            # 双保险：预发布 Release 上不得残留 latest.json（移动 tag 重跑 / 手工补传
+            # 都可能留下），否则 `releases/latest/download/latest.json` 可能被污染。
+            if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'latest.json'; then
+              gh release delete-asset "$GITHUB_REF_NAME" latest.json --yes
+              echo "Removed stale latest.json from pre-release $GITHUB_REF_NAME"
+            fi
           fi
 
           # 所有资产上传完成后自动发布，避免长期停留 Draft —— 但**仅限签名完整时**。
@@ -603,7 +616,7 @@ jobs:
             {
               echo "## ⚠️ Release 保持草稿（存在未签名产物）"
               echo ""
-              echo "有 $unsigned_count 个桌面安装包没有生成更新签名，因此 **没有产出 latest.json**。"
+              echo "有 $unsigned_count 个桌面安装包没有生成更新签名，因此 **没有产出更新清单（latest.json / beta.json）**。"
               echo "此时若转正，\`releases/latest/download/latest.json\` 会对所有已安装用户返回 404，自动更新静默失效。"
               echo ""
               echo "处理方式：修好签名 secret 后重跑该 tag，或手工补上 latest.json 后再手动发布。"

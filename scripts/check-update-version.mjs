@@ -17,7 +17,9 @@
  *       （在仓库任意目录执行均可；退出码 0 通过 / 1 失败）
  */
 import assert from 'node:assert/strict'
-import { normalizeVersion } from '../frontend/src/lib/utils.ts'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { compareSemver, normalizeVersion } from '../frontend/src/lib/utils.ts'
 
 let pass = 0
 const cases = []
@@ -87,6 +89,136 @@ t('Release 链接需要 tag 形态：显式拼 v 后为 /tag/v0.11.0', () => {
     `https://github.com/xiaYuTian11/maskit/releases/tag/v${normalizeVersion(v) ?? ''}`
   assert.equal(url('v0.11.0'), 'https://github.com/xiaYuTian11/maskit/releases/tag/v0.11.0')
   assert.equal(url('0.11.0'), 'https://github.com/xiaYuTian11/maskit/releases/tag/v0.11.0')
+})
+
+// ------------------------------------------------- 完整 SemVer（含预发布）
+
+t('正式版大于同号预发布：0.22.0 > 0.22.0-beta.2', () => {
+  assert.ok(compareSemver('0.22.0', '0.22.0-beta.2') > 0)
+  assert.ok(compareSemver('0.22.0-beta.2', '0.22.0') < 0)
+})
+
+t('预发布序号按数值比较：beta.10 > beta.2', () => {
+  assert.ok(compareSemver('0.23.0-beta.10', '0.23.0-beta.2') > 0)
+})
+
+t('数字段小于字母数字段：beta.1 < beta.alpha', () => {
+  assert.ok(compareSemver('1.0.0-beta.1', '1.0.0-beta.alpha') < 0)
+})
+
+t('段数少者更小：beta < beta.1', () => {
+  assert.ok(compareSemver('1.0.0-beta', '1.0.0-beta.1') < 0)
+})
+
+t('主次修订优先于预发布标记：0.23.0-beta.1 > 0.22.9', () => {
+  assert.ok(compareSemver('0.23.0-beta.1', '0.22.9') > 0)
+})
+
+t('关键回归：关掉 Beta 后稳定源低版本不得被判为新版（0.22.9 vs 0.23.0-beta.1）', () => {
+  // 旧实现按 `.` 切开 parseInt，`0-beta` → 0，会得出「0.22.9 是更新」→ 降级
+  assert.ok(compareSemver('0.22.9', '0.23.0-beta.1') < 0)
+  // 同号时正式版大于自己的预发布（0.22.0 > 0.22.0-beta.1），也不会被判成降级
+  assert.ok(compareSemver('0.22.0', '0.22.0-beta.1') > 0)
+})
+
+t('v 前缀与相等版本', () => {
+  assert.equal(compareSemver('v0.23.0', '0.23.0'), 0)
+  assert.equal(compareSemver('0.23.0-beta.1', '0.23.0-beta.1'), 0)
+})
+
+t('构建元数据不参与优先级比较', () => {
+  assert.equal(compareSemver('0.23.0+build.7', '0.23.0+build.9'), 0)
+})
+
+t('非法版本返回 0（不参与排序、不抛异常）', () => {
+  assert.equal(compareSemver('not-a-version', '0.23.0'), 0)
+  assert.equal(compareSemver(undefined, '0.23.0'), 0)
+})
+
+// ------------------------------------------------- 契约：Beta 选中正式版时清单地址必须保留
+// tauri.ts 的 checkUpdate 会把引擎返回的 manifest_url 无条件回填给安装流程，
+// 否则 Beta 通道选中更高正式版（清单为 /<tag>/latest.json）时会丢清单地址，
+// 安装阶段回落 releases/latest，与用户确认的版本不一致（Rust 会拒绝安装）。
+t('Beta 选中更高正式版时清单地址必须保留（源码级：无条件回填）', () => {
+  // 真实实现是 tauri.ts 的 checkUpdate：引擎在 Beta 通道里可能选出更高的正式版，
+  // 此时清单是 /<tag>/latest.json 且 prerelease=false。若回填被写成
+  // `if (prerelease) merged.manifest_url = ...`，安装阶段就会丢清单地址、回落到
+  // releases/latest，与用户确认的版本不一致（Rust 会拒绝安装）。
+  // 这里补充源码结构校验，行为用例在下方用合成 IPC 与网络适配器执行真实函数。
+  const src = readFileSync(new URL('../frontend/src/lib/tauri.ts', import.meta.url), 'utf-8')
+  const anchor = 'const merged: UpdateCheck = {'
+  const assign = 'merged.manifest_url = manifestUrl'
+  const anchorAt = src.indexOf(anchor)
+  const assignAt = src.indexOf(assign)
+  assert.ok(anchorAt >= 0, '找不到 checkUpdate 里的 merged 结果构造')
+  assert.ok(assignAt > anchorAt, 'manifest_url 必须无条件回填（不得缺失或被条件包裹）')
+  // 从结果对象构造到赋值之间若出现 `if (`，说明回填被放进了条件分支
+  // （典型回归：只在 prerelease 为真时回填 → Beta 选中更高正式版时丢清单地址）。
+  const between = src.slice(anchorAt, assignAt)
+  assert.ok(!/\bif\s*\(/.test(between), 'manifest_url 回填不得被任何条件包裹')
+  // 安装仍必须绑定用户看到的版本（Rust 侧 expected_version 必填核对）
+  const card = readFileSync(
+    new URL('../frontend/src/components/settings/AboutUpdateCard.tsx', import.meta.url),
+    'utf-8',
+  )
+  assert.match(
+    card,
+    /installUpdate\(want\?\.version, want\?\.manifest_url\)/,
+    '安装必须把用户确认的版本与清单地址一起回传',
+  )
+})
+
+// Run the actual desktop function with synthetic IPC/network adapters; no user engine is contacted.
+const ts = createRequire(new URL('../frontend/package.json', import.meta.url))('typescript')
+const updateSource = readFileSync(new URL('../frontend/src/lib/tauri.ts', import.meta.url), 'utf-8')
+const sourceFile = ts.createSourceFile('tauri.ts', updateSource, ts.ScriptTarget.Latest, true)
+const updateFunction = sourceFile.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === 'checkUpdate')
+assert.ok(updateFunction, 'checkUpdate implementation missing')
+const updateJs = ts.transpileModule(updateFunction.getText(sourceFile).replace(/^export\s+/, ''), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+}).outputText
+const makeDesktopCheck = (fetch, ipc) => new Function(
+  'isTauri', 'shieldFetch', 'invoke', 'normalizeVersion', 'compareSemver',
+  `${updateJs}; return checkUpdate`,
+)(() => true, fetch, ipc, normalizeVersion, compareSemver)
+
+t('Beta 网络失败如实报错，不拿稳定通道结果冒充', async () => {
+  let ipcCalls = 0
+  const check = makeDesktopCheck(async () => { throw new Error('synthetic unavailable') }, async () => { ipcCalls++; return { ok: true } })
+  const r = await check('0.23.0-beta.1', true)
+  assert.equal(r.ok, false)
+  assert.match(r.error, /synthetic unavailable/)
+  assert.equal(ipcCalls, 0)
+})
+t('Beta 清单缺失拒绝检查，不回落到 latest', async () => {
+  const check = makeDesktopCheck(async () => ({ version: '0.24.0-beta.1' }), async () => { throw new Error('IPC must not run') })
+  const r = await check('0.23.0-beta.1', true)
+  assert.equal(r.ok, false)
+  assert.match(r.error, /manifest unavailable/)
+})
+t('Beta 与更高正式版的安装清单均锁定到检查选中的 tag', async () => {
+  for (const [version, name, prerelease] of [['0.24.0-beta.1', 'beta.json', true], ['0.24.0', 'latest.json', false]]) {
+    const manifest = `https://github.com/xiaYuTian11/maskit/releases/download/v${version}/${name}`
+    const check = makeDesktopCheck(async (url) => {
+      assert.equal(url, '/api/update/check?include_beta=1')
+      return { manifest_url: manifest, prerelease }
+    }, async (command, args) => {
+      assert.equal(command, 'check_update')
+      assert.equal(args.manifestUrl, manifest)
+      return { ok: true, has_update: true, version }
+    })
+    const r = await check('0.23.0-beta.1', true)
+    assert.equal(r.manifest_url, manifest)
+    assert.equal(Boolean(r.prerelease), prerelease)
+  }
+})
+t('默认稳定通道不请求 Beta 列表', async () => {
+  const check = makeDesktopCheck(async () => { throw new Error('Beta must not run') }, async (command, args) => {
+    assert.equal(command, 'check_update')
+    assert.equal(args, undefined)
+    return { ok: true, has_update: false }
+  })
+  assert.equal((await check('0.23.0-beta.1')).ok, true)
 })
 
 let failed = 0

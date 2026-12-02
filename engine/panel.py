@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.22.1'
+__version__ = '0.23.0-beta.1'
 import ipaddress
 import json
 import codecs
@@ -39,6 +39,7 @@ import atexit
 import signal
 import time
 import socket
+import shlex
 import subprocess
 import threading
 import webbrowser
@@ -765,6 +766,7 @@ state = {
     "last_error": "",          # 最近一次自动恢复失败原因，供面板展示
     "generation": 0,           # 每次启停递增，隔离旧 watchdog，避免干扰新进程
     "port_down_rounds": 0,     # watchdog 连续检测到端口缺失的轮数（连续 N 轮才重启，防抖）
+    "proxy_requested": False,
     "subscription_enabled": False,
     "subscription_egress_mode": "auto",
     "subscription_egress": "",
@@ -826,6 +828,13 @@ buf_lock = threading.Lock()      # 保护 log_buf/events 的 append 与遍历
 _seq = [0]
 _last_log_prune = [0.0]
 proc = {"p": None}
+# The top-bar switch owns both processes; faults and restarts remain channel-local.
+_subscription_lock = threading.RLock()
+_subscription_sync_lock = threading.Lock()
+_subscription_sync_job = {"cfg": None, "running": False}
+_subscription = {"p": None, "generation": 0, "signature": None,
+                 "port": SUBSCRIPTION_PORT, "standby": None,
+                 "last_error": "", "restarts": 0}
 lock = threading.Lock()
 # 保护配置的「读-改-写」整体：Flask 默认多线程，/api/config 保存与 load_config
 # 里的迁移写入可能并发。单独的原子写只保证文件不半截，挡不住丢更新
@@ -2704,9 +2713,9 @@ def _start_error_listener():
                     started += 1
                 except OSError as e:
                     _emit_log(f"[panel] 503 占位端口 {port} 启动失败: {e}")
-        if (_subscription_enabled(cfg) or capture_mode == "explicit") and PROXY_PORT not in _passthrough["servers"]:
+        if capture_mode == "explicit" and PROXY_PORT not in _passthrough["servers"]:
             try:
-                srv = _PassthroughHTTPServer(("127.0.0.1", PROXY_PORT), _make_connect_error_handler())
+                srv = _PassthroughHTTPServer((LISTEN_HOST, PROXY_PORT), _make_connect_error_handler())
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 _passthrough["servers"][PROXY_PORT] = srv
                 started += 1
@@ -2752,18 +2761,13 @@ def _start_passthrough():
     # 配置读取与出口代理探活必须在 _passthrough["lock"] 之外执行（防锁序反转与持锁阻塞）
     cfg = load_config()
     capture_mode = str(cfg.get("capture_mode") or "reverse").strip().lower()
-    sub_enabled = _subscription_enabled(cfg)
     egress = cfg.get("egress_proxy") or {}
     egress_url = egress.get("url") if egress.get("enabled") else ""
     blocked_ports = tuple(
         int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
         if 0 < int(u.get("port") or 0) <= 65535
     )
-    sub_egress, sub_ok = "", True
-    if sub_enabled:
-        sub_egress, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=False)
-    elif capture_mode == "explicit":
-        sub_egress = detect_upstream()
+    sub_egress = detect_upstream() if capture_mode == "explicit" else ""
     with _passthrough["lock"]:
         if _passthrough["servers"]:
             return 0
@@ -2788,25 +2792,22 @@ def _start_passthrough():
                     started += 1
                 except OSError as e:
                     _emit_log(f"[panel] 透传端口 {port} 启动失败: {e}")
-        if (sub_enabled or capture_mode == "explicit") and PROXY_PORT not in _passthrough["servers"]:
+        if capture_mode == "explicit" and PROXY_PORT not in _passthrough["servers"]:
             proxy_for_connect = sub_egress or None
-            if sub_enabled and not sub_ok:
-                _emit_log(f"[panel] 订阅透传出口代理不可用（{_safe_target(sub_egress) or 'custom'}），跳过启动 5802 透传")
-            else:
-                try:
-                    srv = _PassthroughHTTPServer(
-                        ("127.0.0.1", PROXY_PORT),
-                        _make_connect_passthrough_handler(
-                            proxy_url=proxy_for_connect, stop_event=stop_ev, blocked_ports=blocked_ports,
-                        ),
-                    )
-                    t = threading.Thread(target=srv.serve_forever, daemon=True)
-                    srv._serve_thread = t
-                    t.start()
-                    _passthrough["servers"][PROXY_PORT] = srv
-                    started += 1
-                except OSError as e:
-                    _emit_log(f"[panel] 订阅透传端口 {PROXY_PORT} 启动失败: {e}")
+            try:
+                srv = _PassthroughHTTPServer(
+                    (LISTEN_HOST, PROXY_PORT),
+                    _make_connect_passthrough_handler(
+                        proxy_url=proxy_for_connect, stop_event=stop_ev, blocked_ports=blocked_ports,
+                    ),
+                )
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                srv._serve_thread = t
+                t.start()
+                _passthrough["servers"][PROXY_PORT] = srv
+                started += 1
+            except OSError as e:
+                _emit_log(f"[panel] 订阅透传端口 {PROXY_PORT} 启动失败: {e}")
         if not started:
             _passthrough["stop_event"] = None
         state["passthrough"] = bool(_passthrough["servers"])
@@ -2916,7 +2917,7 @@ def _points_to_self_proxy(url, cfg=None):
     port = int(spec[1][1])
     if host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"} and not host.startswith("127."):
         return False
-    if port in {int(PROXY_PORT), int(SUBSCRIPTION_PORT), int(PANEL_PORT)}:
+    if port in {int(PROXY_PORT), int(SUBSCRIPTION_PORT), int(PANEL_PORT), _subscription_port(cfg)}:
         return True
     c = load_config() if cfg is None else (cfg if isinstance(cfg, dict) else {})
     for u in (c.get("upstreams") or []):
@@ -3043,10 +3044,13 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
 
 
 def _subscription_restart_signature(cfg):
-    """计算影响 mitmdump 启动参数的订阅通道签名（配置热重载改不到 --mode 参数）。"""
+    """Only enabled subscription settings can affect its own process."""
     sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
+    if not sub.get("enabled"):
+        return (False,)
     eg_url, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
-    return (bool(sub.get("enabled")), sub.get("egress_mode"), eg_url)
+    return (True, sub["port"], sub.get("egress_mode"), eg_url,
+            tuple(subscription_mitm_hosts(sub)))
 
 
 def parse_system_proxy(server):
@@ -3305,25 +3309,13 @@ def _listening_port_pids(ports, fresh=False):
 
 
 def _expected_listen_ports(cfg=None, capture_mode=None):
-    """代理正常运行时应当处于监听状态的端口。
-
-    reverse：每个 upstream 各一个端口，**全部**都必须就绪 —— 缺一个，那条
-    upstream 的客户端就连不上，而进程还活着、面板照样显示「运行中」。
-    其余模式：单个 PROXY_PORT（与历史就绪判定保持一致，不改行为）。
-    注意 local 模式由 WinDivert 透明捕获，端口语义不同，调用方（watchdog）
-    需自行跳过端口校验，避免误判成故障反复重启。
-    """
+    """Main-process readiness excludes the optional subscription process."""
     try:
         cfg = load_config() if cfg is None else cfg
         mode = capture_mode or cfg.get("capture_mode", "reverse")
         if mode == "reverse":
-            ports = {
-                int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
-                if 0 < int(u.get("port") or 0) <= 65535
-            }
-            if _subscription_enabled(cfg):
-                ports.add(PROXY_PORT)
-            return sorted(ports)
+            return sorted({int(u.get("port") or 0) for u in (cfg.get("upstreams") or [])
+                           if 0 < int(u.get("port") or 0) <= 65535})
         return [PROXY_PORT]
     except Exception:
         return [PROXY_PORT]
@@ -3464,7 +3456,7 @@ def _read_process_cmdline(pid):
 
 def _value_points_to_shield(value):
     text = str(value or "").lower()
-    ports = {str(PROXY_PORT), str(SUBSCRIPTION_PORT)}
+    ports = {str(PROXY_PORT)}
     ports_rx = "|".join(re.escape(p) for p in sorted(ports))
     return re.search(
         rf"(?:127\.0\.0\.1|localhost|\[::1\]|::1):(?:{ports_rx})(?=$|[;/,\s])",
@@ -3579,7 +3571,7 @@ def health_check():
             int(u.get("port") or 0) for u in _ups if 0 < int(u.get("port") or 0) <= 65535
         }
         if sub_on:
-            query_ports.add(PROXY_PORT)
+            query_ports.add(_subscription_port(cfg))
         # 健康检查是用户主动触发（且 recover_network 末尾复查），结论要用来决定
         # 是否重启/修复，必须实时快照，不能吃 3s 缓存。
         _live = _listening_port_pids(query_ports, fresh=True)
@@ -3612,26 +3604,12 @@ def health_check():
                     "fix_action": "restart" if tracked_pid and not listening else None,
                 })
         if sub_on:
-            sub_listening = PROXY_PORT in _live
-            if tracked_pid and not sub_listening:
-                port_issues.append(f"subscription_port_down:{PROXY_PORT}")
-                checks.append({
-                    "id": f"port_{PROXY_PORT}",
-                    "label": f"订阅通道端口 {PROXY_PORT}",
-                    "ok": False,
-                    "detail": "应监听但未监听，建议重启代理",
-                    "fixable": True,
-                    "fix_action": "restart",
-                })
-            else:
-                checks.append({
-                    "id": f"port_{PROXY_PORT}",
-                    "label": f"订阅通道端口 {PROXY_PORT}",
-                    "ok": (not tracked_pid) or sub_listening,
-                    "detail": "监听中" if sub_listening else ("未启动" if not tracked_pid else "未监听"),
-                    "fixable": bool(tracked_pid and not sub_listening),
-                    "fix_action": "restart" if tracked_pid and not sub_listening else None,
-                })
+            sub_port = _subscription_port(cfg)
+            sub_listening = sub_port in _live and _subscription_running()
+            checks.append({"id": f"subscription_{sub_port}", "label": f"订阅通道端口 {sub_port}",
+                           "ok": sub_listening or not state.get("proxy_requested"),
+                           "detail": "监听中" if sub_listening else (_subscription["last_error"] or "未启动"),
+                           "fixable": False, "fix_action": None})
 
     # 去重 issues 但保持顺序
     seen = set()
@@ -3660,7 +3638,8 @@ def health_check():
         "user_env_points_to_shield": env_hits,
         "ca_cert_exists": CA_CERT.exists(),
         "capture_mode": capture_mode,
-        "reverse_ports": reverse_ports,        "proxy_running": bool(tracked_pid),
+        "reverse_ports": reverse_ports,
+        "proxy_running": bool(tracked_pid),
     }
 
 
@@ -3898,31 +3877,14 @@ def _start_proxy_locked():
     state["last_error"] = ""
     cfg = load_config()
     capture_mode = cfg.get("capture_mode", "reverse")
-    sub_enabled = _subscription_enabled(cfg)
-    sub_cfg = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
     if capture_mode == "local" and not is_admin():
         return False, "本机透明捕获需要管理员权限，请以管理员身份重新启动 Maskit（或右键 → 以管理员身份运行）"
     if capture_mode != "reverse":
         domains = enabled_domains(cfg)
-        sub_hosts = subscription_mitm_hosts(cfg.get("subscription_proxy")) if sub_enabled else []
-        if not domains and not sub_hosts:
+        if not domains:
             return False, "未配置启用的目标域名"
     use_h2 = "true" if cfg.get("http2", False) else "false"
     up = detect_upstream() if capture_mode == "explicit" else ""
-    sub_up = ""
-    sub_egress_mode = sub_cfg.get("egress_mode") or "auto"
-    if capture_mode == "explicit" and sub_enabled:
-        if sub_egress_mode == "direct":
-            up = ""
-        elif sub_egress_mode == "custom":
-            sub_up_resolved, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
-            if not sub_up_resolved or not sub_ok:
-                _start_fallback("自定义订阅出口代理不可达")
-                return False, f"自定义订阅出口代理不可达: {_safe_target(sub_up_resolved or sub_cfg.get('egress_url') or '')}"
-            up = sub_up_resolved
-        elif not up:
-            sub_up_resolved, _src, _sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
-            up = sub_up_resolved
     args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py")]
     if capture_mode == "local":
         args += ["--mode", "local"]
@@ -3935,10 +3897,6 @@ def _start_proxy_locked():
             int(u.get("port") or 0) for u in ups
             if 0 < int(u.get("port") or 0) <= 65535
         }
-        if sub_enabled:
-            if PROXY_PORT in configured_ports:
-                return False, f"upstream 不能使用订阅代理保留端口 {PROXY_PORT}"
-            configured_ports.add(PROXY_PORT)
         _stop_passthrough()
         if _listening_port_pids(configured_ports, fresh=True):
             _free_upstream_ports()
@@ -3956,13 +3914,6 @@ def _start_proxy_locked():
                 return False, f"upstream {u.get('name')} 端口重复: {p}"
             used_ports.add(p)
             args += ["--mode", f"regular@{listen_h}:{p}"]
-        if sub_enabled:
-            sub_up, _src, sub_ok = _resolve_subscription_egress(cfg, probe=True, fresh=True)
-            if sub_egress_mode == "custom" and (not sub_up or not sub_ok):
-                _start_fallback("自定义订阅出口代理不可达")
-                return False, f"自定义订阅出口代理不可达: {_safe_target(sub_up or sub_cfg.get('egress_url') or '')}"
-            sub_mode = f"upstream:{sub_up}@127.0.0.1:{PROXY_PORT}" if sub_up else f"regular@127.0.0.1:{PROXY_PORT}"
-            args += ["--mode", sub_mode]
     else:  # explicit
         _stop_passthrough()
         if _listening_port_pids({PROXY_PORT}, fresh=True):
@@ -3971,7 +3922,7 @@ def _start_proxy_locked():
         if _port_listen(PROXY_PORT):
             _start_fallback("端口被占用")
             return False, f"本地代理端口 {PROXY_PORT} 已被占用"
-        listen_h = "127.0.0.1" if sub_enabled else LISTEN_HOST
+        listen_h = LISTEN_HOST
         args += [
             "--listen-host", listen_h,
             "-p", str(PROXY_PORT),
@@ -3983,7 +3934,7 @@ def _start_proxy_locked():
         "--set", "connection_strategy=lazy",
         "--set", f"http2={use_h2}",
     ]
-    if capture_mode == "explicit" and not sub_enabled:
+    if capture_mode == "explicit":
         allow_hosts = _build_allow_hosts(enabled_domains(cfg))
         if allow_hosts:
             args += ["--allow-hosts", allow_hosts]
@@ -3993,6 +3944,7 @@ def _start_proxy_locked():
     _stop_passthrough()
     try:
         child_env = _child_env_for_mitmdump()
+        child_env.pop("MASKIT_SUBSCRIPTION_SIDECAR", None)
         extra_kwargs = {}
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -4075,14 +4027,6 @@ def _start_proxy_locked():
     state["proxy_pid"] = p.pid
     state["upstream"] = up
     state["capture_mode"] = capture_mode
-    state["subscription_enabled"] = bool(sub_enabled)
-    state["subscription_egress_mode"] = sub_egress_mode
-    state["subscription_egress"] = sub_up if capture_mode == "reverse" else up
-    state["subscription_egress_cfg_snapshot"] = {
-        "egress_proxy": copy.deepcopy(cfg.get("egress_proxy") or {}),
-        "subscription_proxy": copy.deepcopy(sub_cfg),
-        "upstreams": copy.deepcopy(cfg.get("upstreams") or []),
-    }
     state["started_at"] = time.time()
     state["last_restart_ok_ts"] = time.time()  # watchdog 用：稳定运行 60s 后重置连续崩溃计数
     # 手动/自动启动成功都清失败告警；auto_recovered_at 由 watchdog/
@@ -4096,26 +4040,215 @@ def _start_proxy_locked():
     elif capture_mode == "reverse":
         _emit_log(
             f"[panel] 启动反向代理 pid={p.pid} listen={LISTEN_HOST} upstreams={len(cfg.get('upstreams') or [])}"
-            + (f" subscription=127.0.0.1:{PROXY_PORT} egress={_safe_target(sub_up) if sub_up else 'direct'}"
-               if sub_enabled else "")
         )
     else:
         _emit_log(f"[panel] 启动显式代理 pid={p.pid} listen={listen_h}:{PROXY_PORT} upstream={_safe_target(up) if up else 'direct'}")
     return True, None
 
 
-def start_proxy():
+def _subscription_support_reason(cfg):
+    if REMOTE_MODE:
+        return "remote_subscription_not_supported"
+    configured = (cfg or {}).get("capture_mode", "reverse")
+    running_local = bool(proc.get("p") and proc["p"].poll() is None and state.get("capture_mode") == "local")
+    if configured == "local" or running_local:
+        return "subscription_local_capture_not_supported"
+    return ""
+
+
+def _subscription_port(cfg=None):
+    c = load_config() if cfg is None else (cfg or {})
+    return normalize_subscription_proxy_config(c.get("subscription_proxy"))["port"]
+
+
+def _subscription_running():
+    p = _subscription.get("p")
+    return bool(p is not None and p.poll() is None)
+
+
+class _SubscriptionStandby(http.server.BaseHTTPRequestHandler):
+    """Paused subscription clients fail closed; this listener never connects upstream."""
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def _blocked(self):
+        body = b'{"error":"subscription_proxy_stopped","blocking":true}'
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self.close_connection = True
+
+    do_CONNECT = do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _blocked
+
+    def log_message(self, *_args):
+        pass
+
+
+class _SubscriptionStandbyServer(http.server.ThreadingHTTPServer):
+    # SO_REUSEADDR on Windows can let an unrelated listener share this port.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _stop_subscription_proxy(standby=False, cfg=None):
+    with _subscription_lock:
+        _subscription["generation"] += 1
+        p, _subscription["p"] = _subscription.get("p"), None
+        _stop_sidecar_process(p)
+        server, _subscription["standby"] = _subscription.get("standby"), None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        _subscription["signature"] = None
+        if standby and not REMOTE_MODE:
+            _subscription["port"] = _subscription_port(cfg)
+            try:
+                port = _subscription_port(cfg)
+                if port in (set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}):
+                    return
+                server = _SubscriptionStandbyServer(("127.0.0.1", port), _SubscriptionStandby)
+                server.daemon_threads = True
+                _subscription["standby"] = server
+                threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
+                                 daemon=True).start()
+            except OSError as exc:
+                _subscription["last_error"] = _safe_public_text(exc, 180)
+
+
+def _sync_subscription_proxy(cfg, force=False, watch=True):
+    """Synchronize only this channel, never restart or fail the healthy main proxy."""
+    sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
+    with _subscription_lock:
+        try:
+            unsupported = _subscription_support_reason(cfg)
+            if not sub["enabled"] or not state.get("proxy_requested") or unsupported:
+                if (sub["enabled"] and not unsupported and not _subscription_running()
+                        and _subscription.get("standby") is not None and _subscription["port"] == sub["port"]):
+                    return False
+                _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
+                _subscription["last_error"] = unsupported if unsupported and sub["enabled"] else ""
+                return False
+            signature = _subscription_restart_signature(cfg)
+            if not force and signature == _subscription.get("signature") and _subscription_running():
+                return True
+            _stop_subscription_proxy(cfg=cfg)
+            port = sub["port"]
+            _subscription["port"] = port
+            main_ports = set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}
+            if port in main_ports or _listening_port_pids({port}, fresh=True):
+                raise ValueError(f"subscription_port_occupied:{port}")
+            eg_url, _src, reachable = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            if not reachable:
+                raise ValueError("subscription_egress_unreachable")
+            args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py"),
+                    "--listen-host", "127.0.0.1", "-p", str(port),
+                    "--mode", f"upstream:{eg_url}" if eg_url else "regular",
+                    "--set", "flow_detail=0", "--set", "termlog_verbosity=warn",
+                    "--set", "connection_strategy=lazy",
+                    "--set", f"http2={'true' if cfg.get('http2', False) else 'false'}"]
+            # TLS filtering lives in the addon, so profile changes cannot broaden the old proxy.
+            child_env = _child_env_for_mitmdump()
+            child_env["MASKIT_SUBSCRIPTION_SIDECAR"] = "1"
+            kwargs = {"start_new_session": True} if sys.platform != "win32" else {
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 env=child_env, **kwargs)
+            _subscription["p"] = p
+            threading.Thread(target=_reader, args=(p.stdout,), daemon=True).start()
+            deadline = time.monotonic() + _START_READY_TIMEOUT
+            while time.monotonic() < deadline and p.poll() is None:
+                if not state.get("proxy_requested"):
+                    _stop_subscription_proxy(cfg=cfg)
+                    return False
+                live = _listening_port_pids({port}, fresh=True)
+                # Windows console-script launchers own a child Python listener; its PID differs.
+                # The port was checked before spawn, and process liveness is checked above.
+                if port in live:
+                    _subscription["signature"] = signature
+                    _subscription["last_error"] = ""
+                    generation = _subscription["generation"]
+                    if watch:
+                        threading.Thread(target=_subscription_watchdog, args=(generation,), daemon=True).start()
+                    return True
+                time.sleep(0.15)
+            raise RuntimeError("subscription_start_failed")
+        except Exception as exc:
+            _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
+            _subscription["last_error"] = _safe_public_text(exc, 180)
+            _emit_log(f"[panel] 官方订阅通道不可用（原代理不受影响）: {_subscription['last_error']}")
+            if watch and state.get("proxy_requested") and sub["enabled"] and not REMOTE_MODE:
+                threading.Thread(target=_subscription_watchdog, args=(_subscription["generation"],), daemon=True).start()
+            return False
+
+
+def _subscription_watchdog(generation):
+    failures = 0
+    while True:
+        time.sleep(min(30, 5 * (2 ** min(failures, 2))))
+        cfg = load_config()
+        with _subscription_lock:
+            if generation != _subscription["generation"] or not state.get("proxy_requested"):
+                return
+            healthy = _subscription_running() and _subscription["port"] in _listening_port_pids({_subscription["port"]}, fresh=True)
+            if healthy and _subscription_restart_signature(cfg) == _subscription.get("signature"):
+                failures = 0
+                continue
+            failures += 1
+            _subscription["restarts"] += 1
+            _sync_subscription_proxy(cfg, force=True, watch=False)
+            generation = _subscription["generation"]
+
+
+def _schedule_subscription_sync(cfg):
+    """Coalesce settings changes; subscription cold starts never delay the main UI switch."""
+    with _subscription_sync_lock:
+        _subscription_sync_job["cfg"] = copy.deepcopy(cfg)
+        if _subscription_sync_job["running"]:
+            return
+        _subscription_sync_job["running"] = True
+
+    def run():
+        while True:
+            with _subscription_sync_lock:
+                current, _subscription_sync_job["cfg"] = _subscription_sync_job["cfg"], None
+                if current is None:
+                    _subscription_sync_job["running"] = False
+                    return
+            try:
+                _sync_subscription_proxy(current)
+            except Exception as exc:
+                _emit_log(f"[panel] 订阅配置同步失败: {_safe_public_text(exc, 180)}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+def start_proxy(include_subscription=True):
+    """The single UI start action starts the main and enabled subscription channels."""
     with lock:
-        # 用户显式启动：取消任何待执行的「端口变更合并重启」，避免刚起来又被
-        # 计时器踢下去（debounce 见 `_schedule_restart_for_ports`）。
         _cancel_pending_restart()
+        if include_subscription:
+            state["proxy_requested"] = True
         if proc["p"] and proc["p"].poll() is None:
             return False, "已在运行"
-        state["proxy_starting"] = True
-        try:
-            return _start_proxy_locked()
-        finally:
-            state["proxy_starting"] = False
+        else:
+            state["proxy_starting"] = True
+            try:
+                ok, err = _start_proxy_locked()
+            finally:
+                state["proxy_starting"] = False
+        if not ok and include_subscription:
+            state["proxy_requested"] = False
+    if include_subscription:
+        _schedule_subscription_sync(load_config())
+    return ok, err
 
 
 def _kill_proxy_tree(pid):
@@ -4395,19 +4528,21 @@ def _stop_proxy_locked(skip_fallback=False):
     return True, None
 
 
-def stop_proxy(skip_fallback=False):
-    """停止代理：杀 mitmdump 进程树 + 释放 187xx 端口，避免「停止后再启动端口被占用」。
-
-    skip_fallback=True 仅用于 App 退出流程：不挂兜底监听（见 _stop_proxy_locked 尾部注释）。
-    """
+def stop_proxy(skip_fallback=False, include_subscription=True):
+    """The single UI stop action stops every channel; internal recovery is isolated."""
     with lock:
-        # 用户显式停止：取消待执行的合并重启（否则刚停掉就被计时器又拉起来）。
+        if include_subscription:
+            state["proxy_requested"] = False
         _cancel_pending_restart()
         state["proxy_stopping"] = True
         try:
-            return _stop_proxy_locked(skip_fallback=skip_fallback)
+            result = _stop_proxy_locked(skip_fallback=skip_fallback)
         finally:
             state["proxy_stopping"] = False
+    if include_subscription:
+        cfg = load_config()
+        _stop_subscription_proxy(standby=not skip_fallback and _subscription_enabled(cfg), cfg=cfg)
+    return result
 
 
 def _watchdog(generation=None):
@@ -4515,7 +4650,7 @@ def _watchdog(generation=None):
             if _sleep_interruptible(delay, generation):
                 state["proxy_running"] = False
                 return
-            ok, err = start_proxy()
+            ok, err = start_proxy(include_subscription=False)
             if not ok:
                 # 重启失败**不能 return**：曾在此结束线程，代理从此无人守护，
                 # 叠加 stop_mode=block 就是永久断网直到用户手动干预。
@@ -4541,57 +4676,12 @@ def _watchdog(generation=None):
             return  # start_proxy 已拉起新的 watchdog 线程
         # 稳定运行：连续崩溃计数靠 last_restart_ok_ts>60s 自动清零（见上方崩溃分支），
         # 这里不再维护局部 restarts（曾有无意义的局部变量 restarts=0，已删）
-        cm = state.get("capture_mode")
-        if cm == "explicit":
-            if state.get("subscription_enabled"):
-                if state.get("subscription_egress_mode", "auto") == "auto":
-                    desired_upstream = detect_upstream()
-                    if not desired_upstream:
-                        snap = state.get("subscription_egress_cfg_snapshot")
-                        cfg_arg = snap if isinstance(snap, dict) and snap else {}
-                        desired_upstream, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=True)
-                    current_upstream = state.get("upstream", "")
-                    if desired_upstream != current_upstream:
-                        sub_egress_mismatch_streak += 1
-                        if sub_egress_mismatch_streak < _PORT_DOWN_RESTART_ROUNDS:
-                            continue
-                        sub_egress_mismatch_streak = 0
-                        _emit_log(
-                            f"[panel] 检测到上游代理变化：{current_upstream or 'direct'} -> {desired_upstream or 'direct'}，重启本地代理"
-                        )
-                        _restart_proxy_locked("上游代理变化")
-                        return
-                    sub_egress_mismatch_streak = 0
-                else:
-                    sub_egress_mismatch_streak = 0
-            else:
-                sub_egress_mismatch_streak = 0
-                desired_upstream = detect_upstream()
-                current_upstream = state.get("upstream", "")
-                if desired_upstream != current_upstream:
-                    _emit_log(
-                        f"[panel] 检测到上游代理变化：{current_upstream or 'direct'} -> {desired_upstream or 'direct'}，重启本地代理"
-                    )
-                    _restart_proxy_locked("上游代理变化")
-                    return
-        elif cm == "reverse" and state.get("subscription_enabled") and state.get("subscription_egress_mode") == "auto":
-            snap = state.get("subscription_egress_cfg_snapshot")
-            cfg_arg = snap if isinstance(snap, dict) and snap else {}
-            desired_sub, _src, _ok = _resolve_subscription_egress(cfg_arg, probe=True, fresh=True)
-            current_sub = state.get("subscription_egress", "")
-            if desired_sub != current_sub:
-                sub_egress_mismatch_streak += 1
-                if sub_egress_mismatch_streak < _PORT_DOWN_RESTART_ROUNDS:
-                    continue
-                sub_egress_mismatch_streak = 0
-                _emit_log(
-                    f"[panel] 检测到订阅出口代理变化：{current_sub or 'direct'} -> {desired_sub or 'direct'}，重启混合代理"
-                )
-                _restart_proxy_locked("订阅出口代理变化")
+        if state.get("capture_mode") == "explicit":
+            desired_upstream = detect_upstream()
+            if desired_upstream != state.get("upstream", ""):
+                _emit_log("[panel] 检测到显式代理出口变化，重启主代理")
+                _restart_proxy_locked("显式代理出口变化")
                 return
-            sub_egress_mismatch_streak = 0
-        else:
-            sub_egress_mismatch_streak = 0
 
 
 def _sleep_interruptible(seconds, generation):
@@ -4614,8 +4704,8 @@ def _restart_proxy_locked(reason):
     stop_proxy() 会置 stop_requested=True 并递增 generation，start_proxy() 再把
     它复位——顺序不能颠倒，否则新起的 watchdog 会立刻自我退出。
     """
-    stop_proxy()
-    ok, err = start_proxy()
+    stop_proxy(include_subscription=False)
+    ok, err = start_proxy(include_subscription=False)
     if not ok:
         state["last_error"] = f"{reason}后重启失败: {err}"
         state["auto_recover_fail"] = state["last_error"]
@@ -4954,6 +5044,7 @@ def default_config():
         # 国内/内网服务器连不上 GitHub 时填镜像或自建中转；GitHub API 的
         # tag_name/body/published_at 与 latest.json 的 version/notes/pub_date
         # 两种格式后端都会归一化，换源不用动前端。
+        "update_include_beta": False,
         "update_check_url": "",
         "log_retention_days": 7,
         # 日志写入模式（§D1）：这里（无配置/配置损坏的兜底）用 detailed 而不是
@@ -5688,9 +5779,9 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
     sub_norm = normalize_subscription_proxy_config(raw.get("subscription_proxy"))
     sub_raw = raw.get("subscription_proxy") if isinstance(raw.get("subscription_proxy"), dict) else {}
     sub_egress_url = str(sub_norm.get("egress_url") or "").strip()
-    if sub_egress_url and (parse_egress_proxy(sub_egress_url) is None or _points_to_self_proxy(sub_egress_url, {"upstreams": ups})):
+    if sub_egress_url and (parse_egress_proxy(sub_egress_url) is None or _points_to_self_proxy(sub_egress_url, {"upstreams": ups, "subscription_proxy": sub_norm})):
         warn.append(
-            f"订阅出口代理地址「{sub_egress_url[:40]}」无效或指向本机代理端口，已清空"
+            f"订阅出口代理地址「{_safe_target(sub_egress_url)[:40]}」无效或指向本机代理端口，已清空"
         )
         sub_norm["egress_url"] = ""
         sub_egress_url = ""
@@ -5767,6 +5858,7 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         "price_sync_interval_days": max(1, min(90, (int(raw.get("price_sync_interval_days", 7) or 7) if str(raw.get("price_sync_interval_days", "")).isdigit() else 7))),
         # 更新检查源：非法值静默丢弃（回落内置源）。这里不做 400：它只是个辅助配置，
         # 为它把整份配置卡在保存失败上，用户只会看到「保存失败」而不知道是哪个字段。
+        "update_include_beta": is_true(raw.get("update_include_beta")),
         "update_check_url": _normalize_update_check_url(raw.get("update_check_url")),
         # 日志保留天数：0 = 永久保留（付费版「日志不限期」权益）。
         # 原来钳成 max(1, min(90, ...))，而 PAID_QUOTA 声明的是 None（不限）——
@@ -6481,7 +6573,7 @@ def api_set_config():
         sub_sig_after = _subscription_restart_signature(cfg)
         stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
         ports_or_sub_changed = (
-            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
+            ports_after != ports_before
         )
         running = bool(proc["p"] and proc["p"].poll() is None)
         if running and ports_or_sub_changed:
@@ -6502,6 +6594,7 @@ def api_set_config():
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
         _emit_log(f"[panel] 端口变化检测失败: {_safe_public_text(e, 240)}")
+    _schedule_subscription_sync(cfg)
     # warnings 回传前端提示，避免用户输入被静默丢弃/改写却毫无解释
     return jsonify({"ok": True, "config": cfg, "warnings": warnings,
                     "proxy_restarted": restarted})
@@ -6689,7 +6782,7 @@ def _apply_config_side_effects(
         sub_sig_after = _subscription_restart_signature(cfg)
         stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
         ports_or_sub_changed = (
-            ports_after != ports_before or (sub_sig_before is not None and sub_sig_after != sub_sig_before)
+            ports_after != ports_before
         )
         running = bool(proc["p"] and proc["p"].poll() is None)
         if running and ports_or_sub_changed:
@@ -6708,6 +6801,7 @@ def _apply_config_side_effects(
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
         _emit_log(f"[panel] 端口变化检测失败: {_safe_public_text(e, 240)}")
+    _schedule_subscription_sync(cfg)
     return restarted
 
 
@@ -6838,7 +6932,7 @@ def api_config_restore():
         ports_after = set(_expected_listen_ports(cfg))
         sub_sig_after = _subscription_restart_signature(cfg)
         stop_mode_after = str(cfg.get("stop_mode") or "passthrough")
-        ports_or_sub_changed = ports_after != ports_before or sub_sig_after != sub_sig_before
+        ports_or_sub_changed = ports_after != ports_before
         running = bool(proc["p"] and proc["p"].poll() is None)
         if running and ports_or_sub_changed:
             restarted = bool(_restart_proxy_locked("配置回滚"))
@@ -6851,6 +6945,7 @@ def api_config_restore():
             restarted = _maybe_restart_for_allow_hosts(cfg, allow_before)
     except Exception as e:
         _emit_log(f"[panel] 回滚后端口检测失败: {e}")
+    _schedule_subscription_sync(cfg)
     return jsonify({"ok": True, "config": cfg, "warnings": warnings,
                     "proxy_restarted": restarted, "restored_from": name})
 
@@ -6886,6 +6981,7 @@ def api_status():
         if 0 < int(u.get("port") or 0) <= 65535
     }
     wanted_ports.add(PROXY_PORT)
+    wanted_ports.add(_subscription_port(cfg))
     live_ports = set(_listening_port_pids(wanted_ports))
     sub_egress_cur = state.get("subscription_egress") if running else ""
     if not sub_egress_cur and _subscription_enabled(cfg):
@@ -6965,6 +7061,7 @@ def api_status():
         "price_sync_interval_days": max(1, min(90, int(cfg.get("price_sync_interval_days", 7) or 7))),
         # 更新检查源（留空 = 内置源）：前端设置页回显用。走 _safe_target 剥掉
         # userinfo/query，避免用户把带凭据的镜像地址存进来后被状态接口回显出去。
+        "update_include_beta": bool(cfg.get("update_include_beta", False)),
         "update_check_url": _safe_target(cfg.get("update_check_url")),
         "egress_proxy_users": [u.get("name") for u in (cfg.get("upstreams") or [])
                                if u.get("use_proxy")],
@@ -6981,7 +7078,10 @@ def api_status():
         # UI 新手引导 / 新功能已读状态：跨桌面端、浏览器 WebUI 与 Docker 持久同步
         "ui_hints": _load_ui_hints(),
         "subscription_enabled": _subscription_enabled(cfg),
-        "subscription_port_listening": PROXY_PORT in live_ports,
+        "subscription_port": _subscription_port(cfg),
+        "subscription_port_listening": _subscription_port(cfg) in live_ports,
+        "subscription_running": _subscription_running(),
+        "subscription_last_error": _subscription["last_error"],
         "subscription_egress": _safe_target(sub_egress_cur),
         "last_error": state.get("last_error", ""),
     })
@@ -7305,13 +7405,25 @@ DEFAULT_UPDATE_API_URL = "https://api.github.com/repos/xiaYuTian11/maskit/releas
 # ② 内容就是面板要的 version / notes / pub_date。
 # 但它只在**已签名**的正式版 Release 上产出（见 release.yml），拿不到时回落 API。
 DEFAULT_UPDATE_STATIC_URL = "https://github.com/xiaYuTian11/maskit/releases/latest/download/latest.json"
+DEFAULT_UPDATE_RELEASES_URL = "https://api.github.com/repos/xiaYuTian11/maskit/releases?per_page=30"
 UPDATE_CHECK_TTL = 600          # 10 分钟缓存：把多人共用出口的 API 消耗从「每次点击一次」压到 ~6 次/小时
 UPDATE_CHECK_TIMEOUT = 15       # 比前端原来的 6s 宽——跨境请求 6s 太容易误判成失败
 _update_check_cache = {"data": None, "at": 0.0}
 _update_check_lock = threading.Lock()
 
 
-def _fetch_update_source(url, timeout=UPDATE_CHECK_TIMEOUT):
+def _update_version_key(version):
+    match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", str(version or ""))
+    if not match:
+        return None
+    pre = match.group(4)
+    identifiers = tuple((0, int(v)) if v.isdigit() else (1, v) for v in pre.split(".")) if pre else ()
+    if pre and any(not v or (v.isdigit() and len(v) > 1 and v.startswith("0")) for v in pre.split(".")):
+        return None
+    return tuple(int(match.group(i)) for i in (1, 2, 3)) + (pre is None, identifiers)
+
+
+def _fetch_update_source(url, timeout=UPDATE_CHECK_TIMEOUT, include_beta=False):
     """GET 一个更新源，返回 (归一化后的 dict, 错误文本)。
 
     两种响应格式都接受并归一化：
@@ -7339,61 +7451,74 @@ def _fetch_update_source(url, timeout=UPDATE_CHECK_TIMEOUT):
         payload = _json.loads(raw)
     except Exception:
         return None, "响应不是合法 JSON"
+    if isinstance(payload, list) and include_beta:
+        candidates = []
+        for release in payload:
+            if not isinstance(release, dict) or release.get("draft"):
+                continue
+            version = str(release.get("tag_name") or "")
+            key = _update_version_key(version)
+            if key is None:
+                continue
+            prerelease = "-" in version or bool(release.get("prerelease"))
+            manifest = "beta.json" if prerelease else "latest.json"
+            if not any(isinstance(asset, dict) and asset.get("name") == manifest for asset in (release.get("assets") or [])):
+                continue
+            candidates.append((key, {"version": version, "notes": str(release.get("body") or ""),
+                "pub_date": str(release.get("published_at") or ""), "prerelease": prerelease,
+                "manifest_url": f"https://github.com/xiaYuTian11/maskit/releases/download/{version}/{manifest}"}))
+        return (max(candidates, key=lambda item: item[0])[1], "") if candidates else (None, "没有可安装的应用版本")
     if not isinstance(payload, dict):
         return None, "响应格式不是对象"
-
-    # 两种字段名都认（latest.json 用 version，GitHub API 用 tag_name）
     version = str(payload.get("version") or payload.get("tag_name") or "").strip()
-    if not version:
-        return None, "响应缺少版本字段"
+    if _update_version_key(version) is None:
+        return None, "响应缺少合法版本字段"
+    prerelease = "-" in version or bool(payload.get("prerelease"))
+    if prerelease and not include_beta:
+        return None, "稳定通道拒绝预发布版本"
     return {
         "version": version,
         "notes": str(payload.get("notes") or payload.get("body") or ""),
         "pub_date": str(payload.get("pub_date") or payload.get("published_at") or ""),
+        "prerelease": prerelease,
+        **({"manifest_url": payload["manifest_url"]} if payload.get("manifest_url") else {}),
     }, ""
 
 
 @app.get("/api/update/check")
 def api_update_check():
-    """服务端探测最新版本。多源回退 + TTL 缓存 + 明确错误语义。
-
-    源顺序：用户自定义 URL（若配）→ 静态 latest.json → GitHub API。
-    第一个成功即用；全部失败返回 502 + 可读原因，而不是把原始异常抛给用户。
-    结果缓存 10 分钟：GitHub 匿名 API 限流 60 次/小时/IP，多人共用一个服务器出口时
-    每次点击都打一次必然打满，缓存后降到 ~6 次/小时。
-    """
+    """Stable by default; explicit beta opt-in has an isolated source/cache identity."""
+    cfg = load_config()
+    include_beta = (request.args.get("include_beta") == "1") if "include_beta" in request.args else is_true(cfg.get("update_include_beta"))
+    custom = _normalize_update_check_url(cfg.get("update_check_url"))
+    key = (include_beta, custom)
     now = time.time()
     with _update_check_lock:
-        cached = _update_check_cache["data"]
-        if cached and now - _update_check_cache["at"] < UPDATE_CHECK_TTL:
+        cached = _update_check_cache.get("data")
+        if cached and _update_check_cache.get("key") == key and now - _update_check_cache["at"] < UPDATE_CHECK_TTL:
             return jsonify({"ok": True, "cached": True, **cached})
-
-    try:
-        cfg = load_config()
-    except Exception:
-        cfg = {}
-    custom = _normalize_update_check_url((cfg or {}).get("update_check_url"))
     sources = ([custom] if custom else []) + [DEFAULT_UPDATE_STATIC_URL, DEFAULT_UPDATE_API_URL]
-
-    last_err, data, used = "", None, ""
+    if include_beta:
+        sources.insert(0, DEFAULT_UPDATE_RELEASES_URL)
+    last_err, candidates = "", []
+    deadline = time.monotonic() + UPDATE_CHECK_TIMEOUT
     for url in sources:
-        got, err = _fetch_update_source(url)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_err = "更新检查超时"
+            break
+        got, err = _fetch_update_source(url, timeout=min(5, remaining), include_beta=include_beta)
         if got:
-            data, used = got, url
+            got["source"] = url
+            candidates.append(got)
             break
         last_err = err
-
-    if data is None:
+    if not candidates:
         _emit_log(f"[panel] 更新检查失败（{len(sources)} 个源均不可用）: {last_err}")
-        return jsonify({
-            "ok": False,
-            "error": "无法连接更新服务，请检查网络或在设置中配置更新检查源",
-            "detail": last_err,
-        }), 502
-
-    data["source"] = used
+        return jsonify({"ok": False, "error": "无法连接更新服务，请检查网络或在设置中配置更新检查源", "detail": last_err}), 502
+    data = max(candidates, key=lambda item: _update_version_key(item["version"]))
     with _update_check_lock:
-        _update_check_cache.update({"data": data, "at": now})
+        _update_check_cache.update({"data": data, "at": now, "key": key})
     return jsonify({"ok": True, "cached": False, **data})
 
 
@@ -10980,7 +11105,7 @@ def _win_forward_path(p):
 
 def _build_subscription_env(combined_ca_path):
     """生成只作用于 CLI/Orca 子进程作用域的环境变量与各 Shell 启动片段。"""
-    proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+    proxy_url = f"http://127.0.0.1:{_subscription_port()}"
     ca_str = str(combined_ca_path)
     ca_posix_win = _win_forward_path(ca_str) if sys.platform == "win32" else ca_str
     env = {
@@ -10995,29 +11120,13 @@ def _build_subscription_env(combined_ca_path):
         "SSL_CERT_FILE": ca_str,
         "NODE_EXTRA_CA_CERTS": ca_str,
     }
+    ps_lines = [f"$env:{key} = '{value.replace(chr(39), chr(39) * 2)}'" for key, value in env.items()]
+    ps = "powershell" if sys.platform == "win32" else "pwsh"
     snippets = {
-        "powershell": "\n".join([
-            f'$env:HTTPS_PROXY = "{proxy_url}"',
-            f'$env:HTTP_PROXY = "{proxy_url}"',
-            f'$env:ALL_PROXY = "{proxy_url}"',
-            '$env:NO_PROXY = "127.0.0.1,localhost,::1"',
-            f'$env:SSL_CERT_FILE = "{ca_str}"',
-            f'$env:NODE_EXTRA_CA_CERTS = "{ca_str}"',
-        ]),
-        "cmd": "\n".join([
-            f'set "HTTPS_PROXY={proxy_url}"',
-            f'set "HTTP_PROXY={proxy_url}"',
-            f'set "ALL_PROXY={proxy_url}"',
-            'set "NO_PROXY=127.0.0.1,localhost,::1"',
-            f'set "SSL_CERT_FILE={ca_str}"',
-            f'set "NODE_EXTRA_CA_CERTS={ca_str}"',
-        ]),
-        "bash": "\n".join([
-            f'export HTTPS_PROXY="{proxy_url}" HTTP_PROXY="{proxy_url}" ALL_PROXY="{proxy_url}"',
-            f'export https_proxy="{proxy_url}" http_proxy="{proxy_url}" all_proxy="{proxy_url}"',
-            'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
-            f'export SSL_CERT_FILE="{ca_posix_win}" NODE_EXTRA_CA_CERTS="{ca_posix_win}"',
-        ]),
+        "powershell": ps + " -NoProfile -Command {\n  " + "\n  ".join(ps_lines) + "\n  & __MASKIT_CLI__\n}",
+        "cmd": 'cmd /d /c "' + " & ".join(f'set "{key}={value}"' for key, value in env.items()) + ' & __MASKIT_CLI__"',
+        "bash": "env " + " ".join(shlex.quote(f"{key}={ca_posix_win if key in ('SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS') else value}")
+                                    for key, value in env.items()) + " __MASKIT_CLI__",
     }
     return env, snippets
 
@@ -11202,7 +11311,7 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     real_var = spec["real_env_var"]
     posix_name = spec["posix_name"]
     cmd_name = spec["cmd_name"]
-    proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+    proxy_url = f"http://127.0.0.1:{_subscription_port()}"
     ca_win = str(combined_ca_path)
     ca_bash = _win_forward_path(ca_win) if sys.platform == "win32" else ca_win
     real_bash = _win_forward_path(real_bin) if sys.platform == "win32" else real_bin
@@ -11236,9 +11345,9 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
         f'export HTTP_PROXY="${proxy_var}" HTTPS_PROXY="${proxy_var}" ALL_PROXY="${proxy_var}"',
         f'export http_proxy="${proxy_var}" https_proxy="${proxy_var}" all_proxy="${proxy_var}"',
         'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
-        f'export SSL_CERT_FILE="{ca_bash}"',
-        f'export NODE_EXTRA_CA_CERTS="{ca_bash}"',
-        f'{real_var}="{real_bash}"',
+        f"export SSL_CERT_FILE={shlex.quote(ca_bash)}",
+        f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}",
+        f"{real_var}={shlex.quote(real_bash)}",
         f'exec "${real_var}" "$@"',
     ]
     files = {posix_name: "\n".join(sh_lines) + "\n"}
@@ -11390,8 +11499,9 @@ def _subscription_profiles_payload(sub_cfg):
 def api_subscription_status():
     cfg = load_config()
     sub = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
-    live_ports = set(_listening_port_pids({PROXY_PORT}))
-    eg_url, eg_src, eg_ok = _resolve_subscription_egress(cfg, probe=True, fresh=False)
+    live_ports = set(_listening_port_pids({_subscription_port(cfg)}))
+    unsupported = _subscription_support_reason(cfg)
+    eg_url, eg_src, eg_ok = _resolve_subscription_egress(cfg, probe=sub["enabled"] and not unsupported, fresh=False)
     comb = _combined_ca_path()
     comb_exists = comb.is_file()
     comb_sha = ""
@@ -11400,7 +11510,7 @@ def api_subscription_status():
             comb_sha = hashlib.sha256(comb.read_bytes()).hexdigest()
         except Exception:
             comb_sha = ""
-    env_preview, snippets = _build_subscription_env(comb)
+    env_preview, snippets = ({}, {}) if unsupported else _build_subscription_env(comb)
     profiles, wrappers = _subscription_profiles_payload(sub)
     default_cli = wrappers.get("agy") or next(iter(wrappers.values()), {})
     return jsonify({
@@ -11408,7 +11518,11 @@ def api_subscription_status():
         "subscription_proxy": sub,
         "profiles": profiles,
         "wrappers": wrappers,
-        "listening_5802": PROXY_PORT in live_ports,
+        "listening": _subscription_port(cfg) in live_ports and _subscription_running(),
+        "subscription_running": _subscription_running(),
+        "last_error": _subscription["last_error"],
+        "supported": not bool(unsupported),
+        "unsupported_reason": unsupported,
         "proxy_running": bool(proc["p"] and proc["p"].poll() is None),
         "fallback_mode": str(state.get("fallback_mode") or ""),
         "effective_egress": _safe_target(eg_url),
@@ -11427,6 +11541,9 @@ def api_subscription_status():
 
 @app.post("/api/subscription/prepare")
 def api_subscription_prepare():
+    reason = _subscription_support_reason(load_config())
+    if reason:
+        return jsonify({"ok": False, "error": reason}), 403
     try:
         ca_info = _ensure_combined_ca()
     except FileNotFoundError as e:
@@ -11436,7 +11553,7 @@ def api_subscription_prepare():
     env_map, snippets = _build_subscription_env(ca_info["path"])
     return jsonify({
         "ok": True,
-        "proxy_url": f"http://127.0.0.1:{PROXY_PORT}",
+        "proxy_url": f"http://127.0.0.1:{_subscription_port()}",
         "combined_ca": ca_info,
         "env": env_map,
         "orca_env": env_map,
@@ -11499,6 +11616,9 @@ def api_subscription_toggle():
     wrapper_state = "not_required"
 
     if enabled:
+        reason = _subscription_support_reason(load_config())
+        if reason:
+            return jsonify({"ok": False, "error": reason}), 409
         try:
             ca_info = _ensure_combined_ca()
         except FileNotFoundError as e:
@@ -11805,6 +11925,8 @@ def shutdown():
         if shutdown_done:
             return
         shutdown_done = True
+    state["proxy_requested"] = False
+    _stop_subscription_proxy()
     # 仅在本面板确曾拉起代理，或当前仍持有子进程句柄时才执行 stop_proxy()，
     # 杜绝未启动代理的从属/测试面板退出时越界释放系统端口
     if state.get("proxy_running") or proc.get("p") is not None:

@@ -3442,7 +3442,8 @@ class PanelConfigTests(unittest.TestCase):
             calls["dump"] += 1
             return 0
 
-        def fake_start_proxy():
+        def fake_start_proxy(include_subscription=True):
+            self.assertFalse(include_subscription, "main watchdog must not restart subscription")
             calls["start"] += 1
             return True, None
 
@@ -4826,7 +4827,10 @@ class AutoHealTests(unittest.TestCase):
         self.addCleanup(lambda: panel.state.update(
             {"auto_recovered_at": None, "auto_recover_fail": "", "stop_requested": False}))
 
-        panel.stop_proxy = lambda: (True, None)
+        def isolated_stop(include_subscription=True):
+            self.assertFalse(include_subscription)
+            return True, None
+        panel.stop_proxy = isolated_stop
         panel._start_fallback = lambda reason="": 0
         panel._emit_log = lambda line: None
         panel._dump_crash_context = lambda reason="crash": None
@@ -4842,14 +4846,20 @@ class AutoHealTests(unittest.TestCase):
         panel.state.update({"auto_recovered_at": None, "auto_recover_fail": ""})
 
         # 失败路径
-        panel.start_proxy = lambda: (False, "端口被占用")
+        def isolated_start_failed(include_subscription=True):
+            self.assertFalse(include_subscription)
+            return False, "端口被占用"
+        panel.start_proxy = isolated_start_failed
         panel.state["stop_requested"] = False
         ok = panel._restart_proxy_locked("端口失守")
         self.assertFalse(ok)
         self.assertIn("重启失败", panel.state.get("auto_recover_fail") or "",
                       "失败必须写告警字段供前端横幅显示")
         # 成功路径
-        panel.start_proxy = lambda: (True, None)
+        def isolated_start_ok(include_subscription=True):
+            self.assertFalse(include_subscription)
+            return True, None
+        panel.start_proxy = isolated_start_ok
         ok = panel._restart_proxy_locked("端口失守")
         self.assertTrue(ok)
         self.assertTrue(panel.state.get("auto_recovered_at"), "成功必须记恢复时间戳")

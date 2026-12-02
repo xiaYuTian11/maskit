@@ -12,6 +12,8 @@ workflow 写坏只会在「推送后 Actions 页报错」才被发现，最坏�
 4. **预发布判定口径**：tag 里出现 `-` 即预发布，三处（`release.yml` 的
    `is_prerelease`、同文件 docker job 的 `latest` enable、`docker-publish.yml` 的
    `latest` enable）必须同口径，且不得退回枚举后缀。
+5. **Beta 通道隔离**：预发布 Release 必须用同一个生成器产 `beta.json`，
+   且**不得**产 `latest.json`、不得覆盖 Docker `latest` 别名。
 
 bash 的定位：Windows 上 PATH 里的 `bash` 常常是 WSL 垫片（`C:\\Windows\\System32\\bash.exe`），
 根本跑不起来，所以用 `MASKIT_BASH` 指定；找不到可用 bash 就跳过第 3 项并打印警告——
@@ -171,6 +173,45 @@ def _check_prerelease_gate(errors):
                     "，会漏判 vX.Y.Z-dev 这类 tag（当正式版发布 + 产出 latest.json）")
 
 
+# Beta 通道隔离的落点（release.yml release-draft job 的 bash 步骤）。
+# 判据是「有没有用同一个生成器 + 产物名对不对 + 有没有反向清理」，
+# 而不是匹配整段脚本——整段比对会在无关文案调整时误报。
+_BETA_CHANNEL_REQUIRED = (
+    "--manifest beta.json",
+    "--manifest latest.json",
+    "beta.json",
+    "generate-latest-json.py",
+)
+
+
+def _check_beta_channel_gate(errors):
+    """预发布只能产 beta.json；正式版才产 latest.json。
+
+    为什么必须有：`releases/latest` 永远指向最新正式版，一旦某个预发布 Release 里
+    出现 latest.json，全体现网正式版客户端的更新端点就被指到预发布上（不可撤回）。
+    生成器自身已 fail-closed，但 workflow 仍可能「预发布分支里直接调用不带 --manifest
+    的生成器」，于是产物默认叫 latest.json —— 这条守的就是这种回归。
+    """
+    path = WORKFLOWS / "release.yml"
+    if not path.exists():
+        errors.append("Beta 通道守卫：找不到 release.yml")
+        return
+    text = path.read_text(encoding="utf-8")
+    for needle in _BETA_CHANNEL_REQUIRED:
+        if needle not in text:
+            errors.append(
+                f"Beta 通道守卫：release.yml 缺少 {needle!r}"
+                "（预发布必须用同一生成器产 beta.json，正式版产 latest.json）")
+
+    # 预发布分支里必须显式带 --manifest beta.json，不能靠生成器默认值。
+    if "is_prerelease" not in text:
+        errors.append("Beta 通道守卫：release.yml 缺少 is_prerelease 分支")
+    # Docker latest 别名不得在预发布时启用（与 _check_prerelease_gate 同源，这里再钉一次
+    # 是因为「顺手把 beta 也打上 latest」是本功能最容易引入的副作用）。
+    if "type=raw,value=latest" in text and "!contains(github.ref_name, '-')" not in text:
+        errors.append("Beta 通道守卫：docker latest 别名缺少预发布排除条件")
+
+
 def _find_bash():
     """返回一个真能用的 bash；Windows 上要绕开 WSL 垫片。"""
     override = os.environ.get("MASKIT_BASH")
@@ -237,6 +278,7 @@ def main():
     print(f"check-workflows: 共 {len(files)} 个 workflow，bash 步骤校验 {shell_checked} 个")
     _check_gate_parity(errors)
     _check_prerelease_gate(errors)
+    _check_beta_channel_gate(errors)
     if errors:
         print("\n".join(f"check-workflows: FAIL {e}" for e in errors))
         return 1

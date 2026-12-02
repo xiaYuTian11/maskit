@@ -3121,7 +3121,20 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
             running={status?.proxy_running}
             autoInstall={autoInstallUpdate}
             updateSource={cfg?.update_check_url}
+            includeBeta={!!cfg?.update_include_beta}
             onSaveUpdateSource={(v) => save({ update_check_url: v }, t('settings.toast.updateSourceSaved'))}
+            // 返回「是否已落盘」：卡片据此决定是否按新通道重查，失败要回滚开关，
+            // 不能让界面停在一个配置里并不存在的通道上。
+            onSaveIncludeBeta={async (v) => {
+              const r = await saveConfig({ update_include_beta: v })
+              if (!r.ok) {
+                toast(r.error || t('settings.toast.saveFailed'), 'error')
+                return false
+              }
+              if (r.config) queryClient.setQueryData(['config'], r.config)
+              queryClient.invalidateQueries({ queryKey: ['config'] })
+              return true
+            }}
           />
 
           {/* 更新日志 */}

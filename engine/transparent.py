@@ -754,23 +754,24 @@ def tls_failed_server(data):
 
 
 def tls_clienthello(data):
-    """官方订阅显式代理端口 SNI 白名单过滤（按入站端口隔离，不误伤反代端口）。"""
+    """Only the subscription child filters TLS; unrelated destinations remain tunnels."""
+    if not _SUBSCRIPTION_SIDECAR:
+        return
     _maybe_reload()
-    if not SUBSCRIPTION_PROXY.get("enabled") and not (CAPTURE_MODE == "explicit" and _SUBSCRIPTION_EVER_ENABLED):
-        return
-    client = getattr(getattr(data, "context", None), "client", None)
-    listener_port = _sock_port(client, allow_address_fallback=False)
-    if listener_port != SUBSCRIPTION_PORT and CAPTURE_MODE != "explicit":
-        return
-    if CAPTURE_MODE == "local" and listener_port != SUBSCRIPTION_PORT:
-        return
-    allowed = _active_mitm_hosts_for_port(listener_port)
-    if allowed is None:
-        return
+    allowed = _active_mitm_hosts_for_port(None)
     hello = getattr(data, "client_hello", None)
     sni = str(getattr(hello, "sni", "") or "").strip().lower().rstrip(".")
     if not sni or not any(_host_matches(sni, h) for h in allowed):
         data.ignore_connection = True
+
+
+def http_connect(flow):
+    if _SUBSCRIPTION_SIDECAR:
+        _maybe_reload()
+        if not SUBSCRIPTION_PROXY.get("enabled"):
+            flow.response = http.Response.make(
+                503, b'{"error":"subscription_proxy_stopped","blocking":true}',
+                {"content-type": "application/json"})
 
 
 # 内置正则规则（敏感词字面在 config.json，正则规则固定，避免 UI 误改）
@@ -1089,6 +1090,7 @@ DOMAINS_DISABLED = set()  # 被禁用的站点（不拦截，流量直连）
 SECRET_PREFIXES = list(DEFAULT_SECRET_PREFIXES)
 CAPTURE_MODE = "reverse"  # reverse | explicit | local
 UPSTREAMS = list(DEFAULT_UPSTREAMS)  # 反向代理路由表
+_SUBSCRIPTION_SIDECAR = os.environ.get("MASKIT_SUBSCRIPTION_SIDECAR") == "1"
 SUBSCRIPTION_PROXY = normalize_subscription_proxy_config(None)  # 官方订阅通道快照（热重载发布）
 _SUBSCRIPTION_EVER_ENABLED = False  # 记 explicit 进程内是否曾启用订阅（防 1.2s 防抖窗口放开全网 MITM）
 # 出口代理（Shield → 上游方向）：mitmproxy ServerSpec `(scheme, (host, port))`，None=不启用。
@@ -4512,41 +4514,23 @@ def _listener_port(flow):
 
 
 def _active_mitm_hosts_for_port(listener_port):
-    """返回指定监听端口允许 TLS MITM 的 SNI 白名单，无需按 SNI 过滤时返回 None。"""
-    sub_hosts = subscription_mitm_hosts(SUBSCRIPTION_PROXY)
-    if listener_port == SUBSCRIPTION_PORT and CAPTURE_MODE == "reverse":
-        return sub_hosts
-    if CAPTURE_MODE == "explicit":
-        merged = []
-        seen = set()
-        for d in list(TARGET_DOMAINS or []):
-            dl = str(d or "").strip().lower().rstrip(".")
-            if not dl or any(_host_matches(dl, off) for off in DOMAINS_DISABLED):
-                continue
-            if dl not in seen:
-                seen.add(dl)
-                merged.append(dl)
-        for h in sub_hosts:
-            if h and h not in seen:
-                seen.add(h)
-                merged.append(h)
-        return merged
-    if listener_port == SUBSCRIPTION_PORT and SUBSCRIPTION_PROXY.get("enabled"):
-        return sub_hosts
-    return None
+    """Subscription TLS policy belongs only to its dedicated child process."""
+    if not _SUBSCRIPTION_SIDECAR:
+        return None
+    return subscription_mitm_hosts(SUBSCRIPTION_PROXY)
 
 
 def _is_subscription_flow(flow):
-    """是否来自启用的官方订阅显式代理端口（与反代端口物理隔离）。"""
-    if not SUBSCRIPTION_PROXY.get("enabled") or CAPTURE_MODE == "local":
-        return False
-    return _listener_port(flow) == SUBSCRIPTION_PORT
+    """The dedicated process, not a shared main listener, owns subscription requests."""
+    return _SUBSCRIPTION_SIDECAR
 
 
 def _is_flow_intercepted(flow, host, path):
     """判断响应钩子中的 flow 是否属于本代理拦截范围（请求与响应共用单源判据）。"""
     if getattr(flow, "metadata", None) and flow.metadata.get("shield_subscription_profile"):
         return True
+    if _SUBSCRIPTION_SIDECAR:
+        return False
     if CAPTURE_MODE == "reverse":
         return True
     return is_target(host, path)
@@ -4822,6 +4806,13 @@ def _has_llm_body_keys(body):
         return True
     inner = body.get("request")
     return isinstance(inner, dict) and any(k in inner for k in _LLM_BODY_KEYS)
+
+
+def _is_ccpa_request_envelope(obj):
+    """Control fields are opaque only in the actual wrapped contents request."""
+    return (isinstance(obj, dict) and isinstance(obj.get("request"), dict)
+            and isinstance(obj["request"].get("contents"), list)
+            and any(k in obj for k in ("project", "requestId", "requestType", "userAgent")))
 
 
 def _ccpa_inner(body):
@@ -9055,6 +9046,7 @@ _DEFINITION_KEYS = frozenset({
     "tools", "tool", "functions", "functionDeclarations", "function_declarations",
     "parameters", "parametersJsonSchema", "input_schema", "schema", "json_schema",
     "definitions", "$defs", "response_format", "format", "toolConfig", "tool_config",
+    "generationConfig", "generation_config", "responseSchema", "responseJsonSchema",
 })
 # 定义区里该被扫描的键（用户填的**取值**与自然语言）。其余一律原样上行。
 #
@@ -9283,7 +9275,7 @@ def _take_definition_skips(sid):
     return int(s.pop("definition_skipped", 0) or 0)
 
 
-def _leaf_exempt(key, parent, in_business):
+def _leaf_exempt(key, parent, in_business, ccpa=False):
     """叶子（字符串 / 数值）是否落在「协议位置」从而豁免扫描。
 
     抽成独立函数是因为 str 与数值两个分支必须用**同一套**判据：数值型漏检
@@ -9310,9 +9302,9 @@ def _leaf_exempt(key, parent, in_business):
     if in_business:
         return False
     # CCPA 顶层与 request 容器级控制/路由元字段（绝不放行业务区内的同名字段）
-    if (parent is None and key in ("project", "requestId", "userAgent", "requestType")) or (
+    if ccpa and ((parent is None and key in ("project", "requestId", "userAgent", "requestType")) or (
         parent == "request" and key == "sessionId"
-    ):
+    )):
         return True
     if key in _MASK_SKIP_SCALAR_KEYS:
         return True
@@ -9386,7 +9378,7 @@ def _scope_of_path(path):
     return "protocol"
 
 
-def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, role=None):
+def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, role=None, ccpa=False):
     """递归脱敏 JSON 里的字符串叶子（完整路径判定 + 业务区强制扫描）。
 
     只处理 message.content 会整片漏掉多轮历史里的
@@ -9400,7 +9392,7 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
 
     path：自根向下的真实路径，**数组下标也进 path**（契约表的"真实数组"判据要区分
     "数组元素"与"同名对象字段"）。注意两条入口的起点不同：整包入口从 `path=()` 递归，
-    生产代理链路按顶层键逐个调用（顶层键留在 `key` 里）；契约表对此两种形态都认。
+    生产代理链路按顶层键逐个调用时也把该键放入 `path`，与整包入口保持相同作用域。
 
     role：当前所在 message 的角色（字符串），由 dict 分支向下传递。只服务于
     契约表的角色判据；旧调用方不传＝None，行为与之前一致。
@@ -9414,6 +9406,8 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
         _VISION_TLS.deadline = time.monotonic() + _VISION_BUDGET_S
     if depth > _MASK_MAX_DEPTH:
         raise ValueError("json_depth_exceeded: 请求嵌套超过脱敏递归上限，拒绝透传")
+    if depth == 0 and key is None:
+        ccpa = _is_ccpa_request_envelope(obj)
     _scope = _scope_of_path(path)
     in_business = _scope == "business"
     in_definition = _scope == "definition"
@@ -9442,7 +9436,7 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
         # 不应用任何全局字段名豁免——input 里的 type/role/model/id 都可能是业务数据
         # （审计实测：input.type 放手机号曾原文上行）。只有业务区外的协议位置才跳过。
         # 判据抽到 `_leaf_exempt`：数值分支必须用同一套，否则两边行为会漂。
-        if _leaf_exempt(key, parent, in_business):
+        if _leaf_exempt(key, parent, in_business, ccpa):
             return obj
         # 媒体/内联二进制豁免（2026-10-29）：必须在 `_mask_hit` 之前，否则整段
         # base64 会被规则与自定义词扫到、改坏后上游解码失败（详见函数 docstring）。
@@ -9472,7 +9466,7 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
         # 那是本文件自己的注释明令禁止的口径（enum/const/default 是**取值**不是结构）。
         if (key in _MASK_SKIP_NUMERIC_KEYS
                 or (in_definition and key not in _DEFINITION_TEXT_KEYS)
-                or _leaf_exempt(key, parent, in_business)):
+                or _leaf_exempt(key, parent, in_business, ccpa)):
             return obj
         s = repr(obj) if isinstance(obj, float) else str(obj)
         out = mask(s, sid)
@@ -9487,22 +9481,18 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
             return obj
         # 数组下标必须进 path：契约表的"真实数组"判据要区分「数组元素」与
         # 「同名对象字段」（Responses 的 `input[]` vs 工具参数里的 `input` 对象）。
-        return [_mask_tree(v, sid, key, parent, path + (i,), depth + 1, flag, role)
+        return [_mask_tree(v, sid, key, parent, path + (i,), depth + 1, flag, role, ccpa)
                 for i, v in enumerate(obj)]
     if isinstance(obj, dict):
         # 定义区的**键名**一律不脱敏（`properties` 的键就是参数名，改了模型填不上参）。
         # 与上面的定义区作用域同一理由，只是作用在 dict 分支。
         if in_definition:
-            return {k: _mask_tree(v, sid, k, key, path + (k,), depth + 1, flag, role)
+            return {k: _mask_tree(v, sid, k, key, path + (k,), depth + 1, flag, role, ccpa)
                     for k, v in obj.items()}
         # 协议元数据对象整棵跳过。必须放在 dict 分支——str 分支的
         # _MASK_SKIP_SCALAR_KEYS 对对象值无效（见该集合上方的注释）。
-        # CCPA labels/generationConfig 仅在非业务区按准确父位置跳过。
-        if not in_business and (
-            key in _MASK_SKIP_SUBTREE_KEYS
-            or (parent == "request" and key in ("labels", "generationConfig"))
-            or (parent is None and key in ("labels", "generationConfig", "generation_config"))
-        ):
+        # Labels are user data; generation settings retain structure but scan schema values.
+        if not in_business and key in _MASK_SKIP_SUBTREE_KEYS:
             return obj
         # 协议不可改写状态（契约表）：`block` 作用域整块只读（正文与签名必须原样上行，
         # 改任一侧都让上游校验失败）；`slot` 作用域只锁住密文字段，兄弟字段照常扫描。
@@ -9546,7 +9536,7 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
                     if flag is not None:
                         flag[0] = True
             masked_obj[new_key] = _mask_tree(v, sid, k, key, path + (k,), depth + 1, flag,
-                                              branch_role)
+                                              branch_role, ccpa)
         return masked_obj
     return obj
 
@@ -11520,6 +11510,7 @@ def _mask_pipeline_worker(body, sid, raw_content, enum_changed, has_dup_keys,
             # `{__shield_root__: [...]}`，键名一旦被改写，下面 `body[_ROOT_WRAP_KEY]`
             # 直接 KeyError → 整个脱敏管线抛异常 → fail-closed 503，所有列表根请求全挂。
             renamed = {}
+            ccpa_envelope = _is_ccpa_request_envelope(body)
             for key in list(body.keys()):
                 _check_mask_work(deadline, cancel_event)
                 new_key = key
@@ -11531,7 +11522,7 @@ def _mask_pipeline_worker(body, sid, raw_content, enum_changed, has_dup_keys,
                         body_changed[0] = True
                 # 传进去的仍是**原键**：`_leaf_exempt` 的协议位置判定必须看客户端真实的键名
                 # （同 `_mask_tree` dict 分支的注释）。
-                renamed[new_key] = _mask_tree(body[key], sid, key, flag=body_changed)
+                renamed[new_key] = _mask_tree(body[key], sid, key, path=(key,), flag=body_changed, ccpa=ccpa_envelope)
             # 就地替换内容而非给 body 重新绑定：body 是调用方持有的对象，
             # 下面 enum 清洗 / splice / `masked_root` 都还在用它，且要保持键的插入顺序。
             body.clear()
@@ -11684,13 +11675,15 @@ async def _request_impl(flow: http.HTTPFlow):
     if is_sub_flow:
         host = orig_host
         path = orig_path
+        if not SUBSCRIPTION_PROXY.get("enabled"):
+            flow.response = http.Response.make(
+                503, b'{"error":"subscription_proxy_stopped","blocking":true}',
+                {"content-type": "application/json"})
+            return
         profile = match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
         if not profile:
-            if CAPTURE_MODE == "explicit" and is_target(host, path):
-                up_name = ""
-            else:
-                _emit_skip(host, method, path, "not_target", source=source)
-                return
+            _emit_skip(host, method, path, "not_target", source=source)
+            return
         else:
             matched_sub_profile = profile
             up_name = profile["id"]
@@ -11779,26 +11772,7 @@ async def _request_impl(flow: http.HTTPFlow):
     else:
         host = orig_host
         path = orig_path
-        profile = (
-            match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
-            if (CAPTURE_MODE == "local" and SUBSCRIPTION_PROXY.get("enabled"))
-            else None
-        )
-        if profile:
-            matched_sub_profile = profile
-            up_name = profile["id"]
-            flow.metadata["shield_upstream"] = up_name
-            flow.metadata["shield_subscription_profile"] = up_name
-            path_kind = classify_subscription_path(profile, path)
-            if path_kind == "control" and method in ("POST", "GET", "HEAD"):
-                flow.metadata["shield_subscription_bypass"] = True
-                _emit("BYPASS", host=host, method=method, path=path.split("?")[0],
-                      reason="subscription_control_plane", upstream=up_name, **source)
-                return
-            if path_kind != "inference" and method in _READONLY_METHODS:
-                _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
-                return
-        elif is_target(host, path):
+        if is_target(host, path):
             up_name = ""
         else:
             _emit_skip(host, method, path, _target_miss_reason(host, path) or "not_target", source=source)
@@ -13046,12 +13020,15 @@ def _sse_text_slots(data):
         if not isinstance(parts, list):
             continue
         c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
+        ordinals = {"reason": 0, "text": 0}
         for part in parts:
             if not isinstance(part, dict):
                 continue
             if isinstance(part.get("text"), str):
                 kind = "reason" if part.get("thought") is True else "text"
-                slots.append((f"g{c_idx}.{kind}", part["text"], _setter(part, "text"), False))
+                ordinal = part.get("index") if isinstance(part.get("index"), int) else ordinals[kind]
+                ordinals[kind] += 1
+                slots.append((f"g{c_idx}.{kind}.{ordinal}", part["text"], _setter(part, "text"), False))
     return slots
 
 
@@ -13117,9 +13094,9 @@ def _sse_gemini_reason_flush_prefixes(data, sid):
         )
         if has_non_thought and not has_thought:
             c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
-            ch = f"g{c_idx}.reason"
-            if pend.get(ch) or cmdp.get(ch):
-                out.append(ch)
+            prefix = f"g{c_idx}.reason."
+            out.extend(ch for ch in set(pend) | set(cmdp)
+                       if ch.startswith(prefix) and (pend.get(ch) or cmdp.get(ch)))
     return tuple(out)
 
 
@@ -13139,34 +13116,44 @@ def _restore_gemini_args_value(obj, sid, channel, depth=0):
 
 
 def _restore_gemini_function_calls(data, sid):
-    """还原同帧或独立下发的 `candidates[].content.parts[].functionCall.args`。
-
-    只触碰 `functionCall.args`，绝不触碰 `thoughtSignature` / `id` / `name`；
-    只要属于 Gemini / CCPA candidate 或 response 信封即返回 True 避免计入 unknown_envelope_frames。
-    """
+    """Restore candidate snapshots around incremental text, preserving opaque slots."""
     if not isinstance(data, dict):
         return False
-    cands = _candidates_of(data)
-    resp = data.get("response") if isinstance(data.get("response"), dict) else None
-    is_gemini_frame = bool(cands) or (
-        isinstance(resp, dict) and any(k in resp for k in ("candidates", "usageMetadata", "modelVersion", "responseId"))
-    )
-    if not cands:
-        return is_gemini_frame
-    for idx, c in enumerate(cands):
-        if not isinstance(c, dict):
+    envelope = data.get("response") if isinstance(data.get("response"), dict) else data
+    if not any(k in envelope for k in ("candidates", "usageMetadata", "modelVersion", "responseId")):
+        return False
+    prefix = ("response",) if envelope is not data else ()
+    for idx, candidate in enumerate(_candidates_of(data)):
+        if not isinstance(candidate, dict):
             continue
-        content = c.get("content")
-        parts = content.get("parts") if isinstance(content, dict) else None
-        if not isinstance(parts, list):
-            continue
-        c_idx = c.get("index") if isinstance(c.get("index"), int) else idx
-        for part in parts:
-            if not isinstance(part, dict):
-                continue
-            fcall = part.get("functionCall")
-            if isinstance(fcall, dict) and "args" in fcall:
-                fcall["args"] = _restore_gemini_args_value(fcall["args"], sid, f"g{c_idx}.args")
+        cpath = prefix + ("candidates", idx)
+        c_idx = candidate.get("index") if isinstance(candidate.get("index"), int) else idx
+        content = candidate.get("content")
+        if isinstance(content, dict):
+            parts = content.get("parts")
+            if isinstance(parts, list):
+                for pidx, part in enumerate(parts):
+                    if not isinstance(part, dict):
+                        continue
+                    ppath = cpath + ("content", "parts", pidx)
+                    locked = _contracts.restorable_locked_keys(part, "parts", "content", ppath, "model")
+                    for key, value in list(part.items()):
+                        if key == "text" or key in locked:
+                            continue  # text already uses its own incremental channel
+                        if key == "functionCall" and isinstance(value, dict):
+                            if "args" in value:
+                                value["args"] = _restore_gemini_args_value(value["args"], sid, f"g{c_idx}.args")
+                        else:
+                            part[key] = _restore_tree(value, sid, key, parent="parts", path=ppath + (key,), role="model")
+            for key, value in list(content.items()):
+                if key not in ("parts", "role"):
+                    content[key] = _restore_tree(value, sid, key, path=cpath + ("content", key), role="model")
+        for key, value in list(candidate.items()):
+            if key not in ("content", "index", "finishReason"):
+                candidate[key] = _restore_tree(value, sid, key, path=cpath + (key,), role="model")
+    for key, value in list(envelope.items()):
+        if key not in ("candidates", "modelVersion", "responseId"):
+            envelope[key] = _restore_tree(value, sid, key, path=prefix + (key,), role="model")
     return True
 
 
@@ -13421,7 +13408,7 @@ def _build_flush_event(tmpl_json, channel, leftover):
             target_cidx = int(c_part)
         except ValueError:
             target_cidx = 0
-        is_reason = channel.endswith(".reason")
+        is_reason = channel.split(".")[1] == "reason"
         cands = _candidates_of(data)
         orig_c = next(
             (c for i, c in enumerate(cands)
@@ -15032,6 +15019,9 @@ def _read_settings():
     capture_mode = str(cfg.get("capture_mode") or "reverse").strip().lower()
     if capture_mode not in {"reverse", "explicit", "local"}:
         capture_mode = "reverse"
+    if _SUBSCRIPTION_SIDECAR:
+        capture_mode = "explicit"
+        egress = None  # the isolated mitmdump upstream mode owns this egress
     # 2.0 审计配置
     audit_cfg = cfg.get("audit") or {}
     if not isinstance(audit_cfg, dict):
