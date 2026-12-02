@@ -166,6 +166,14 @@ class NsisHookTests(unittest.TestCase):
         self.assertIn("MASKIT_KILL_BY_INSTALLROOT", pre)
         self.assertIn(r'RMDir /r "$INSTDIR\resources\engine\_internal\web_dist"', pre)
 
+    def test_kill_by_installroot_skips_uninstaller_ancestors(self):
+        """覆盖升级运行 `uninstall.exe _?=$INSTDIR` 时，不能把卸载器自身及安装向导一起杀掉。"""
+        hooks = (ROOT / "src-tauri" / "windows" / "hooks.nsh").read_text(encoding="utf-8")
+        macro = hooks.split("!macro MASKIT_KILL_BY_INSTALLROOT", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("$$keep", macro)
+        self.assertIn("ParentProcessId", macro)
+        self.assertIn("^(Maskit|MaskitEngine)", macro)
+
 
 if __name__ == "__main__":
     unittest.main()
