@@ -1174,23 +1174,63 @@ fn hide_to_tray(w: &tauri::WebviewWindow) {
         let _ = webview.hide();
     }
     let _ = w.hide();
+    log::info!("window hidden to tray");
+}
+
+#[cfg(target_os = "windows")]
+fn win32_force_show_window(w: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    const SW_SHOWNORMAL: i32 = 1;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+    if let Ok(hwnd) = w.hwnd() {
+        let raw = hwnd.0 as isize as *mut c_void;
+        if !raw.is_null() {
+            unsafe {
+                ShowWindow(raw, SW_SHOWNORMAL);
+                SetForegroundWindow(raw);
+            }
+        }
+    }
 }
 
 /// 唤醒窗口并置顶（方案 §13.2）。
 /// Win11 的 Foreground Lock 会拒绝后台进程直接抢焦点——单 show()+set_focus() 经常只是
-/// 任务栏闪一下、窗口仍在后面。标准规避：瞬时置顶再放开。
+/// 任务栏闪一下、窗口仍在后面。标准规避：瞬时置顶再放开（延后到后台线程，不阻塞 UI 消息泵）。
+/// 先恢复外层宿主窗口（含最小化恢复、离屏归位及 tao 缓存可见性校准），再显示内嵌 WebView2。
 fn show_and_focus(w: &tauri::WebviewWindow) {
+    let _ = w.unminimize();
+    if let Ok(pos) = w.outer_position() {
+        if pos.x <= -30000 || pos.y <= -30000 {
+            let _ = w.center();
+        }
+    }
+    let _ = w.show();
     #[cfg(target_os = "windows")]
     {
+        if !w.is_visible().unwrap_or(false) {
+            // 若 tao 内部 WindowFlags::VISIBLE 与系统状态失步，先 hide 再 show 强制刷出 SW_SHOW，
+            // 再用 Win32 ShowWindow 兜底确保 HWND 可见。
+            let _ = w.hide();
+            let _ = w.show();
+            if !w.is_visible().unwrap_or(false) {
+                win32_force_show_window(w);
+            }
+        }
         let webview: &tauri::Webview = w.as_ref();
         let _ = webview.show();
     }
-    let _ = w.show();
-    let _ = w.unminimize();
     let _ = w.set_focus();
     let _ = w.set_always_on_top(true);
-    std::thread::sleep(Duration::from_millis(50));
-    let _ = w.set_always_on_top(false);
+    let w_top = w.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = w_top.set_always_on_top(false);
+    });
+    log::info!("window show_and_focus (visible={:?})", w.is_visible());
 }
 
 // 所有平台的托盘菜单共用动作；Linux 的 D-Bus 回调也走这里。
@@ -1477,12 +1517,188 @@ async fn check_update(
     }
 }
 
+fn parse_replace_pid<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.as_ref() == "--replace-pid" {
+            return iter.next().and_then(|v| v.as_ref().to_str()?.trim().parse::<u32>().ok());
+        }
+    }
+    None
+}
+
+fn build_restart_args<I, S>(args: I, current_pid: u32) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut out = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--minimized" {
+            continue;
+        }
+        if s == "--replace-pid" {
+            let _ = iter.next();
+            continue;
+        }
+        out.push(s.to_os_string());
+    }
+    out.push(std::ffi::OsString::from("--replace-pid"));
+    out.push(std::ffi::OsString::from(current_pid.to_string()));
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    use std::ffi::c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+    unsafe {
+        let hp = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !hp.is_null() {
+            let _ = WaitForSingleObject(hp, timeout.as_millis().min(u32::MAX as u128) as u32);
+            CloseHandle(hp);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_single_instance_precheck() {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const WMCOPYDATA_SINGLE_INSTANCE_DATA: usize = 1542;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const SMTO_BLOCK: u32 = 0x0001;
+    const SW_RESTORE: i32 = 9;
+
+    #[repr(C)]
+    struct CopyDataStruct {
+        dw_data: usize,
+        cb_data: u32,
+        lp_data: *const c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    const WM_COPYDATA: u32 = 0x004A;
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let mutex_name = wide("com.maskit.app-sim");
+    let class_name = wide("com.maskit.app-sic");
+    let window_name = wide("com.maskit.app-siw");
+    let main_title = wide("Data Maskit");
+
+    let probe_mutex = || -> (bool, bool) {
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr());
+            if !h.is_null() {
+                CloseHandle(h);
+                return (true, false);
+            }
+            (GetLastError() == ERROR_ACCESS_DENIED, true)
+        }
+    };
+
+    let (exists, _) = probe_mutex();
+    if !exists {
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd_str = cwd.to_str().unwrap_or_default();
+    let args = std::env::args().collect::<Vec<String>>().join("|");
+    let payload = format!("{cwd_str}|{args}\0");
+    let bytes = payload.as_bytes();
+    let cds = CopyDataStruct {
+        dw_data: WMCOPYDATA_SINGLE_INSTANCE_DATA,
+        cb_data: bytes.len() as u32,
+        lp_data: bytes.as_ptr() as *const c_void,
+    };
+
+    // 重试等待最多 2.5s：覆盖首实例尚未建好通信窗或更新重启正在释放锁的窗口期。
+    for _ in 0..25 {
+        let (still_exists, _) = probe_mutex();
+        if !still_exists {
+            return;
+        }
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), window_name.as_ptr()) };
+        if !hwnd.is_null() {
+            let mut result: usize = 0;
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_COPYDATA,
+                    0,
+                    &cds as *const CopyDataStruct as isize,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    3000,
+                    &mut result,
+                )
+            };
+            if sent != 0 {
+                std::process::exit(0);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // 互斥锁仍在但找不到 single-instance 通信窗（或对方消息循环阻塞）时，
+    // 尝试直接唤醒已有主窗口并退出，绝不继续往下建第二份 WebView2 造成后台卡死。
+    let (still_exists, _) = probe_mutex();
+    if !still_exists {
+        return;
+    }
+    let main_hwnd = unsafe { FindWindowW(std::ptr::null(), main_title.as_ptr()) };
+    if !main_hwnd.is_null() {
+        unsafe {
+            ShowWindow(main_hwnd, SW_RESTORE);
+            SetForegroundWindow(main_hwnd);
+        }
+    }
+    std::process::exit(0);
+}
+
 /// 更新完成后重启应用，剥掉 --minimized 参数，确保新进程窗口正常显示。
 ///
 /// `app.restart()` 会把原命令行参数原样传给新进程。若当前实例是开机自启
 /// （带 --minimized）启动的，更新后新进程 setup 里检测到 --minimized 会 hide
 /// 窗口——用户刚更新完就看不到窗口，以为程序没起来。这里自己 spawn 新进程
-/// 并从参数里滤掉 --minimized，让新进程走「正常启动」路径显示窗口。
+/// 并传入 `--replace-pid <pid>` 等候旧进程释放单实例锁，避免新旧进程撞锁失窗。
 fn restart_after_update(app: &AppHandle) -> ! {
     use std::process::{exit, Command};
     let exe = std::env::current_exe().unwrap_or_else(|_| {
@@ -1491,10 +1707,7 @@ fn restart_after_update(app: &AppHandle) -> ! {
             app.restart();
         })
     });
-    let args: Vec<std::ffi::OsString> = std::env::args_os()
-        .skip(1)
-        .filter(|a| a != "--minimized")
-        .collect();
+    let args = build_restart_args(std::env::args_os().skip(1), std::process::id());
     if let Err(e) = Command::new(&exe).args(&args).spawn() {
         log::error!("更新后重启失败: {e}");
         // 兜底：spawn 失败时退回 app.restart()（至少保证重启，即便窗口会隐藏）
@@ -2071,6 +2284,15 @@ fn get_window_chrome_mode() -> &'static str {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(old_pid) = parse_replace_pid(std::env::args_os().skip(1)) {
+            if old_pid != std::process::id() {
+                wait_for_pid_exit(old_pid, Duration::from_secs(5));
+            }
+        }
+        windows_single_instance_precheck();
+    }
     let manager = Arc::new(EngineManager::new());
 
     tauri::Builder::default()
@@ -2834,5 +3056,17 @@ mod engine_port_tests {
             Some(false),
             "Windows 窗口配置必须显式关闭原生边框"
         );
+    }
+
+    #[test]
+    fn restart_args_strip_minimized_and_replace_old_pid() {
+        let out = super::build_restart_args(
+            ["--minimized", "--foo", "--replace-pid", "123", "--bar"],
+            9876,
+        );
+        let strs: Vec<String> = out.into_iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(strs, vec!["--foo", "--bar", "--replace-pid", "9876"]);
+        assert_eq!(super::parse_replace_pid(&strs), Some(9876));
+        assert_eq!(super::parse_replace_pid(["--foo", "123"]), None);
     }
 }
