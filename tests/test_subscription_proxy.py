@@ -137,6 +137,7 @@ def _isolate_panel_and_db(case):
         panel._subscription.update(saved["sub_state"])
         panel._subscription_sync_job.clear()
         panel._subscription_sync_job.update(saved["sub_sync_job"])
+        panel._subscription_sync_idle.set()
         tr._SUBSCRIPTION_SIDECAR = saved["sidecar"]
         panel.DATA_ROOT = saved["panel_data_root"]
         panel.CONFIG_PATH = saved["panel_cfg_path"]
@@ -197,6 +198,7 @@ def _isolate_panel_and_db(case):
     panel.DATA_ROOT = tmp
     panel.CONFIG_PATH = tmp / "config.json"
     panel.PID_FILE = tmp / "proxy.pid"
+    panel.CA_CERT = tmp / "mitmproxy-ca-cert.cer"
     tr._DATA_ROOT = tmp
     event_store.DB_PATH = tmp / "shield-events.sqlite3"
     event_store._db_ready = False
@@ -229,9 +231,12 @@ def _isolate_panel_and_db(case):
         "port": sd.SUBSCRIPTION_PORT, "standby": None,
         "last_error": "", "restarts": 0,
     })
+    panel._subscription_sync_job.update({"cfg": None, "running": False})
+    panel._subscription_sync_idle.set()
     tr._SUBSCRIPTION_SIDECAR = False
     # 后台订阅同步会真的拉起 mitmdump（可能撞用户端口），单测默认隔离掉，只记录调用。
     case._subscription_sync_calls = []
+    case._real_schedule_subscription_sync = panel._schedule_subscription_sync
     _sync_patch = mock.patch.object(
         panel, "_schedule_subscription_sync",
         side_effect=lambda c: case._subscription_sync_calls.append(copy.deepcopy(c)))
@@ -2243,7 +2248,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
              mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
              mock.patch.object(panel, "_schedule_restart_for_ports", return_value=True) as sched, \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
-            panel.CA_CERT.write_text("-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            panel.CA_CERT.write_text("-----BEGIN CERTIFICATE-----\nTEST_ONECLICK_CA\n-----END CERTIFICATE-----\n", encoding="utf-8")
             st0 = client.get("/api/subscription/status", headers={"X-Shield-Token": panel.API_TOKEN}).get_json()
             self.assertTrue(st0["ok"])
             self.assertIsInstance(st0.get("profiles"), list)
@@ -2297,6 +2302,75 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             self.assertEqual(r_miss.status_code, 200)
             self.assertEqual(r_miss.get_json()["wrapper_state"], "native_not_found")
             self.assertTrue(r_miss.get_json()["subscription_proxy"]["enabled"])
+
+    def test_ensure_ca_cert_isolates_and_repairs_corrupted_cer_from_sibling_pem(self):
+        tmp = _isolate_panel_and_db(self)
+        # 隔离夹具必须将 CA_CERT 重定向到临时目录，绝不触碰真实用户 ~/.mitmproxy
+        self.assertEqual(panel.CA_CERT.parent, tmp)
+        self.assertNotIn(".mitmproxy", str(panel.CA_CERT))
+
+        from mitmproxy import certs
+        real_dir = tmp / "real_mitm"
+        certs.CertStore.from_store(real_dir, "mitmproxy", 2048)
+        real_pem = (real_dir / "mitmproxy-ca-cert.pem").read_text(encoding="utf-8")
+
+        (tmp / "mitmproxy-ca-cert.pem").write_text(real_pem, encoding="utf-8")
+        panel.CA_CERT.write_text("-----BEGIN CERTIFICATE-----\nCORRUPTED\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+        with mock.patch.object(panel, "_emit_log", lambda _m: None), \
+             mock.patch.object(panel, "_spawn_mitmdump_sidecar", side_effect=AssertionError("must repair locally")):
+            ok, err = panel._ensure_ca_cert()
+        self.assertTrue(ok, err)
+        self.assertEqual(panel.CA_CERT.read_text(encoding="utf-8"), real_pem)
+        comb = panel._ensure_combined_ca()
+        self.assertIn(real_pem.strip(), Path(comb["path"]).read_text(encoding="utf-8"))
+
+    def test_one_click_toggle_waits_for_sync_before_returning(self):
+        tmp = _isolate_panel_and_db(self)
+        home_dir = tmp / "fake_home"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        real_exe = home_dir / "native_agy" / ("agy.exe" if sys.platform == "win32" else "agy")
+        real_exe.parent.mkdir(parents=True, exist_ok=True)
+        real_exe.write_bytes(b"real-agy")
+        panel.CA_CERT.write_text("-----BEGIN CERTIFICATE-----\nTEST_SYNC_CA\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+        sync_finished = threading.Event()
+
+        def slow_sync(_cfg, force=False, watch=True):
+            time.sleep(0.08)
+            sync_finished.set()
+            return True
+
+        client = panel.app.test_client()
+        hdrs = {"X-Shield-Token": panel.API_TOKEN, "Content-Type": "application/json"}
+        panel._subscription_sync_idle.set()
+        with mock.patch.object(panel.Path, "home", return_value=home_dir), \
+             mock.patch.object(panel, "_find_real_cli_binary", return_value=str(real_exe)), \
+             mock.patch.object(panel, "_schedule_subscription_sync", side_effect=self._real_schedule_subscription_sync), \
+             mock.patch.object(panel, "_sync_subscription_proxy", side_effect=slow_sync), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            r = client.post("/api/subscription/toggle", headers=hdrs, json={
+                "profile_id": "antigravity", "enabled": True, "confirm": True,
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(sync_finished.is_set(), "toggle 必须在订阅同步就绪后才返回，避免客户端立即可见 connection refused")
+
+    def test_posix_and_darwin_find_real_cli_binary_without_shell_path(self):
+        tmp = _isolate_panel_and_db(self)
+        home_dir = tmp / "posix_home"
+        native_bin = home_dir / ".agy" / "bin" / "agy"
+        native_bin.parent.mkdir(parents=True, exist_ok=True)
+        native_bin.write_text("#!/bin/sh\necho real\n", encoding="utf-8")
+        wrapper_dir = home_dir / ".local" / "bin"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        (wrapper_dir / "agy").write_text(f"#!/usr/bin/env bash\n# {panel._WRAPPER_MARKER}\n", encoding="utf-8")
+
+        for plat in ("darwin", "linux"):
+            with mock.patch.object(panel.sys, "platform", plat), \
+                 mock.patch.object(panel.Path, "home", return_value=home_dir), \
+                 mock.patch.dict(os.environ, {"PATH": ""}):
+                found = panel._find_real_cli_binary("agy", skip_dirs=(wrapper_dir,))
+            self.assertEqual(found, str(native_bin.resolve()), plat)
 
 
 if __name__ == "__main__":

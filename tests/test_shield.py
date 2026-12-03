@@ -233,6 +233,29 @@ class ShieldEngineTests(unittest.TestCase):
         # 单元名换真邮箱泄密是不划算的（理由见 `_EMAIL_NON_TLD_SUFFIXES` 注释）
         self.assertIn("{{EMAIL_", tr.mask("联系 ops" + at + "acme.target", sid))
 
+    def test_email_non_tld_asset_and_config_suffixes_not_masked(self):
+        """非 IANA 根区 TLD 的资源/配置文件扩展名（icon@2x.png / cfg@prod.yaml）不应误脱。"""
+        at = "@"
+        non_emails = [
+            "icon" + at + "2x.png",
+            "logo" + at + "3x.webp",
+            "cfg" + at + "prod.yaml",
+            "schema" + at + "v1.json",
+            "store" + at + "main.sqlite3",
+        ]
+        for idx, val in enumerate(non_emails):
+            sid = f"email-asset-{idx}"
+            tr._new_session(sid)
+            masked = tr.mask(f"加载 {val} 完成", sid)
+            self.assertNotIn("{{EMAIL_", masked, f"[{idx}] 资源/配置名不应被当邮箱：{masked}")
+            self.assertEqual(masked, f"加载 {val} 完成")
+        # 真实 IANA TLD（含 .app/.dev/.io/.zip）仍照常当邮箱脱敏
+        for idx, tld in enumerate(("app", "dev", "io", "zip")):
+            sid = f"email-real-tld-{idx}"
+            tr._new_session(sid)
+            masked = tr.mask(f"联系 dev{at}acme.{tld}", sid)
+            self.assertIn("{{EMAIL_", masked, f".{tld} 是真实 TLD，必须脱敏")
+
     def test_landline_rule_matches_with_prefix_zero(self):
         """座机：区号 2-3 位 + 分隔 7-8 位或无分隔 8 位。"""
         sid = "land"

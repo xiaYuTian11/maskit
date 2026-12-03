@@ -196,7 +196,8 @@ export function mergeMaskRestore(events: readonly ShieldEvent[], opts: MergeOpti
       cost_usd: r.cost_usd ?? m.cost_usd,
       model: r.model || m.model || '',
       upstream: r.upstream || m.upstream || '',
-      // 终态归因：状态列据此显示「客户端断开 / 上游静默 106s / 域名解析失败」
+      // 终态归因：状态列据此显示「客户端断开 / 上游静默 106s / 域名解析失败」与 5xx 来源（上游/网关/兜底）
+      block_source: termEvent?.block_source ?? r.block_source ?? m.block_source,
       reason: termEvent?.reason,
       failure_owner: termEvent?.failure_owner,
       error_type: termEvent?.error_type,

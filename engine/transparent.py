@@ -1892,6 +1892,14 @@ _EMAIL_NON_TLD_SUFFIXES = frozenset({
     "slice",      # systemd cgroup 切片
     "scope",      # systemd 作用域单元
     "device",     # systemd 设备单元
+    # 非 IANA 根区 TLD 的常见静态资源/配置文件扩展名（防止资源缩放名/配置含 @ 形态误脱）
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico",
+    "woff", "woff2", "ttf", "eot",
+    "tsx", "jsx", "mjs", "cjs", "vue", "svelte",
+    "json", "jsonl", "ndjson", "yaml", "yml", "toml", "lock",
+    "sqlite", "sqlite3", "html", "css", "scss", "less", "xml", "sql", "csv",
+    "exe", "dll", "pdb", "bat", "cmd", "ps1", "bak", "tmp", "swp",
+    "ini", "cfg", "conf", "env",
 })
 
 
@@ -6511,7 +6519,8 @@ _SHORT_NAME_MAX_CHARS = 3
 # 都会进（含一次误报）；这里只收「短汉名 + 强上下文」一种确认，因为它是唯一需要
 # 越过误报降噪的类别。误报一旦被确认会粘 TTL（默认 24h），用户仍可用值级白名单
 # 精确放行那一个值（`_allow_value_hit` 在所有命中路径上都生效）。
-_CONFIRMED = {}          # orig -> ts（被强上下文确认的时刻）
+_CONFIRMED = {}          # orig -> ts（被强上下文确认的短名时刻）
+_CONFIRMED_ORGS = {}     # orig -> ts（被机构上下文确认的短机构时刻）
 _CONFIRMED_MAX = 2000    # 与 `_KNOWN_MAX` 同量级；每条只有几十字节
 
 
@@ -6527,6 +6536,7 @@ def _known_transient_reset():
             _KNOWN_NEW.clear()
         with _STATE_LOCK:
             _CONFIRMED.clear()
+            _CONFIRMED_ORGS.clear()
     except Exception:
         pass
 
@@ -6542,35 +6552,96 @@ def _is_short_han_name(frag):
         return False
 
 
-def _confirm_short_name(orig):
-    """登记「已确认的短名」（只在该值已通过启发式时调；幂等、有界）。"""
+def _confirm_short_in(store, orig):
+    """登记「已确认短实体」（幂等、有界 LRU）。"""
     try:
         if not orig:
             return
         with _STATE_LOCK:
-            _CONFIRMED.pop(orig, None)
-            _CONFIRMED[orig] = time.time()
-            while len(_CONFIRMED) > _CONFIRMED_MAX:
-                _CONFIRMED.pop(next(iter(_CONFIRMED)))
+            store.pop(orig, None)
+            store[orig] = time.time()
+            while len(store) > _CONFIRMED_MAX:
+                store.pop(next(iter(store)))
     except Exception:
         pass
 
 
-def _short_name_confirmed(orig, now=None):
-    """该短名此前是否已被强上下文确认过（跨请求，受复用表 TTL 约束）。"""
+def _short_confirmed_in(store, orig, now=None):
+    """该短实体此前是否已被强上下文确认过（受复用表 TTL 约束）。"""
     try:
-        if not orig or not _CONFIRMED:
+        if not orig or not store:
             return False
         now = now or time.time()
         with _STATE_LOCK:
-            ts = _CONFIRMED.get(orig)
+            ts = store.get(orig)
         if ts is None:
             return False
         if now - ts <= _recent_ttl():
             return True
         with _STATE_LOCK:
-            _CONFIRMED.pop(orig, None)
+            store.pop(orig, None)
         return False
+    except Exception:
+        return False
+
+
+def _confirm_short_name(orig):
+    """登记「已确认的短名」（只在该值已通过启发式时调；幂等、有界）。"""
+    _confirm_short_in(_CONFIRMED, orig)
+
+
+def _short_name_confirmed(orig, now=None):
+    """该短名此前是否已被强上下文确认过（跨请求，受复用表 TTL 约束）。"""
+    return _short_confirmed_in(_CONFIRMED, orig, now=now)
+
+
+def _confirm_short_org(orig):
+    """登记「已确认的短机构名」（跨请求复用）。"""
+    _confirm_short_in(_CONFIRMED_ORGS, orig)
+
+
+def _short_org_confirmed(orig, now=None):
+    """该短机构名此前是否已被机构上下文确认过。"""
+    return _short_confirmed_in(_CONFIRMED_ORGS, orig, now=now)
+
+
+_ORG_CTX_HEAD = (
+    "甲方", "乙方", "丙方", "丁方", "单位", "机构", "企业", "公司", "客户",
+    "供应商", "合作方", "合作伙伴", "厂商", "服务商", "收款方", "付款方",
+    "收件单位", "寄件单位", "承运方", "委托方", "受托方", "签署方",
+    "所属", "就职", "任职", "入职", "汇入", "转入", "开户", "抬头",
+    "签署", "签订", "签约", "主体", "组织",
+)
+_ORG_CTX_TAIL = (
+    "公司", "集团", "有限公司", "股份", "分公司", "子公司", "办事处", "代表处",
+    "实验室", "研究院", "工作室", "总部", "法人", "旗下", "员工", "职员",
+    "账户", "账号", "发票", "税号", "抬头", "签约", "签署", "签订", "协议",
+    "合同", "承运", "汇款", "开户", "合作", "上市", "收购", "投资", "融资",
+)
+
+
+def _has_org_context(text, start, end):
+    """短中文机构名（无后缀）在前后局部窗口内是否具有明确的机构语境。"""
+    if not isinstance(text, str) or start < 0 or end > len(text) or end <= start:
+        return False
+    head = text[max(0, start - 10):start]
+    tail = text[end:min(len(text), end + 10)]
+    return any(w in head for w in _ORG_CTX_HEAD) or any(w in tail for w in _ORG_CTX_TAIL)
+
+
+def _org_without_support(text, start, end, frag, label):
+    """短中文 ORG（2~3 字且无机构后缀）保留判据：缺机构语境 → True（判为误报，不遮）。"""
+    try:
+        if label != "ORG" or not frag:
+            return False
+        if frag in CUSTOM_WORDS:
+            return False
+        import ner_engine
+        if ner_engine.has_org_shape(frag):
+            return False
+        if not _is_short_han_name(frag):
+            return False
+        return not _has_org_context(text, start, end)
     except Exception:
         return False
 
@@ -7456,9 +7527,10 @@ def _mask_text(text, sid):
     # 姓名误报降噪的计数（本叶子）：形态/上下文两道路径都记在这里，
     # 循环外统一上报，不在热路径上反复调。
     _short_name_skips = [0]
+    _short_org_skips = [0]
 
     def _plan_entity(s0, e0, lbl):
-        """实体区间 → planned 条目（None = 跳过）。收窄边界、NAME 复核、登记映射。"""
+        """实体区间 → planned 条目（None = 跳过）。收窄边界、NAME/短 ORG 复核、登记映射。"""
         raw_frag = text[s0:e0]
         frag = raw_frag.strip()
         if len(frag) < 2:
@@ -7480,6 +7552,12 @@ def _mask_text(text, sid):
                 and _name_without_support(text, a, b, frag, lbl)):
             _short_name_skips[0] += 1
             return None
+        _short_org = lbl == "ORG" and _is_short_han_name(frag)
+        if (frag not in fwd
+                and not (_short_org and _short_org_confirmed(frag))
+                and _org_without_support(text, a, b, frag, lbl)):
+            _short_org_skips[0] += 1
+            return None
         # 记账口径说明（易错，必须保留）：_hit() 必须传伤疤坐标系的残片 frag，
         # 绝不能传原文实体。因为 restore() 会把占位符换回 fwd[TOKEN]，
         # 出网文本在该位置只剩残片，注册成完整原文会导致还原时把占位符覆盖的部分重复吐出。
@@ -7488,6 +7566,8 @@ def _mask_text(text, sid):
             # 过了启发式 = 这次是「强上下文确认」（短汉名只有这一条出路），记下来，
             # 其后任何一轮出现都不再被当陌生词跳过。
             _confirm_short_name(frag)
+        elif _short_org:
+            _confirm_short_org(frag)
         token = fwd.get(frag)
         if not token:
             return None
@@ -7602,6 +7682,15 @@ def _mask_text(text, sid):
                 )
             except Exception:
                 pass
+        if _short_org_skips[0]:
+            try:
+                import ner_engine as _ne_org
+                _ne_org.record_skip(
+                    "short_org_no_context",
+                    "短机构词形态或上下文不成立，按误报跳过 %d 处" % _short_org_skips[0],
+                )
+            except Exception:
+                pass
 
     # last_hits / new_orig 累积而非覆盖：mask() 被 _mask_tree 对每个字符串叶子
     # 各调一次，覆盖会让 count 只反映最后一个叶子的命中（曾导致 MASK 行
@@ -7622,7 +7711,7 @@ def _mask_text(text, sid):
             _leaf_cache_store(
                 _lc_src, text,
                 [(t, l, d) for t, (l, d) in hit_tokens.items()],
-                dependent=bool(hit_orig - new_orig) or bool(_short_name_skips[0]),
+                dependent=bool(hit_orig - new_orig) or bool(_short_name_skips[0]) or bool(_short_org_skips[0]),
                 owner_sid=sid)
     return text
 

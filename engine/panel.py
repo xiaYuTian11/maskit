@@ -832,6 +832,8 @@ proc = {"p": None}
 _subscription_lock = threading.RLock()
 _subscription_sync_lock = threading.Lock()
 _subscription_sync_job = {"cfg": None, "running": False}
+_subscription_sync_idle = threading.Event()
+_subscription_sync_idle.set()
 _subscription = {"p": None, "generation": 0, "signature": None,
                  "port": SUBSCRIPTION_PORT, "standby": None,
                  "last_error": "", "restarts": 0}
@@ -4215,19 +4217,38 @@ def _schedule_subscription_sync(cfg):
         if _subscription_sync_job["running"]:
             return
         _subscription_sync_job["running"] = True
+        _subscription_sync_idle.clear()
 
     def run():
-        while True:
+        try:
+            while True:
+                with _subscription_sync_lock:
+                    current, _subscription_sync_job["cfg"] = _subscription_sync_job["cfg"], None
+                    if current is None:
+                        _subscription_sync_job["running"] = False
+                        _subscription_sync_idle.set()
+                        return
+                try:
+                    _sync_subscription_proxy(current)
+                except Exception as exc:
+                    _emit_log(f"[panel] 订阅配置同步失败: {_safe_public_text(exc, 180)}")
+        except BaseException:
             with _subscription_sync_lock:
-                current, _subscription_sync_job["cfg"] = _subscription_sync_job["cfg"], None
-                if current is None:
-                    _subscription_sync_job["running"] = False
-                    return
-            try:
-                _sync_subscription_proxy(current)
-            except Exception as exc:
-                _emit_log(f"[panel] 订阅配置同步失败: {_safe_public_text(exc, 180)}")
-    threading.Thread(target=run, daemon=True).start()
+                _subscription_sync_job["running"] = False
+                _subscription_sync_idle.set()
+            raise
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:
+        with _subscription_sync_lock:
+            _subscription_sync_job["running"] = False
+            _subscription_sync_idle.set()
+        raise
+
+
+def _wait_subscription_sync(timeout=15.0):
+    """Wait briefly for any queued subscription proxy sync to settle."""
+    return _subscription_sync_idle.wait(timeout=max(0.0, float(timeout)))
 
 
 def start_proxy(include_subscription=True):
@@ -11003,10 +11024,54 @@ def api_restore():
     return jsonify(result)
 
 
+def _parse_pem_cert(path: Path):
+    """若文件是合法 X.509 PEM 证书则返回证书对象，否则返回 None。"""
+    try:
+        raw = path.read_bytes()
+    except Exception:
+        return None
+    try:
+        from cryptography import x509
+        return x509.load_pem_x509_certificate(raw)
+    except Exception:
+        return None
+
+
 def _ensure_ca_cert():
-    """确保 mitmproxy CA 证书存在（缺失时起短命 sidecar 生成，复用打包态入口）。"""
+    """确保 mitmproxy CA 证书存在且未被损坏/失步（缺失时起短命 sidecar 生成）。"""
+    sibling_pem = CA_CERT.with_suffix(".pem")
     if CA_CERT.exists():
-        return True, ""
+        # 若同目录存在真实 mitmproxy-ca-cert.pem，而 .cer 损坏或序列号失步（如被误覆盖），自动自愈
+        if sibling_pem.is_file():
+            pem_cert = _parse_pem_cert(sibling_pem)
+            cer_cert = _parse_pem_cert(CA_CERT)
+            if pem_cert is not None and (cer_cert is None or pem_cert.serial_number != cer_cert.serial_number):
+                try:
+                    pem_text = sibling_pem.read_text(encoding="utf-8", errors="replace")
+                    _sub_atomic_write_text(CA_CERT, pem_text, encoding="utf-8", newline="")
+                    _emit_log("[panel] 检测到 CA 证书损坏或失步，已从 mitmproxy-ca-cert.pem 自动修复")
+                except Exception as exc:
+                    return False, f"修复 CA 证书失败: {_safe_public_text(exc, 240)}"
+                return True, ""
+        else:
+            try:
+                if (b"FAKE" + b"CA") in CA_CERT.read_bytes():
+                    CA_CERT.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if CA_CERT.exists():
+            return True, ""
+    elif sibling_pem.is_file() and _parse_pem_cert(sibling_pem) is not None:
+        try:
+            _sub_atomic_write_text(
+                CA_CERT,
+                sibling_pem.read_text(encoding="utf-8", errors="replace"),
+                encoding="utf-8",
+                newline="",
+            )
+            return True, ""
+        except Exception:
+            pass
     sidecar = None
     try:
         sidecar = _spawn_mitmdump_sidecar(
@@ -11189,6 +11254,17 @@ _SUBSCRIPTION_CLI_SPECS = {
         "cmd_name": "agy.cmd",
         "win_candidates": lambda local_app: [Path(local_app) / "agy" / "bin" / "agy.exe"],
         "win_exe_names": ("agy.exe", "agy"),
+        "posix_candidates": lambda home: [
+            home / ".agy" / "bin" / "agy",
+            home / ".local" / "bin" / "agy",
+            home / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+        ],
+        "darwin_candidates": lambda home: [
+            Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+            home / "Applications" / "Antigravity.app" / "Contents" / "Resources" / "app" / "bin" / "agy",
+        ],
         "posix_exe_names": ("agy",),
     },
 }
@@ -11222,6 +11298,14 @@ def _find_real_cli_binary(cli, skip_dirs=()):
             candidates.extend(win_fn(local_app))
         exe_names = spec.get("win_exe_names") or (f"{cli}.exe", cli)
     else:
+        home = Path.home()
+        if sys.platform == "darwin":
+            darwin_fn = spec.get("darwin_candidates")
+            if callable(darwin_fn):
+                candidates.extend(darwin_fn(home))
+        posix_fn = spec.get("posix_candidates")
+        if callable(posix_fn):
+            candidates.extend(posix_fn(home))
         exe_names = spec.get("posix_exe_names") or (cli,)
     for entry in (os.environ.get("PATH") or "").split(os.pathsep):
         entry = entry.strip()
@@ -11691,6 +11775,8 @@ def api_subscription_toggle():
         cfg, ports_before, sub_sig_before, stop_mode_before, allow_before,
         pause_reason="官方订阅一键切换",
     )
+    if not REMOTE_MODE:
+        _wait_subscription_sync(timeout=min(_START_READY_TIMEOUT, 15.0))
     _emit_log(
         f"[panel] 官方订阅一键{'启用' if enabled else '停用'}: profile={profile_id} "
         f"sub_enabled={bool(cfg['subscription_proxy'].get('enabled'))} wrapper={wrapper_state}"

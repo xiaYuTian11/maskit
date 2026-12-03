@@ -551,7 +551,7 @@ if ($ReleaseOnly) {
     $manifestName = if ($newVer.Contains("-")) { "beta.json" } else { "latest.json" }
     $manifestPath = Join-Path (Split-Path -Parent $bundle) $manifestName
     if (-not $unsignedBuild -and (Test-Path $sig)) {
-        & $py313 scripts\generate-latest-json.py (Split-Path -Parent $bundle) --tag "v$newVer" --manifest $manifestName
+        & $py313 scripts/generate-latest-json.py (Split-Path -Parent $bundle) --tag "v$newVer" --manifest $manifestName
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $manifestPath)) {
             Restore-Version; Write-Error "更新清单生成失败: $manifestPath"; exit 1
         }

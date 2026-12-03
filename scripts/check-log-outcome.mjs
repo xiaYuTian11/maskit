@@ -241,6 +241,31 @@ t('折叠：MASK + ERR 合成一行，结论为失败', () => {
   assert.equal(deriveOutcome(rows[0], NOW), 'failed')
 })
 
+t('折叠：MASK + RESTORE/ERR 5xx 保留终态 block_source，避免误显示来源未知', () => {
+  const restRows = mergeMaskRestore(
+    [
+      ev({ seq: 1, sid: 's500', count: 2 }),
+      ev({ seq: 2, sid: 's500', type: 'RESTORE', http_status: 500, block_source: 'upstream' }),
+    ],
+    { nowSec: NOW },
+  )
+  assert.equal(restRows.length, 1)
+  assert.equal(restRows[0].http_status, 500)
+  assert.equal(restRows[0].block_source, 'upstream')
+  assert.equal(deriveOutcome(restRows[0], NOW), 'failed')
+
+  const errRows = mergeMaskRestore(
+    [
+      ev({ seq: 3, sid: 's503', count: 1 }),
+      ev({ seq: 4, sid: 's503', type: 'ERR', http_status: 503, block_source: 'engine' }),
+    ],
+    { nowSec: NOW },
+  )
+  assert.equal(errRows.length, 1)
+  assert.equal(errRows[0].block_source, 'engine')
+  assert.equal(deriveOutcome(errRows[0], NOW), 'failed')
+})
+
 t('绝不吞日志：同 sid 的第三条同类事件独立成行', () => {
   const rows = mergeMaskRestore(
     [

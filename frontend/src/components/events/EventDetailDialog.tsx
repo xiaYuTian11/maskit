@@ -85,6 +85,7 @@ const NER_SKIP_LABELS: Record<string, string> = {
   zh_names_truncated: 'reason.zhNamesTruncated',
   // 2026-10-28：短中文姓名降噪（无角色词/称谓佐证 → 按误报跳过，不打码）。
   short_name_no_context: 'reason.shortNameNoContext',
+  short_org_no_context: 'reason.shortOrgNoContext',
   request_too_large: 'reason.requestTooLarge',
   engine_busy: 'reason.engineBusy',
   engine_timeout: 'reason.engineTimeout',

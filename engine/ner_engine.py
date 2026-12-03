@@ -240,30 +240,26 @@ _LEADING_PUNCT_RX = re.compile(r"^[^A-Za-z0-9]")
 # 成人名（2026-10-28 真机：长度 12、全小写、单 `-` 的英文复合词被判 NAME，
 # 连续 35 轮打码 + 出口复检 flagged）。本判据只收**全小写**形态，与步骤 3 互补。
 _LOWER_COMPOUND_RX = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)+$")
-# 只在**不含汉字**的串上生效的「代码标点」：刻意不收 `- , ; ' "`，
-# 它们在自然文本/英文人名（`Jean-Luc`、`O'Brien`）里也常见，收了会误伤。
+# 双段首字母大写英文人名（`Jean-Luc` / `Anne-Marie`）：与技术连字符词（`UTF-8` / `X-Shield-Token`）区分。
+_CAPITALIZED_HYPHEN_NAME_RX = re.compile(r"^[A-Z][a-z]+-[A-Z][a-z]+$")
+# 代码标点：含 `-` 以外的技术符号，不收 `- , ; ' "`（避免误伤 `Jean-Luc` / `O'Brien`）。
 _CODE_PUNCT = "._$`()[]{}<>/\\:=+*&|!#%@^~"
 
 
 def _looks_like_code_identifier(text) -> bool:
-    """ASCII 代码标识符形态（`JSON.parse` / `FSPAGE_9105` / `user`）→ True。
+    """ASCII 代码标识符与非实体编号形态（`JSON.parse` / `5803` / `UTF-8`）→ True。
 
     判据顺序（先宽后窄，含汉字的直接放过）：
       1. 含汉字 → False（中文实体正是本引擎的职责，绝不插手）；
       2. 含空白 → 仅当**每个词都是人名形态**（首字母大写）→ False；
-         否则 True（`Paseo daemon` 这类进程名/产品名）。
-      3. 含代码标点 → True（`JSON.parse`、`obj.field`、`arr[i]`）；
-      4. 全小写复合词 → True（`hugging-face`）；
-      5. 以非字母数字起头 → True（`-function`）；
-      6. 纯 ASCII 标识符：全大写（常量）或首字母小写（变量）→ True；
-      7. 其余（首字母大写的纯字母词，如 `John`）→ False，交回模型判断。
-
-    第 2/5 条是 2026-11-03 补的（真机 275 条 `egress_verify` flagged 噪声的根因）：
-    旧实现「含空白 → 直接放行」（为保住 `John Smith`）把判据让渡给了空白本身，
-    于是 `Paseo daemon` 被 BERT 判成 NAME 并登记成敏感实体；`-` 又不在
-    `_CODE_PUNCT` 里（那是为 `Jean-Luc` 有意排除的），于是 `-function` 判成 ORG。
-    两者都不是敏感数据，却因 NER 只遮 span、出口复检是全文比对，每次请求都报
-    「脱敏后仍有原文」—— 日志被打黄，真泄漏反而被淹没。
+         否则 True（`Paseo daemon` 这类进程名/产品名）；
+      3. 不含任何英文字母（纯数字/日期/版本号/端口等）→ True；
+      4. 含 ASCII 数字的单个非汉字 token（`UTF-8` / `SHA-256` / `WebView2` / `GLM-5`）→ True；
+      5. 含 `-` 的连字符复合词：仅放行两段首字母大写人名（`Jean-Luc`），其余过滤；
+      6. 含代码标点 → True（`JSON.parse`、`obj.field`、`arr[i]`）；
+      7. 全小写复合词 / 首字符非字母数字 → True（`hugging-face`、`-function`）；
+      8. 纯 ASCII 标识符：全大写（常量）或首字母小写（变量）→ True；
+      9. 其余（首字母大写的纯字母词，如 `John`）→ False，交回模型判断。
     """
     t = str(text or "")
     if not t or _CJK_RX.search(t):
@@ -272,7 +268,15 @@ def _looks_like_code_identifier(text) -> bool:
         # 含空白：只有每个词都像人名（首字母大写）才放行。
         # 这一条必须比旧实现严格 —— 否则 `Paseo daemon`（第 2 词全小写）永远漏网。
         words = [w for w in t.split() if w]
+        if not words:
+            return True
         return not all(_PERSON_WORD_RX.match(w) for w in words)
+    if not any(("A" <= ch <= "Z" or "a" <= ch <= "z") for ch in t):
+        return True
+    if any("0" <= ch <= "9" for ch in t):
+        return True
+    if "-" in t and not _CAPITALIZED_HYPHEN_NAME_RX.match(t):
+        return True
     if _LOWER_COMPOUND_RX.match(t):
         return True
     if any(ch in _CODE_PUNCT for ch in t):
@@ -814,11 +818,85 @@ ORG_SUFFIXES = (
     "分公司", "支行", "分行", "有限责任公司", "有限公司", "公司", "集团",
     "委员会", "事务所", "局", "厅", "处", "部", "院", "所", "中心", "实验室"
 )
+# 机构形态完整标记：用于区分真实短机构简称（如「301医院」「中科院」「工信部」）与普通词。
+_ORG_SHAPE_SUFFIXES = ORG_SUFFIXES + (
+    "中学", "小学", "幼儿园", "政府", "法院", "检察院", "公安局", "派出所",
+    "仲裁委", "工作室", "基金会", "协会", "学会", "联盟", "基金", "控股",
+    "证券", "保险", "银行", "传媒", "科技", "信息", "软件", "物流", "快递",
+    "物业", "置业", "地产", "厂", "社", "馆", "站", "司", "行", "网", "台",
+    "报", "刊", "会", "办",
+)
+# 无机构后缀时绝不可能是机构名的语法虚字与技术/界面词尾。
+_NON_ORG_TAIL_CHARS = frozenset("端页栏框条项步层阶级类型值键码态器串块段片帧包流池锁槽的了着过吗呢吧啊")
+_NON_ORG_COMMON_WORDS = frozenset({
+    "前端", "后端", "网关", "代理", "配置", "日志", "引擎", "系统", "模块", "组件",
+    "接口", "协议", "框架", "工具", "脚本", "文件", "目录", "路径", "代码", "变量",
+    "函数", "方法", "参数", "返回", "异常", "错误", "状态", "结果", "数据", "模型",
+    "规则", "词表", "缓存", "进程", "线程", "端口", "域名", "证书", "密钥", "密码",
+    "账号", "用户", "权限", "角色", "请求", "响应", "流式", "脱敏", "还原", "审计",
+    "统计", "测试", "单测", "门禁", "构建", "打包", "发布", "安装", "启动", "重启",
+    "停止", "清理", "备份", "回滚", "迁移", "校验", "检测", "过滤", "拦截", "阻断",
+    "放行", "透传", "重构", "优化", "修复", "新增", "删除", "修改", "查询", "导出",
+    "导入", "上传", "下载", "预览", "弹窗", "按钮", "开关", "表单", "表格", "列表",
+    "卡片", "标签", "面板", "页面", "路由", "桌面", "本地", "本机", "云端", "上游",
+    "下游", "中转", "官方", "开源", "默认", "全局", "局部", "自动", "手动", "实时",
+    "异步", "同步", "并发", "超时", "重试", "降级", "熔断", "兜底", "兼容", "语义",
+    "正则", "全文", "整词", "前缀", "后缀", "边界", "区间", "坐标", "叶子", "节点",
+    "数组", "对象", "数字", "布尔", "空值", "未知", "其他", "结论", "事实", "推断",
+    "建议", "方案", "问题", "原因", "根因", "影响", "范围", "风险", "代价", "验证",
+    "实测", "文档", "注释", "环境", "窗口", "会话", "历史", "上下文", "自定义",
+    "中间件", "控制台", "浏览器", "命令行", "数据库", "工作台", "安装包", "版本号",
+    "占位符", "敏感词", "白名单", "黑名单", "环境变量", "正则表达式", "热重载",
+    "硬编码", "沙盒",
+})
 ADDR_SUFFIXES = (
     "路", "街", "大道", "巷", "弄", "里", "胡同", "桥", "段", "村", "镇", "乡",
     "区", "县", "市", "省", "大厦", "广场", "大楼", "中心", "园区",
     "花园", "小区", "城", "苑", "府", "公馆", "号", "栋", "幢", "层", "楼", "室", "单元", "座"
 )
+
+
+def has_org_shape(text: str) -> bool:
+    """机构名是否带明确组织/机构后缀。"""
+    s = (text or "").strip()
+    return bool(s) and s.endswith(_ORG_SHAPE_SUFFIXES)
+
+
+def _addr_noise(text: str) -> bool:
+    """非具体中文地址噪声（纯 ASCII 文本、无地址细节字的短数字串等）→ True。"""
+    s = (text or "").strip()
+    if not s or _CJK_RX.search(s) is None:
+        return True
+    if len(s) <= 4 and not any(c in s for c in _ADDR_DETAIL_CHARS):
+        if not s.endswith(ADDR_SUFFIXES) and not s.endswith(_ADMIN_SUFFIXES):
+            return True
+    return False
+
+
+def _org_noise(text: str) -> bool:
+    """明显非机构的通用技术词/虚词后缀噪声 → True。"""
+    s = (text or "").strip()
+    if not s or len(s) <= 1:
+        return True
+    if has_org_shape(s):
+        return False
+    if s in _NON_ORG_COMMON_WORDS:
+        return True
+    if len(s) <= 3 and s[-1] in _NON_ORG_TAIL_CHARS:
+        return True
+    return False
+
+
+def _is_false_positive_entity(etype: Optional[str], text: Optional[str]) -> bool:
+    """统一实体出口降噪：代码/纯数字标识 + ADDR/ORG 形态守卫。"""
+    if _looks_like_code_identifier(text):
+        return True
+    s = str(text or "")
+    if etype == "ADDR":
+        return _addr_noise(s)
+    if etype == "ORG":
+        return _org_noise(s)
+    return False
 
 
 def _missing_deps():
@@ -1159,7 +1237,7 @@ def extract_entities(text: str) -> List[Dict]:
     看到的代码。过滤只删实体、不改变任何已通过判据的实体。
     """
     return [e for e in _extract_entities_raw(text)
-            if not _looks_like_code_identifier(e.get("text"))]
+            if not _is_false_positive_entity(e.get("type"), e.get("text"))]
 
 
 def _extract_entities_raw(text: str) -> List[Dict]:

@@ -86,9 +86,18 @@ class NerCodeIdentifierFilterTests(unittest.TestCase):
         """收紧后英文人名仍要保留 —— 过滤只针对标识符形态，不针对真名。"""
         for s in ("John" + " " + "Smith",
                   "Mary" + " " + "Jane" + " " + "Wat" + "son",
-                  "Mc" + "Donald"):
+                  "Mc" + "Donald",
+                  "Anne" + "-" + "Marie"):
             with self.subTest(s=s):
                 self.assertFalse(ner_engine._looks_like_code_identifier(s), s)
+
+    def test_pure_digits_and_tech_tokens_are_filtered(self):
+        """纯数字/日期/端口、含数字标识与技术连字符复合词必须过滤。"""
+        for s in ("5803", "2026", "2026-12-03", "127.0.0.1", "1,230",
+                  "UTF-8", "SHA-256", "GLM-5", "Base64", "WebView2",
+                  "Win11", "X-Shield-Token", "API-Key"):
+            with self.subTest(s=s):
+                self.assertTrue(ner_engine._looks_like_code_identifier(s), s)
 
 
 class ShortNameContextTests(unittest.TestCase):
@@ -381,6 +390,101 @@ class NameGateIntegrationTests(unittest.TestCase):
         """`客户陈建国反馈…`：角色词是强证据，必须照旧遮。"""
         out = self._mask("namegate-role", "客户陈建国反馈说订单有问题")
         self.assertNotIn("陈建国", out, "真实姓名漏遮：%r" % out)
+
+
+class EntityShapeAndOrgGateTests(unittest.TestCase):
+    """ADDR/ORG 形态守卫与短中文 ORG 上下文门槛。"""
+
+    _KEYS = ("CUSTOM_WORDS", "BUILTIN_RULES", "SENSITIVE_DISABLED",
+             "SENSITIVE_WORD_DISABLED", "SENSITIVE_WORD_WHOLE",
+             "UPSTREAMS", "TARGET_DOMAINS", "API_PATHS",
+             "CAPTURE_MODE", "FAIL_CLOSED", "_DATA_ROOT")
+
+    def setUp(self):
+        self._saved = {k: getattr(tr, k) for k in self._KEYS}
+        self._mtime = tr._cfg_mtime[0]
+        self._dir = tempfile.mkdtemp(prefix="maskit-orggate-")
+        cfg = {"sensitive": {}, "builtin_rules": {}, "ner_enabled": True,
+               "target_domains": ["api.example.com"],
+               "api_paths": ["/v1/messages"]}
+        with open(os.path.join(self._dir, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False)
+        tr._DATA_ROOT = Path(self._dir)
+        tr._cfg_mtime[0] = None
+        tr._maybe_reload(force=True)
+        tr.BUILTIN_RULES = {k: False for k in tr.DEFAULT_BUILTIN_RULES}
+        tr._CUSTOM_WORD_RX_CACHE.clear()
+        tr._known_reset_for_tests()
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(tr, k, v)
+        tr._cfg_mtime[0] = self._mtime
+        shutil.rmtree(self._dir, ignore_errors=True)
+        tr._known_reset_for_tests()
+
+    def test_addr_shape_filters_non_address_and_keeps_real_addr(self):
+        raw = [
+            {"type": "ADDR", "start": 0, "end": 7, "text": "Main St"},
+            {"type": "ADDR", "start": 8, "end": 10, "text": "2年"},
+            {"type": "ADDR", "start": 11, "end": 14, "text": "第3步"},
+            {"type": "ADDR", "start": 15, "end": 28, "text": "北京市海淀区知春路甲48号"},
+            {"type": "ADDR", "start": 29, "end": 31, "text": "3栋"},
+            {"type": "ADDR", "start": 32, "end": 37, "text": "海淀中关村"},
+        ]
+        with mock.patch.object(ner_engine, "_extract_entities_raw", return_value=raw):
+            got = [e["text"] for e in ner_engine.extract_entities("占位文本")]
+        self.assertEqual(got, ["北京市海淀区知春路甲48号", "3栋", "海淀中关村"])
+
+    def test_org_shape_filters_tech_noise_and_keeps_org_suffix(self):
+        raw = [
+            {"type": "ORG", "start": 0, "end": 2, "text": "前端"},
+            {"type": "ORG", "start": 3, "end": 6, "text": "客户端"},
+            {"type": "ORG", "start": 7, "end": 10, "text": "日志页"},
+            {"type": "ORG", "start": 11, "end": 15, "text": "环境变量"},
+            {"type": "ORG", "start": 16, "end": 21, "text": "301医院"},
+            {"type": "ORG", "start": 22, "end": 26, "text": "招商银行"},
+            {"type": "ORG", "start": 27, "end": 30, "text": "中科院"},
+        ]
+        with mock.patch.object(ner_engine, "_extract_entities_raw", return_value=raw):
+            got = [e["text"] for e in ner_engine.extract_entities("占位文本")]
+        self.assertEqual(got, ["301医院", "招商银行", "中科院"])
+
+    def test_short_org_context_and_cross_request_confirmation(self):
+        import inspection as ins
+        brand = "甲" + "乙"
+        noise = "丙" + "丁"
+        bare_text = "又提到了" + brand + "这个词"
+        ctx_text = "甲方：" + brand + "，签署合作协议"
+        noise_text = "讨论" + noise + "的流程"
+
+        def _fake_extract(t):
+            out = []
+            for cand in (brand, noise):
+                i = t.find(cand)
+                if i >= 0:
+                    out.append({"type": "ORG", "start": i, "end": i + len(cand), "text": cand})
+            return out
+
+        with mock.patch.object(ner_engine, "is_ner_available", lambda: True), \
+                mock.patch.object(ner_engine, "extract_entities", _fake_extract):
+            tr._new_session("org-0")
+            self.assertEqual(tr.mask(bare_text, "org-0"), bare_text)
+            tr._new_session("org-1")
+            masked_ctx = tr.mask(ctx_text, "org-1")
+            self.assertNotIn(brand, masked_ctx)
+            tr._new_session("org-2")
+            self.assertNotIn(brand, tr.mask(bare_text, "org-2"))
+            tr._new_session("org-3")
+            self.assertEqual(tr.mask(noise_text, "org-3"), noise_text)
+        self.assertEqual(ins.completeness_of({"short_org_no_context": 1}), ins.COMPLETE)
+        self.assertFalse(ins.has_blocking_reason({"short_org_no_context": 1}))
+
+    def test_short_org_custom_word_never_dropped(self):
+        text = "这里提到测试词组"
+        s = text.index("测试词")
+        tr.CUSTOM_WORDS["测试词"] = "ORG"
+        self.assertFalse(tr._org_without_support(text, s, s + 3, "测试词", "ORG"))
 
 
 if __name__ == "__main__":
