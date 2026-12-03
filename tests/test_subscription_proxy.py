@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -481,6 +481,7 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         # 出口不可达：订阅通道失败，但主进程 / 主出口都不受影响
         main_p = panel.proc["p"]
         with mock.patch.object(panel, "_stop_sidecar_process", lambda p: None), \
+             mock.patch.object(panel, "_listening_port_pids", return_value={}), \
              mock.patch.object(panel, "_reader", lambda *a, **k: None), \
              mock.patch.object(panel, "_resolve_subscription_egress",
                                return_value=("", "custom", False)), \
@@ -1533,6 +1534,16 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
             syntax = subprocess.run([bash_exe, "-n", "-c", sh_text], capture_output=True, text=True, timeout=20)
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+        # 非 Windows 平台传入 PurePosixPath/PosixPath 时，shlex.quote 同样必须接收字符串
+        posix_real = PurePosixPath(f"/tmp/bin dir 'q' $({marker})/agy")
+        posix_ca = PurePosixPath("/tmp/ca dir/combined-ca.pem")
+        with mock.patch.object(panel.sys, "platform", "linux"):
+            posix_specs = panel._wrapper_file_specs(Path(tempfile.gettempdir()) / "out", posix_real, posix_ca)
+        self.assertEqual(len(posix_specs), 1)
+        posix_sh = next(iter(posix_specs.values()))
+        self.assertIn(f"export SSL_CERT_FILE={shlex.quote(str(posix_ca))}", posix_sh)
+        self.assertIn(f"AGY_REAL={shlex.quote(str(posix_real))}", posix_sh)
+
     def test_onboarding_verification_accepts_enabled_subscription_profile(self):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
@@ -1786,6 +1797,19 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             sock_cls.return_value.__enter__.return_value.connect_ex.return_value = 111
             self.assertEqual(panel._listening_port_pids({5802}), {5802: {9}})
             self.assertEqual(panel._listening_port_pids({18701, 5802}), {18701: {9}, 5802: {9}})
+
+        # procfs 可读但目标端口未监听时，直接返回空，不额外拉起 lsof/ss 子进程
+        fake_proc_net = Path(tempfile.mkdtemp(prefix="maskit-proc-net-"))
+        self.addCleanup(lambda: shutil.rmtree(fake_proc_net, ignore_errors=True))
+        (fake_proc_net / "tcp").write_text("  sl  local_address rem_address   st\n", encoding="ascii")
+        real_path = panel.Path
+
+        def _fake_path(p):
+            return fake_proc_net if str(p) == "/proc/net" else real_path(p)
+
+        with mock.patch.object(panel, "Path", side_effect=_fake_path), \
+             mock.patch.object(panel, "_run_console", side_effect=AssertionError("must not run lsof/ss")):
+            self.assertEqual(panel._posix_listening_port_pids({5803}), {})
 
     def test_connect_ssrf_ipv6_upstream_stop_race_and_http_validation(self):
         _isolate_panel_and_db(self)

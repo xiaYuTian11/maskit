@@ -3101,11 +3101,13 @@ def _posix_listening_port_pids(wanted):
     found = {}
     socket_inodes = {}
     proc_net = Path("/proc/net")
+    read_proc_net = False
     if proc_net.is_dir():
         for name in ("tcp", "tcp6"):
             path = proc_net / name
             try:
                 rows = path.read_text(encoding="ascii", errors="ignore").splitlines()
+                read_proc_net = True
             except Exception:
                 continue
             for row in rows[1:]:
@@ -3148,6 +3150,7 @@ def _posix_listening_port_pids(wanted):
                             found.setdefault(port, set()).add(int(proc_dir.name))
                 except (FileNotFoundError, PermissionError, NotADirectoryError, OSError):
                     continue
+        if read_proc_net:
             return found
 
     # macOS and stripped-down containers: use available userland tools, always argv-list
@@ -11397,8 +11400,9 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     cmd_name = spec["cmd_name"]
     proxy_url = f"http://127.0.0.1:{_subscription_port()}"
     ca_win = str(combined_ca_path)
+    real_str = str(real_bin)
     ca_bash = _win_forward_path(ca_win) if sys.platform == "win32" else ca_win
-    real_bash = _win_forward_path(real_bin) if sys.platform == "win32" else real_bin
+    real_bash = _win_forward_path(real_str) if sys.platform == "win32" else real_str
     cmd_lines = [
         "@echo off",
         "setlocal",
