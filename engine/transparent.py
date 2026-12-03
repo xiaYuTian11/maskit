@@ -844,36 +844,25 @@ RULES = [
     # 中文关键词不需要英文那种 (?<![A-Za-z0-9_.]) 边界：汉字本就不在该字符类里。
     # 值的字符类不含汉字，所以「密码：请联系管理员」这类正常中文句子不会误报。
     #
-    # ── 键名前缀/后缀通配（2026-10-25，真机事件库复盘驱动）──────────────
+    # ── 键名后缀通配（2026-10-25，真机事件库复盘驱动）──────────────────
     # 旧写法的关键词两侧是硬边界 `(?<![A-Za-z0-9_.])` / `(?![A-Za-z0-9_.])`，
-    # 于是只认**裸关键词**（`password=`）。而真实泄漏面几乎全是带前缀的：
+    # 于是只认**裸关键词**（`password=`）。而真实泄漏面几乎全是带前缀或点号的：
     # `DB_PASSWORD=` / `MYSQL_ROOT_PASSWORD=` / `OPENAI_API_KEY=` / `db.password=`。
-    # 实测这些**全部原文上行**，而用户界面显示 SECRET 规则是开启的 ——
-    # 「看起来开了、其实大半不工作」比关着更危险。
     #
-    # 现在改成：标识符串的**起点**要求边界（`(?<![A-Za-z0-9_.-])`），串内允许
-    # 前缀/后缀通配（各自 ≤64 字符）。为什么起点要边界：不要求的话每个字符位置
-    # 都会起一次尝试，长标识符串上是 O(n²)；要求之后每个标识符串只从起点试一次，
-    # 前后缀上限 64 又把回溯钉死在常数级（`test_regressions.py` 的对抗串用例锁这条）。
-    # 为什么 64：真实键名（含 `MONGO_INITDB_ROOT_` 这类长前缀）都远短于此，
-    # 而它同时是回溯上界。
-    #
-    # 通配会扩大匹配面，误报靠 `_secret_value_ok()` 在**值语义**上收窄：
-    # 计数词（`max_tokens=4096`）、代码标识符（`secretName: Uint8Array`）一律放行。
-    # 这与 magpie `internal/redact/redact.go:147` 的取舍同源：键名宽、值窄。
+    # 现在改为：直接从关键词起头，仅允许在关键词**之后**追加后缀 `[A-Za-z0-9_.-]{0,64}`；
+    # 关键词之前**故意既不加前缀通配，也不加 `(?<![A-Za-z0-9_])` lookbehind**：
+    #   - 若加 lookbehind，`DB_PASSWORD` / `GITHUB_TOKEN` / `db.password` 因关键词前紧挨
+    #     `_` 或 `.` 会全部漏掉；不加则天然从 `PASSWORD` / `TOKEN` / `password` 起步命中；
+    #   - 若加前缀通配 `[A-Za-z0-9_.-]{0,64}`，1MB 中文文本耗时实测从 34ms 涨到 90ms
+    #     （脱敏总耗时从 63ms/MB 涨到 95ms/MB），且容易引发回溯退化。
+    # 代价是命中窗口 `m.group(0)` 不包含关键词前的那段前缀（如 `max_tokens` 只传进
+    # `tokens=`），JSON 数值字段如 `max_tokens` 由 `_MASK_SKIP_NUMERIC_KEYS` 在结构层豁免；
+    # 含后缀或独立计数字段由 `_secret_value_ok()` 在值语义上收窄（只放行纯数字计数词、
+    # 代码标识符，如 `tokens_remaining=100000` / `secretName: Uint8Array`）。
+    # 后缀上限 64 将回溯钉死在常数级（`test_regressions.py` 对抗串用例锁定）。
     (re.compile(
         r"(?i)(?:(?:password|passwd|pwd|secret|token|api[_-]?key"
         r"|access[_-]?key|private[_-]?key)"
-        # 后缀通配：`DB_PASSWORD` / `OPENAI_API_KEY` / `db.password` 里的关键词
-        # 后面可能还有东西（`_ROOT_` / `.`）。**只通配后缀，不通配前缀**——
-        # 前缀由 `(?<![A-Za-z0-9_])` 保证「关键词不能从更长的标识符中间开始」，
-        # 而后缀通配足以覆盖所有真实写法（实测 `DB_PASSWORD` / `MYSQL_ROOT_PASSWORD`
-        # / `OPENAI_API_KEY` / `db.password` 全部命中）。
-        #
-        # 为什么不能通配前缀（2026-10-25 实测）：`[A-Za-z0-9_.-]{0,64}` 放在关键词
-        # 之前会让正则从**每个字符位置**起一次尝试，1MB 中文文本从 34ms 涨到 90ms
-        # （脱敏总耗时从 63ms/MB 涨到 95ms/MB）。而功能上它**一点没多覆盖**——
-        # 因为关键词总是后缀通配的起点，前缀通配只是让正则多做无用回溯。
         r"[A-Za-z0-9_.-]{0,64}"
         # 中文关键词作为同一条规则的第二分支：拆成两条会多一次全文扫描
         # （实测 1MB 文本上每条 ~54ms，合并后只付一次）。
@@ -883,8 +872,8 @@ RULES = [
         r"([A-Za-z0-9!@#$%^&*_~+=-]{6,64})(?![A-Za-z0-9!@#$%^&*_~+=-])"
     ), "SECRET", 1),
 
-    # 连接串密码：scheme://user:pass@host 形态，只脱密码组（第2组），
-    # 保留 scheme/user/host——模型仍能理解这是连接串（审计规则专项 P0）。
+    # 连接串密码：scheme://user:pass@host 与无用户名 scheme://:pass@host（如 Redis / PAT）形态，
+    # 只脱密码组（第 1 捕获组），保留 scheme/user/host——模型仍能理解这是连接串（审计规则专项 P0）。
     # EMAIL 规则的注释里曾提到 postgres://user:secret123@db.internal 被误当邮箱，
     # 修了误报但没补漏检。
     # scheme 段必须封顶 {0,63}：`[a-z0-9+.-]*` 无上限时，在「大量词起始位置 +
@@ -893,7 +882,7 @@ RULES = [
     # 真实 scheme 最长不到 40 字符，封顶不损失任何匹配。
     # 注意：`_smoke_data/_rxstress.py` 对这个模式是**假阴性**（它的对抗串
     # `"x://" + "a"*n + ":"` 只有 2 个 \b 起点，形不成乘积），语料已补齐。
-    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,63}://[^\s:@/]+:([^\s@/]{4,})@"), "CONNSTR", 1),
+    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]{0,63}://[^\s:@/]*:([^\s@/]{4,})@"), "CONNSTR", 1),
     # 手机号：连续 11 位，或 138-1234-5678 / 138 1234 5678（分隔符仅 - 或空白）；
     # +86 前缀整体脱敏（曾只脱 138... 部分，国家码原文残留）。
     # 加号可省（8613812345678 是国内表单/短信网关最常见写法）：国家码后紧跟
@@ -992,7 +981,7 @@ RULES = [
     #      首组 3-6 位。真卡分组是 4-4-4-4 / 4-6-5 / 4-4-4-4-3 / 4-4-4-1，
     #      没有哪种会出现 9 位一组——误报样本正是栽在这。
     # 位数由 _card_ok 显式校验（组数可变，正则不再隐式保证 13-19 位）。
-    (re.compile(ID_BOUND_L + r"(?:[3-6]\d{12,18}|[3-6]\d{2,5}(?:([ -])\d{1,6}){1,4})" + ID_BOUND_R), "CARD", 0),
+    (re.compile(r"(?<![A-Za-z0-9.])(?:[3-6]\d{12,18}|[3-6]\d{2,5}(?:([ -])\d{1,6}){1,4})" + ID_BOUND_R + r"(?!\.\d)"), "CARD", 0),
     # IBAN：2 字母 + 2 数字 + ≥11 位字母数字，需过 mod-97（欧洲银行账号，中文场景少见，校验严格防误伤）
     (re.compile(ID_BOUND_L + r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}" + ID_BOUND_R), "IBAN", 0),
     # 统一社会信用代码（审计规则专项 P2）：18 位，[0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}
@@ -2108,9 +2097,15 @@ _COUNTER_WORD_PREFIXES = frozenset({
     # OpenAI / Anthropic usage 字段
     "max", "min", "total", "prompt", "completion", "input", "output",
     "cache_read", "cache_creation", "reasoning", "cached", "audio",
-    # 计数 / 速率 / 配额类指标名
+    # 计数 / 速率 / 配额类指标名（仅当值为纯数字时豁免）
     "count", "num", "rate", "per_second", "per_minute", "budget", "limit",
-    "usage", "remain", "remaining", "available", "used", "size", "len",
+    "usage",
+})
+# 状态形容词仅限复数 `tokens` 且值为纯数字（如 `tokens_used=100000` /
+# `tokens_remaining=100000`）；单数 `token_used=abc123` / `token_remaining=tok999`
+# / `token_available=xyz789` 属凭据，不得豁免。
+_PLURAL_TOKEN_COUNTER_PREFIXES = frozenset({
+    "used", "remain", "remaining", "available",
 })
 # 形如标识符串（可带点路径）：`secretName` / `toBase64Url` / `a.b.c`
 _IDENTIFIER_LIKE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -2223,17 +2218,23 @@ def _secret_value_ok(value: str, key_name: str = "") -> bool:
         v = str(value or "")
         if not v:
             return False
-        # ① 计数词：键名去掉分隔符后以计数词开头/结尾（`max_tokens` / `tokens_max`）
-        name = re.sub(r"[^A-Za-z0-9_]+", "_", str(key_name or "")).strip("_").lower()
-        # 去掉 token/tokens 后剩下的词，看它是不是计数前缀（max_ / total_ / count_…）
-        for core in ("tokens", "token"):
-            if core in name:
-                rest = name.replace(core, "").strip("_")
-                if not rest:
-                    break  # 光秃秃的 token= 是真凭据名，不豁免
-                parts = [p for p in rest.split("_") if p]
-                if any(p in _COUNTER_WORD_PREFIXES for p in parts):
-                    return False
+        # ① 计数词：键名去掉分隔符后以计数词开头/结尾（`max_tokens` / `tokens_max`），
+        #    且**值必须是纯数字**（`token_used=abc123` / `token_budget=abc123` 等字母/符号值
+        #    属于真实凭据，绝不能当计数词放行）；`used`/`remaining`/`available` 仅放行复数 `tokens`。
+        if v.isdigit():
+            name = re.sub(r"[^A-Za-z0-9_]+", "_", str(key_name or "")).strip("_").lower()
+            for core in ("tokens", "token"):
+                if core in name:
+                    rest = name.replace(core, "").strip("_")
+                    if not rest:
+                        break  # 光秃秃的 token= 是真凭据名，不豁免
+                    parts = [p for p in rest.split("_") if p]
+                    allowed = _COUNTER_WORD_PREFIXES if core == "token" else (
+                        _COUNTER_WORD_PREFIXES | _PLURAL_TOKEN_COUNTER_PREFIXES
+                    )
+                    if rest in allowed or any(p in allowed for p in parts):
+                        return False
+                    break
         # ② 代码标识符：值无数字无特殊符号，且形如标识符/成员访问
         if not any(ch.isdigit() for ch in v) and _IDENTIFIER_LIKE.match(v):
             # 再排除「明显的协议前缀」（process.env.X / os.environ.X）
@@ -8716,7 +8717,7 @@ def _restore_tree(obj, sid, key=None, depth=0, parent=None, path=(), role=None):
 # **dict 值的键请用 _MASK_SKIP_SUBTREE_KEYS。**
 _MASK_SKIP_SCALAR_KEYS = {
     "model", "object", "finish_reason", "stop_reason",
-    "citations", "detail", "encoding_format", "media_type",
+    "citations", "detail", "encoding_format", "media_type", "mime_type", "mimeType",
 }
 # 值恒为「协议元数据对象」的键：整棵子树跳过（判定点在 dict 分支开头）。
 # 收录门槛很窄——只收结构固定、绝无业务载荷的键，因为整棵跳过 = 放弃该子树里
@@ -8753,12 +8754,15 @@ _MASK_PROTOCOL_ID_PARENTS = {
 # 拿它当判据会把普通内容块里的 `data`（如 `redacted_thinking.data`）一并豁免，
 # 那是一条实打实的漏检路径（`tests/test_protocol_state.py` 锁死）。
 _MASK_MEDIA_PARENTS = {
-    "image_url", "inline_data", "thumbnail", "input_image", "source", "file",
-    "audio", "image", "video", "document",
+    "image_url", "imageUrl", "inline_data", "inlineData", "file_data", "fileData",
+    "thumbnail", "input_image", "inputImage", "input_audio", "inputAudio",
+    "source", "file", "audio", "image", "video", "document",
 }
 _MASK_PROTOCOL_PARENTS = {
     "function", "functions", "function_call", "functionCall", "functionResponse", "tool_use", "tools", "tool",
-    "image_url", "inline_data", "thumbnail", "input_image", "source", "file",
+    "image_url", "imageUrl", "inline_data", "inlineData", "file_data", "fileData",
+    "thumbnail", "input_image", "inputImage", "input_audio", "inputAudio",
+    "source", "file",
     # content 也是工具块（`tool_use` / `functionCall`）的父键：Anthropic 的
     # `messages[].content[].name` 与 Gemini 的 `parts[].name` 都挂在这里。
     # 缺了它，定义侧 `tools[].name` 豁免而调用侧被改 → 上游工具名校验必然失败
@@ -8774,15 +8778,21 @@ _MASK_PROTOCOL_PARENTS = {
     # 由 `_scope_of_path` 按「数组信封 vs 参数对象」区分（见该函数注释）。
     "input",
 }
-_MASK_SKIP_KEYS = {"id", "tool_call_id", "tool_use_id", "name", "url", "data", "b64_json", "namespace"}
+_MEDIA_LEAF_KEYS = frozenset({
+    "url", "data", "b64_json", "b64Json", "image_url", "imageUrl", "file_uri", "fileUri",
+})
+_MASK_SKIP_KEYS = {"id", "tool_call_id", "tool_use_id", "name", "namespace"}
 
 # 内联二进制（data URL）与媒体地址：改了必然破上游解码（图片/音视频/Office 容器），
 # 而 base64 里不承载可脱敏的自然语言。
 _DATA_URL_MIME_RX = re.compile(r"^data:([a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*)", re.I)
+_RAW_B64_RX = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 # 这些**媒体专属**键的 http(s) 地址不再当文本扫。不把 `url`/`data` 放进来：它们在
 # 业务区里可能是正文（`{"data": "..."}`），扩大豁免面会变成真漏检。
 _MASK_MEDIA_VALUE_KEYS = frozenset({
-    "image_url", "file_data", "file_url", "file_id", "input_image", "b64_json",
+    "image_url", "imageUrl", "file_data", "fileData", "file_url", "fileUrl",
+    "file_id", "fileId", "file_uri", "fileUri", "input_image", "inputImage",
+    "b64_json", "b64Json",
 })
 
 
@@ -8795,18 +8805,59 @@ _TEXTISH_MIME_RX = re.compile(
 )
 
 
+def _is_textish_mime(mime):
+    """是否为可读文本型 MIME（含 XML/JSON 家族与 SVG）。"""
+    if not isinstance(mime, str) or not mime.strip():
+        return False
+    m = mime.split(";", 1)[0].strip().lower()
+    return bool(_TEXTISH_MIME_RX.match(m) or m.startswith("text/") or m.endswith(("+xml", "+json")))
+
+
 def _is_binary_data_url(value):
     """`data:<非文本 MIME>...` → True。文本类 data URL 不豁免（可能藏 PII）。"""
     m = _DATA_URL_MIME_RX.match(value)
     if not m:
         return False
-    mime = m.group(1).lower()
-    if _TEXTISH_MIME_RX.match(mime):
+    return not _is_textish_mime(m.group(1))
+
+
+def _is_media_url(value, allow_gs=False):
+    head = value[:8].lower()
+    return head.startswith(("http://", "https://")) or (allow_gs and head.startswith("gs://"))
+
+
+def _is_likely_base64_media(value):
+    """纯 Base64 媒体负载判定（无空白/标点、4 字符对齐且长度 ≥44），防误豁免短业务文本。"""
+    if not isinstance(value, str) or len(value) < 44:
         return False
-    return not (mime.startswith("text/") or mime.endswith(("+xml", "+json")))
+    compact = value.replace("\r", "").replace("\n", "")
+    if len(compact) < 44 or len(compact) % 4 != 0:
+        return False
+    return bool(_RAW_B64_RX.match(compact))
 
 
-def _media_value_exempt(key, value):
+def _inline_image_mime(b64_val, hint_mime=None):
+    """为内联 Base64 媒体解析光栅图片 MIME；非光栅图片（如 SVG/PDF）返回空串。"""
+    if isinstance(hint_mime, str) and hint_mime.strip():
+        mime = hint_mime.split(";", 1)[0].strip().lower()
+        if mime.startswith("image/") and mime != "image/svg+xml":
+            return mime
+        return ""
+    head = b64_val.lstrip()[:8]
+    if head.startswith("iVBORw"):
+        return "image/png"
+    if head.startswith("/9j/"):
+        return "image/jpeg"
+    if head.startswith("UklGR"):
+        return "image/webp"
+    if head.startswith("Qk"):
+        return "image/bmp"
+    if head.startswith(("SUkq", "TU0A")):
+        return "image/tiff"
+    return ""
+
+
+def _media_value_exempt(key, value, parent=None, in_business=False, media_mime=None, source_type=None):
     """媒体值豁免：返回原因码（空串 = 不豁免）。
 
     **为什么必须有**（2026-10-29 真机事故）：Codex 把含图表的 Excel 渲染成 PNG，
@@ -8817,14 +8868,48 @@ def _media_value_exempt(key, value):
     上游直接 `Only base64 data is allowed` 400——而且客户端会把这份**已被改坏的
     请求**存进历史，之后每轮重发都 400。
 
-    判据只看**值形态**（不看键名），所以 `input[].output[]`、`input[].content[]`、
-    工具参数里的同名字段都能覆盖：
+    所有嵌套与扁平媒体叶子的值形态/MIME 校验统一收敛于此（不再由 `_leaf_exempt`
+    按父键名盲跳），既覆盖协议区也覆盖业务区，同时防止往 `inlineData`/`fileData`/
+    `image_url.url`/`source.data` 塞入明文、`text/*`、`image/svg+xml` 或空串时漏扫：
       · 任何位置的二进制 data URL（图片/音视频/Office/PDF/octet-stream）；
-      · 媒体专属键的 http(s) 地址（改了同样让上游取不到图）。
+      · 媒体容器内（`inlineData`/`fileData`/`input_audio`/`source`）的纯 Base64 与媒体 URI；
+      · 协议区媒体容器内的 `url` / 非文本 `data`；
+      · 媒体专属键的 `http(s)://`（及 `file_uri`/`fileUri` 的 `gs://`）地址与纯 Base64。
 
     豁免是**漏检路径**，调用方必须计数上报（`media_skipped`），不得静默。
     """
     if not isinstance(value, str) or not value:
+        return ""
+    if parent in ("inlineData", "inline_data", "fileData", "file_data", "input_audio", "inputAudio"):
+        if key == "data":
+            if _is_textish_mime(media_mime):
+                return ""
+            if _is_binary_data_url(value):
+                return "data_url"
+            if _is_likely_base64_media(value):
+                return "inline_media"
+        elif key in ("file_uri", "fileUri"):
+            if _is_media_url(value, allow_gs=True):
+                return "media_url"
+    elif parent == "source" and key == "data":
+        if source_type == "text" or _is_textish_mime(media_mime):
+            return ""
+        if _is_binary_data_url(value):
+            return "data_url"
+        if _is_likely_base64_media(value):
+            return "inline_media"
+    elif parent in _MASK_MEDIA_PARENTS and key == "url":
+        if _is_binary_data_url(value):
+            return "data_url"
+        if (not in_business or parent in ("image_url", "imageUrl", "thumbnail", "input_image", "inputImage")) and _is_media_url(
+                value, allow_gs=(parent in ("fileData", "file_data", "file", "document", "source"))):
+            return "media_url"
+        return ""
+    elif not in_business and key == "data" and parent in ("image", "video", "audio", "document", "file", "thumbnail"):
+        if _is_binary_data_url(value):
+            return "data_url"
+        if _is_likely_base64_media(value):
+            return "inline_media"
         return ""
     # 只在**媒体专属键**上豁免：值级无差别豁免会变成一处真漏检——
     # `{"type":"redacted_thinking","data":"data:image/…"}` 这类业务区字段
@@ -8833,9 +8918,10 @@ def _media_value_exempt(key, value):
         return ""
     if _is_binary_data_url(value):
         return "data_url"
-    head = value[:8].lower()
-    if head.startswith("http://") or head.startswith("https://"):
+    if _is_media_url(value, allow_gs=(key in ("file_uri", "fileUri"))):
         return "media_url"
+    if key in ("b64_json", "b64Json", "file_data", "fileData") and _is_likely_base64_media(value):
+        return "inline_media"
     return ""
 # 工具调用关联 ID：上游生成的不透明句柄，客户端靠它把工具结果连回上一轮函数调用。
 # 这组**不分业务区一律豁免**（判定点在 _mask_tree 的 in_business 之前），
@@ -8885,6 +8971,7 @@ _MASK_PROTECTED_KEY_NAMES = frozenset(
     set(_MASK_SKIP_SCALAR_KEYS)
     | set(_MASK_SKIP_SUBTREE_KEYS)
     | set(_MASK_SKIP_KEYS)
+    | set(_MEDIA_LEAF_KEYS)
     | set(_MASK_CORRELATION_ID_KEYS)
     | set(_MASK_ROLE_TYPE_PARENTS)
     | set(_MASK_PROTOCOL_PARENTS)
@@ -9405,14 +9492,10 @@ def _leaf_exempt(key, parent, in_business, ccpa=False):
         #   `tool_use.name` / `input[].name`）。2026-10-25 修 D1 时加宽过，但**不能**
         #   靠 `_MASK_PROTOCOL_PARENTS` 一个集合撑到底：`content` 现在也在里面，
         #   拿它当父键会把 `tool_result.content[].data` 这类真业务载荷一并豁免。
-        # - url/data/b64_json/image_url：**仅媒体容器**（图片/音频内联数据，改了就破图）。
-        #   判据必须是窄集合 `_MASK_MEDIA_PARENTS`，不能用 `_MASK_PROTOCOL_PARENTS`——
-        #   后者含 `content`，而 `{"type":"redacted_thinking","data":...}` 的父键正是
-        #   `content`；用它会把「协议不可改写状态」与「普通内容块」混为一谈。
-        # - id：仅协议容器（messages/content/tool_calls/response/output 等）的关联 ID
+        # - id：仅协议容器（messages/content/tool_calls/response/output 等）的关联 ID。
+        # 注：媒体叶子值（`url`/`data`/`fileUri`/`b64Json` 等）统一交由 `_media_value_exempt`
+        # 按真实 URL/二进制 Base64/MIME 形态校验，不在 `_leaf_exempt` 盲目跳过。
         if key in ("name", "namespace") and parent not in _MASK_PROTOCOL_PARENTS:
-            return False
-        if key in ("url", "data", "b64_json", "image_url") and parent not in _MASK_MEDIA_PARENTS:
             return False
         if key == "id" and parent not in _MASK_PROTOCOL_ID_PARENTS:
             return False
@@ -9467,7 +9550,8 @@ def _scope_of_path(path):
     return "protocol"
 
 
-def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, role=None, ccpa=False):
+def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, role=None, ccpa=False,
+               media_mime=None, source_type=None):
     """递归脱敏 JSON 里的字符串叶子（完整路径判定 + 业务区强制扫描）。
 
     只处理 message.content 会整片漏掉多轮历史里的
@@ -9515,6 +9599,21 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
             if _vision_status == "clean":
                 return obj              # 扫过了、干净：零触碰，也不计豁免
             # not_applicable → 落到下面的既有豁免逻辑（计数 + 原样返回）
+        elif (VISION_OCR_ENABLED and key == "data"
+              and parent in ("inlineData", "inline_data", "source")
+              and source_type != "text"
+              and not _is_textish_mime(media_mime)
+              and _is_likely_base64_media(obj)):
+            _inline_mime = _inline_image_mime(obj, media_mime)
+            if _inline_mime:
+                _vision_value, _vision_status = _vision_mask_media(
+                    "data:%s;base64,%s" % (_inline_mime, obj), sid)
+                if _vision_status == "masked" and "," in _vision_value:
+                    if flag is not None:
+                        flag[0] = True
+                    return _vision_value.split(",", 1)[1]
+                if _vision_status == "clean":
+                    return obj
         # 定义区里只有自然语言该扫（`_DEFINITION_TEXT_KEYS`），其余原样上行：
         # 工具名 / namespace / pattern / enum / required / properties 键名 / grammar
         # 改写任何一处都只会让上游拒请求，保护价值为零。
@@ -9531,7 +9630,9 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
         # base64 会被规则与自定义词扫到、改坏后上游解码失败（详见函数 docstring）。
         # 图片（二进制 data URL）已在上面被 OCR 脱敏分支拦截过，这里只剩媒体的
         # http(s) 地址与音视频/PDF 这类非本能力载体。
-        _media_kind = _media_value_exempt(key, obj)
+        _media_kind = _media_value_exempt(
+            key, obj, parent=parent, in_business=in_business,
+            media_mime=media_mime, source_type=source_type)
         if _media_kind:
             _note_media_skip(sid, _media_kind)
             return obj
@@ -9624,8 +9725,18 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
                     new_key = masked_key
                     if flag is not None:
                         flag[0] = True
-            masked_obj[new_key] = _mask_tree(v, sid, k, key, path + (k,), depth + 1, flag,
-                                              branch_role, ccpa)
+            _child_mime = (
+                obj.get("mimeType") or obj.get("mime_type")
+                or obj.get("media_type") or obj.get("mediaType")
+            ) if (k == "data" and key in ("inlineData", "inline_data", "fileData", "file_data", "source")) else None
+            _child_src_type = (
+                obj.get("type")
+                if (k == "data" and key == "source" and isinstance(obj.get("type"), str))
+                else None
+            )
+            masked_obj[new_key] = _mask_tree(
+                v, sid, k, key, path + (k,), depth + 1, flag,
+                branch_role, ccpa, media_mime=_child_mime, source_type=_child_src_type)
         return masked_obj
     return obj
 
@@ -12627,7 +12738,15 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
     err = None
     try:
         if "text/event-stream" in ct:
-            new_content = _restore_sse_body(raw, sid)
+            if raw.lstrip().startswith((b"{", b"[")):
+                try:
+                    new_content = _restore_json_body(
+                        raw, sid, host, method, emit_path,
+                        flow.response.headers.get("content-type", "") or "")
+                except Exception:
+                    new_content = _restore_sse_body(raw, sid)
+            else:
+                new_content = _restore_sse_body(raw, sid)
         elif _is_ndjson_ct(ct):
             new_content = _restore_ndjson_body(raw, sid)
         elif "json" in ct:
@@ -13775,14 +13894,17 @@ def _restore_sse_event(block, sid, final=False, terminal=None, stream_key=""):
     """
     out_lines = []
     evt_name = ""          # 本块内的 `event:` 名（客户端按它分派：delta/ready/finish/close…）
+    saw_sse_prefix = False
     for line in block.split("\n"):
         stripped = line.rstrip("\r")
         if stripped.startswith("event:"):
+            saw_sse_prefix = True
             evt_name = stripped[6:].strip().lower()
             out_lines.append(line)
             continue
         # 兼容 `data:`（无空格）与 `data: ` 两种 SSE 写法
         if stripped.startswith("data:"):
+            saw_sse_prefix = True
             payload = stripped[5:].lstrip(" ")
             if payload.strip() == "[DONE]":
                 if terminal is not None:
@@ -13843,6 +13965,16 @@ def _restore_sse_event(block, sid, final=False, terminal=None, stream_key=""):
             out_lines.append("data: " + json.dumps(data, ensure_ascii=False))
             continue
         out_lines.append(line)
+    if not saw_sse_prefix:
+        raw_block = block.strip()
+        if ((raw_block.startswith("{") and raw_block.endswith("}"))
+                or (raw_block.startswith("[") and raw_block.endswith("]"))):
+            try:
+                raw_obj = json.loads(raw_block)
+            except Exception:
+                raw_obj = None
+            if isinstance(raw_obj, (dict, list)):
+                return json.dumps(_restore_tree(raw_obj, sid), ensure_ascii=False)
     return "\n".join(out_lines)
 
 
@@ -14794,6 +14926,13 @@ def responseheaders(flow: http.HTTPFlow):
         return
     if flow.metadata.get("shield_streamed") or not flow.response:
         return
+    # 4xx/5xx 错误响应（如 :streamGenerateContent 返回 400 裸 JSON 错误体却带 text/event-stream 头）
+    # 交回 response() 整包还原，防止错误文本里的 \n\n 被切帧拆碎或跳过还原。
+    try:
+        if int(getattr(flow.response, "status_code", 200) or 200) >= 400:
+            return
+    except Exception:
+        pass
     headers = flow.response.headers
     content_type = (headers.get("content-type", "") or "").lower()
     if _is_ndjson_ct(content_type):

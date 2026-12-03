@@ -2452,6 +2452,48 @@ class SseStreamTerminatorTests(unittest.TestCase):
         last = stream(b"")
         self.assertIsInstance(last, bytes, "末块必须返回 bytes，供 mitmproxy 走收尾分支")
 
+    def test_sse_error_status_raw_json_restores_placeholders(self):
+        """4xx/5xx 带着 `text/event-stream` 头但正文是裸 JSON（含多行与 \\n\\n）时必须完整还原。"""
+        flow, sid = self._sid_flow()
+        secret_like = "1" + "3" + "8" + "00138000"
+        tok = tr.mask(secret_like, sid)
+        self.assertTrue(tok.startswith("{{"))
+        # 1) 直接调用 _restore_sse_event 时裸 JSON 对象或数组块也能还原
+        raw_err_block = json.dumps({"error": {"code": 400, "message": "bad " + tok}}, indent=2)
+        restored_block = tr._restore_sse_event(raw_err_block, sid, final=True)
+        self.assertIn(secret_like, restored_block)
+        self.assertNotIn(tok, restored_block)
+        raw_err_arr = json.dumps([{"error": {"code": 400, "message": "bad " + tok}}], indent=2)
+        restored_arr = tr._restore_sse_event(raw_err_arr, sid, final=True)
+        self.assertIn(secret_like, restored_arr)
+        self.assertNotIn(tok, restored_arr)
+
+        # 2) 真实代理响应生命周期：responseheaders 对 >=400 跳过流式接管，交由 response() 整包还原
+        raw_err_body = ('{\n  "error": {\n    "code": 400,\n    "message": "line1\\n\\n'
+                        + tok + '"\n  }\n}').encode("utf-8")
+        flow.response = SimpleNamespace(
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            status_code=400,
+            content=raw_err_body,
+        )
+        old_target = tr.is_target
+        old_mode = tr.CAPTURE_MODE
+        old_emit = tr._emit
+        try:
+            tr.CAPTURE_MODE = "explicit"
+            tr.is_target = lambda h, p: True
+            tr._emit = lambda *a, **k: None
+            tr.responseheaders(flow)
+            self.assertFalse(flow.metadata.get("shield_streamed"))
+            asyncio.run(tr.response(flow))
+        finally:
+            tr.is_target = old_target
+            tr.CAPTURE_MODE = old_mode
+            tr._emit = old_emit
+        out = json.loads(flow.response.content.decode("utf-8"))
+        self.assertIn(secret_like, out["error"]["message"])
+        self.assertNotIn(tok, out["error"]["message"])
+
     def test_no_default_stream_exclude_hosts(self):
         """默认黑名单必须为空：opencode.ai 曾被误判为「上游不支持接管」，
 
@@ -5584,6 +5626,8 @@ class RegexComplexityTests(unittest.TestCase):
         for s, expect in [
             ("postgres://user:secret123@db.internal/app", "secret123"),
             ("redis://default:Pa55w0rd@127.0.0.1:6379", "Pa55w0rd"),
+            ("redis://:only" + "pass@cache:6379", "only" + "pass"),
+            ("https://:pat" + "9x7q" + "@repo.internal/repo", "pat" + "9x7q"),
             ("mysql+pymysql://root:pass@host:3306/db", "pass"),
             # 超长 scheme 段（>63）不再匹配：这是封顶的代价，明确记下来
             (("x" * 70) + "://user:secret123@host", None),
@@ -5710,6 +5754,22 @@ class CardFalsePositiveTests(unittest.TestCase):
         self.assertFalse(tr._card_ok("abcd efgh ijkl mnop"), "非数字不该算卡号")
         self.assertFalse(tr._card_ok(""), "空串不该算卡号")
         self.assertTrue(tr._card_ok(self._valid_card("4983", 16)))
+
+    def test_decimal_floats_are_not_masked_as_cards(self):
+        """浮点数小数部分（如 697.xxx 或 xxx.45）即使凑巧过 Luhn 也不得误判为银行卡。"""
+        v16 = self._valid_card("4983", 16)
+        for text in (
+            f'"tls_ms": 697.{v16}',
+            f"ratio=0.{v16}, ok=true",
+            f"val={v16}.45",
+        ):
+            out = self._mask(text)
+            self.assertNotIn("{{CARD_", out, f"{text!r} 浮点数被误判成银行卡")
+            self.assertEqual(out, text)
+        # 句末英文句号（后不跟数字）仍应正常脱敏真卡号
+        ok_out = self._mask(f"My card is {v16}.")
+        self.assertIn("{{CARD_", ok_out)
+        self.assertTrue(ok_out.endswith("."))
 
 
     def test_plate_does_not_eat_uppercase_words_after_chinese(self):
@@ -6332,6 +6392,8 @@ class CoreChineseValidationTests(unittest.TestCase):
             ("ipv6", "postgres://svc:S3cret99@[::1]:5432/db", "S3cret99"),
             # 非数字端口：端口是模板推不出密码是假的
             ("port-tpl", "https://svc:secret123@db.internal:port/x", "secret123"),
+            # 无用户名连接串（Redis / PAT 等）必须命中且精确还原
+            ("no-user-redis", "redis://:only" + "pass@cache:6379/0", "only" + "pass"),
         ]
         for idx, (name, text, secret) in enumerate(must_mask):
             sid = f"conn-leak-{idx}"
@@ -6351,6 +6413,9 @@ class CoreChineseValidationTests(unittest.TestCase):
             "postgres://user:{password}@localhost:5432/db",
             # 占位主机 + 占位密码
             "mysql://admin:" + "password" + "@example.com:3306/db",
+            # 无用户名但为占位/示例口令的连接串仍豁免
+            "redis://:{password}@localhost:6379/0",
+            "redis://:" + "pass" + "@host:port/0",
         ]
         for idx, text in enumerate(exempt_only):
             sid = f"conn-exempt-{idx}"

@@ -1063,6 +1063,44 @@ class ProxyPathTests(unittest.TestCase):
         self.assertEqual(self._leaf(out), self.url)
         self.assertEqual(calls, [])
 
+    def test_inline_data_raster_image_is_ocr_masked_when_vision_enabled(self):
+        _patch_blocks(self, [E.Block(quad=(10.0, 10.0, 120.0, 50.0),
+                                     text=FAKE_PHONE, score=0.9)])
+        _patch_recognize(self, _ok_recognize)
+        raw_b64 = base64.b64encode(_png((200, 60))).decode("ascii")
+        body = {"request": {"contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "image/png", "data": raw_b64}}]}]}}
+        flag = [False]
+        out = tr._mask_tree(body, "ext:p5", flag=flag)
+        got = out["request"]["contents"][0]["parts"][0]["inlineData"]["data"]
+        self.assertNotEqual(got, raw_b64)
+        self.assertFalse(got.startswith("data:"))
+        base64.b64decode(got, validate=True)
+        self.assertTrue(flag[0])
+        masked, verified, lines, covered, ms = tr._take_vision_masks("ext:p5")
+        self.assertEqual((masked, verified, lines, covered), (1, 1, 0, 0))
+        self.assertGreater(ms, 0.0)
+
+    def test_anthropic_source_base64_image_is_ocr_masked_when_vision_enabled(self):
+        _patch_blocks(self, [E.Block(quad=(10.0, 10.0, 120.0, 50.0),
+                                     text=FAKE_PHONE, score=0.9)])
+        _patch_recognize(self, _ok_recognize)
+        raw_b64 = base64.b64encode(_png((200, 60))).decode("ascii")
+        body = {"messages": [{"role": "user", "content": [{
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": raw_b64},
+        }]}]}
+        flag = [False]
+        out = tr._mask_tree(body, "ext:p6", flag=flag)
+        got = out["messages"][0]["content"][0]["source"]["data"]
+        self.assertNotEqual(got, raw_b64)
+        self.assertFalse(got.startswith("data:"))
+        base64.b64decode(got, validate=True)
+        self.assertTrue(flag[0])
+        masked, verified, lines, covered, ms = tr._take_vision_masks("ext:p6")
+        self.assertEqual((masked, verified, lines, covered), (1, 1, 0, 0))
+        self.assertGreater(ms, 0.0)
+
 
 class ImageCacheTests(unittest.TestCase):
     def setUp(self):

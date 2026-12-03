@@ -278,6 +278,49 @@ class SecretFalsePositiveTests(_IsolatedCase):
             self.assertFalse(
                 tr._secret_value_ok("4096", name), f"{name} 被当成凭据名"
             )
+        # 复数配额计数仅当值为纯数字时放行；单数凭据与非数字值必须脱敏
+        self.assertFalse(tr._secret_value_ok("100000", "tokens_remaining="))
+        self.assertFalse(tr._secret_value_ok("100000", "tokens_used="))
+        for bad_name, bad_val in (
+            ("token_used=", "abc" + "123"),
+            ("token_available=", "xyz" + "789"),
+            ("token_remaining=", "tok" + "999"),
+            ("token_budget=", "abc" + "123"),
+            ("tokens_remaining=", "tok" + "999"),
+            ("token_used=", "123" + "456"),
+        ):
+            self.assertTrue(
+                tr._secret_value_ok(bad_val, bad_name),
+                f"{bad_name}{bad_val} 不应被计数词误放行",
+            )
+
+    def test_suffix_counter_and_credential_tokens_end_to_end(self):
+        """带 used/available/remaining/budget/size/len 后缀的真实凭据不能因计数词漏脱敏。"""
+        must_mask = [
+            "used_token=" + "abc" + "123",
+            "token_used=" + "abc" + "123",
+            "available_token=" + "xyz" + "789",
+            "token_available=" + "xyz" + "789",
+            "remaining_token=" + "tok" + "999",
+            "token_remaining=" + "tok" + "999",
+            "token_budget=" + "abc" + "123",
+            "token_size=" + "abc" + "123",
+            "token_len=" + "abc" + "123",
+            "tokens_remaining=" + "tok" + "999",
+        ]
+        for i, text in enumerate(must_mask):
+            with self.subTest(text=text):
+                sid = f"sk-leak-{i}"
+                tr._new_session(sid)
+                out = tr.mask(text, sid)
+                self.assertIn("{{SECRET_", out, f"凭据漏脱敏：{text!r} -> {out!r}")
+                self.assertEqual(tr.restore_final(out, sid), text)
+
+        for i, text in enumerate(("tokens_used=100000", "tokens_remaining=100000", "token_count=120000")):
+            with self.subTest(counter=text):
+                sid = f"sk-cnt-{i}"
+                tr._new_session(sid)
+                self.assertEqual(tr.mask(text, sid), text, f"纯数字配额计数被误脱敏：{text!r}")
 
 
 class SecretMarkerParityTests(_IsolatedCase):

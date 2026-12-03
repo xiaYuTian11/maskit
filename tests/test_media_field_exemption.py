@@ -119,6 +119,227 @@ class MediaValueExemptionTests(_CustomWordMixin, unittest.TestCase):
         self.assertGreaterEqual(taken, 1)
         self.assertEqual(tr._take_media_skips(sid), 0, "取走必须清零（请求级语义）")
 
+    def test_gemini_ccpa_inline_data_camelcase_is_not_rewritten(self):
+        """CCPA/Gemini camelCase `inlineData` 内的图片 Base64 不得被自定义词改坏，但正文照常脱敏。"""
+        body = {
+            "project": "proj-t00",
+            "request": {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": "编号 t00 需要处理"},
+                        {"inlineData": {"mimeType": "image/png", "data": B64_WITH_WORD}},
+                    ],
+                }],
+            },
+        }
+        sid = "t-media-ccpa-camel"
+        out = self._tree(body, sid)
+        parts = out["request"]["contents"][0]["parts"]
+        self.assertNotIn("t00", parts[0]["text"])
+        self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
+        self.assertEqual(parts[1]["inlineData"]["data"], B64_WITH_WORD)
+        base64.b64decode(parts[1]["inlineData"]["data"], validate=True)
+        self.assertGreaterEqual(tr._take_media_skips(sid), 1)
+
+    def test_gemini_inline_data_in_business_scope_is_protected(self):
+        """`functionResponse.response` 属于业务区，内嵌 `inlineData` 媒体 Base64 仍受保护，短文本照常扫描。"""
+        body = {
+            "request": {
+                "contents": [{
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": "capture",
+                            "response": {
+                                "inlineData": {"mimeType": "image/png", "data": B64_WITH_WORD},
+                                "note": "t00",
+                            },
+                        },
+                    }],
+                }],
+            },
+        }
+        sid = "t-media-biz-inline"
+        out = self._tree(body, sid)
+        resp_obj = out["request"]["contents"][0]["parts"][0]["functionResponse"]["response"]
+        self.assertEqual(resp_obj["inlineData"]["data"], B64_WITH_WORD)
+        self.assertNotIn("t00", resp_obj["note"])
+        self.assertGreaterEqual(tr._take_media_skips(sid), 1)
+
+        # 反向防漏：业务区里伪装成 inlineData.data 的短文本必须照常扫描
+        fake_sid = "t-media-biz-short"
+        fake = {"functionResponse": {"name": "capture", "response": {"inlineData": {"data": "t00"}}}}
+        fake_out = self._tree(fake, fake_sid)
+        self.assertNotIn("t00", fake_out["functionResponse"]["response"]["inlineData"]["data"])
+
+    def test_gemini_file_data_and_file_uri_are_not_rewritten(self):
+        body = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://bucket-t00/doc.pdf"}},
+                    {"file_data": {"mime_type": "application/pdf", "file_uri": "https://cdn.example.com/t00.pdf"}},
+                ],
+            }],
+        }
+        out = self._tree(body, "t-media-filedata")
+        parts = out["contents"][0]["parts"]
+        self.assertEqual(parts[0]["fileData"]["fileUri"], "gs://bucket-t00/doc.pdf")
+        self.assertEqual(parts[0]["fileData"]["mimeType"], "application/pdf")
+        self.assertEqual(parts[1]["file_data"]["file_uri"], "https://cdn.example.com/t00.pdf")
+        self.assertEqual(parts[1]["file_data"]["mime_type"], "application/pdf")
+
+    def test_worker_pipeline_keeps_ccpa_inline_data_valid_base64(self):
+        """真实 `_mask_pipeline_worker`（含 `_splice_mask` 等价校验）不得把 `inlineData.data` 改坏。"""
+        body = {
+            "project": "p1",
+            "model": "gemini-test",
+            "request": {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": "请检查 t00 编号"},
+                        {"inlineData": {"mimeType": "image/png", "data": B64_WITH_WORD}},
+                    ],
+                }],
+            },
+        }
+        sid = "t-worker-ccpa-media"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        res = tr._mask_pipeline_worker(json.loads(raw), sid, raw, False, False, True)
+        self.assertIsNotNone(res.masked_bytes)
+        out = json.loads(res.masked_bytes.decode("utf-8"))
+        parts = out["request"]["contents"][0]["parts"]
+        self.assertNotIn("t00", parts[0]["text"])
+        self.assertEqual(parts[1]["inlineData"]["data"], B64_WITH_WORD)
+        base64.b64decode(parts[1]["inlineData"]["data"], validate=True)
+
+    def test_openai_input_audio_is_not_rewritten(self):
+        """OpenAI `input_audio`/`inputAudio` 音频 Base64（协议区与业务区）不得被自定义词改写。"""
+        body = {
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": B64_WITH_WORD, "format": "wav"}},
+                ],
+            }],
+            "input": {"tool_out": {"inputAudio": {"data": B64_WITH_WORD, "format": "mp3"}}},
+        }
+        out = self._tree(body, "t-media-audio")
+        self.assertEqual(out["messages"][0]["content"][0]["input_audio"]["data"], B64_WITH_WORD)
+        self.assertEqual(out["input"]["tool_out"]["inputAudio"]["data"], B64_WITH_WORD)
+        self.assertEqual(tr._take_media_skips("t-media-audio"), 2)
+
+    def test_file_data_raw_base64_is_not_rewritten_but_plaintext_scanned(self):
+        """`file_data`/`fileData` 纯 Base64 媒体豁免，但非 Base64 纯文本仍照常扫描。"""
+        ph = "1" + "3" + "0" + "0" * 8
+        body = {
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "file", "file": {"filename": "a.pdf", "file_data": B64_WITH_WORD}}],
+            }],
+            "input": [
+                {"type": "input_file", "filename": "b.pdf", "fileData": B64_WITH_WORD},
+                {"type": "input_file", "filename": "c.txt", "file_data": "note " + ph},
+            ],
+        }
+        out = self._tree(body, "t-media-filedata-raw")
+        self.assertEqual(out["messages"][0]["content"][0]["file"]["file_data"], B64_WITH_WORD)
+        self.assertEqual(out["input"][0]["fileData"], B64_WITH_WORD)
+        self.assertNotIn(ph, out["input"][1]["file_data"])
+        self.assertEqual(tr._take_media_skips("t-media-filedata-raw"), 2)
+
+    def test_anthropic_source_base64_exempt_and_text_scanned(self):
+        """Anthropic `source`：base64 二进制豁免并计数，plaintext/type=text 与缺失 type 的明文必须扫描。"""
+        ph = "1" + "3" + "0" + "0" * 8
+        body_b64 = {
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "document",
+                    "source": {"type": "base64", "media_type": "application/pdf", "data": B64_WITH_WORD},
+                }],
+            }],
+        }
+        out_b64 = self._tree(body_b64, "t-source-b64")
+        self.assertEqual(out_b64["messages"][0]["content"][0]["source"]["data"], B64_WITH_WORD)
+        self.assertEqual(tr._take_media_skips("t-source-b64"), 1)
+
+        body_txt = {
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {"type": "text", "media_type": "text/plain", "data": "t00 " + ph},
+                    },
+                    {
+                        "type": "document",
+                        "source": {"data": "联系 " + ph},
+                    },
+                    {
+                        "type": "document",
+                        "source": {"type": "text", "data": int(ph)},
+                    },
+                ],
+            }],
+        }
+        out_txt = self._tree(body_txt, "t-source-txt")
+        c = out_txt["messages"][0]["content"]
+        self.assertNotIn("t00", c[0]["source"]["data"])
+        self.assertNotIn(ph, c[0]["source"]["data"])
+        self.assertNotIn(ph, c[1]["source"]["data"])
+        self.assertNotIn(ph, str(c[2]["source"]["data"]))
+        self.assertEqual(tr._take_media_skips("t-source-txt"), 0)
+
+    def test_protocol_scope_media_smuggling_and_spoofed_types_are_scanned(self):
+        """协议区内往媒体容器塞入明文、文本 MIME、SVG、伪造 type=base64 或数字时必须全部扫描。"""
+        ph = "1" + "3" + "0" + "0" * 8
+        body = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": "text/plain", "data": "plaintext " + ph}},
+                    {"inlineData": {"mimeType": "text/plain", "data": B64_WITH_WORD}},
+                    {"inlineData": {"mimeType": "image/svg+xml", "data": "data:image/svg+xml,<svg>" + ph + "</svg>"}},
+                    {"inlineData": {"data": "t00"}},
+                    {"inlineData": {"data": ""}},
+                    {"fileData": {"fileUri": "plaintext " + ph}},
+                ],
+            }],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": "plaintext " + ph, "format": "wav"}},
+                    {"type": "image_url", "image_url": {"url": "data:text/plain;base64,t00"}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": B64_WITH_WORD}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "image/svg+xml", "data": B64_WITH_WORD}},
+                    {"type": "document", "source": {"type": "base64", "data": "plaintext " + ph}},
+                    {"type": "document", "source": {"type": "base64", "data": int(ph)}},
+                ],
+            }],
+        }
+        out = self._tree(body, "t-media-smuggle")
+        parts = out["contents"][0]["parts"]
+        self.assertNotIn(ph, parts[0]["inlineData"]["data"])
+        self.assertNotIn("t00", parts[1]["inlineData"]["data"])
+        self.assertNotIn(ph, parts[2]["inlineData"]["data"])
+        self.assertNotIn("t00", parts[3]["inlineData"]["data"])
+        self.assertEqual(parts[4]["inlineData"]["data"], "")
+        self.assertNotIn(ph, parts[5]["fileData"]["fileUri"])
+
+        msgs = out["messages"][0]["content"]
+        self.assertNotIn(ph, msgs[0]["input_audio"]["data"])
+        self.assertNotIn("t00", msgs[1]["image_url"]["url"])
+        self.assertNotIn("t00", msgs[2]["source"]["data"])
+        self.assertNotIn("t00", msgs[3]["source"]["data"])
+        self.assertNotIn(ph, msgs[4]["source"]["data"])
+        self.assertNotIn(ph, str(msgs[5]["source"]["data"]))
+        self.assertEqual(tr._take_media_skips("t-media-smuggle"), 0)
+
 
 class MediaSkipAttributionTests(unittest.TestCase):
     """媒体豁免要进 reason_codes，但不把完整度降成 partial。"""
@@ -178,6 +399,41 @@ class MediaKeyNameTests(unittest.TestCase):
             out = tr._mask_tree(json.loads(json.dumps(body)), sid)
             self.assertEqual(set(out["input"][0]), {"type", "file_data", "file_url", "file_id"})
             self.assertIn("image_url", out)
+        finally:
+            tr.CUSTOM_WORDS.clear()
+            tr.CUSTOM_WORDS.update(old)
+            tr._refresh_custom_words_sorted()
+
+    def test_camelcase_media_key_names_are_protected(self):
+        old = dict(tr.CUSTOM_WORDS)
+        try:
+            tr.CUSTOM_WORDS.clear()
+            for w in ("inlineData", "fileData", "mimeType", "fileUri", "imageUrl", "inputImage", "b64Json"):
+                tr.CUSTOM_WORDS[w] = "编号"
+            tr._refresh_custom_words_sorted()
+            sid = "t-keyname-camel"
+            tr._new_session(sid)
+            body = {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"inlineData": {"mimeType": "image/png", "data": B64_WITH_WORD}},
+                        {"fileData": {"mimeType": "application/pdf", "fileUri": MEDIA_HTTP}},
+                    ],
+                }],
+                "imageUrl": DATA_URL,
+                "inputImage": DATA_URL,
+                "b64Json": B64_WITH_WORD,
+            }
+            out = tr._mask_tree(json.loads(json.dumps(body)), sid)
+            parts = out["contents"][0]["parts"]
+            self.assertIn("inlineData", parts[0])
+            self.assertIn("mimeType", parts[0]["inlineData"])
+            self.assertIn("fileData", parts[1])
+            self.assertIn("fileUri", parts[1]["fileData"])
+            self.assertIn("imageUrl", out)
+            self.assertIn("inputImage", out)
+            self.assertIn("b64Json", out)
         finally:
             tr.CUSTOM_WORDS.clear()
             tr.CUSTOM_WORDS.update(old)
