@@ -20,7 +20,7 @@ Chrome 对 CSP 拦截报 `TypeError: Failed to fetch`，而 **Firefox 报的是*
 
 ## 运行前提
 
-    pip install playwright && playwright install chromium firefox
+    pip install -r requirements-dev.txt && python -m playwright install --no-shell chromium firefox
     python tests/repro_csp_blocks_github.py
 """
 import json
@@ -113,7 +113,9 @@ def main():
     with sync_playwright() as p:
         for name, launcher in (("chromium", p.chromium), ("firefox", p.firefox)):
             try:
-                browser = launcher.launch()
+                # chromium 用 `channel="chromium"` 走完整 Chromium；默认 launch() 要
+                # headless_shell，而 `playwright install --no-shell` 刻意不装它。
+                browser = launcher.launch(channel="chromium", headless=True) if name == "chromium" else launcher.launch()
             except Exception as e:
                 print(f"\n[{name}] 未安装，跳过：{str(e).splitlines()[0]}")
                 continue

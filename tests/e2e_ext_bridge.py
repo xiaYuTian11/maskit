@@ -5,7 +5,7 @@
 
 ## 运行前提
 
-1. `pip install playwright && playwright install chromium`
+1. `python -m pip install -r requirements-dev.txt && python -m playwright install --no-shell chromium`
 2. 引擎依赖已装（flask 等），且用**装了依赖的那个解释器**跑（本机是 Python 3.13）
 3. 无需图形会话：用 `channel="chromium"` + `headless=True`（**新 headless**，不是
    headless_shell）加载扩展，全程无窗口。

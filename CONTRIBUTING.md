@@ -20,7 +20,7 @@
 ```bash
 # 0. Python 3.13，安装开发依赖和扩展冒烟用的 Chromium
 python -m pip install -r requirements-dev.txt -r requirements-ocr.txt
-python -m playwright install chromium
+python -m playwright install --no-shell chromium
 
 # 1. 全量门禁
 python scripts/verify-all.py

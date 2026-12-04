@@ -45,7 +45,7 @@ jobs:
           pip install -r requirements-ocr.txt
 
       - name: Install headless Chromium for extension smoke
-        run: python -m playwright install --with-deps chromium
+        run: python -m playwright install --with-deps --no-shell chromium
 
       - name: Compile check
         run: python -m py_compile engine/*.py

@@ -5,7 +5,7 @@
 
 ## 运行前提
 
-1. `pip install playwright && playwright install chromium`
+1. `python -m pip install -r requirements-dev.txt && python -m playwright install --no-shell chromium`
 2. 引擎依赖已装（flask 等），且用装了依赖的那个解释器跑
 
 ## 它验证什么
@@ -88,7 +88,9 @@ def main():
     time.sleep(0.5)
 
     with sync_playwright() as p:
-        b = p.chromium.launch()
+        # `channel="chromium"` 走完整 Chromium；默认 launch() 要 headless_shell，
+        # 而 `playwright install --no-shell` 刻意不装它（见 requirements-dev.txt）。
+        b = p.chromium.launch(channel="chromium", headless=True)
         pg = b.new_page()
         pg.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
 
