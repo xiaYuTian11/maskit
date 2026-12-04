@@ -5,6 +5,7 @@ pyinstaller>=6.10,<7
 # 这里不再重复钉版本：两处各钉一次，迟早一处升级、一处没跟，
 # 而症状是「打包机能出图标、运行时报 pillow_missing」这种最难查的漂移。
 pyyaml>=6,<7       # scripts/check-workflows.py
+playwright==1.53.0 # headless Chromium extension smoke
 # 本地 NER 引擎（engine/ner_engine.py）依赖：PyInstaller 打进 sidecar 需要它们
 # 在构建机可导入，本地跑 NER 单测同理。CPU 版即可（模型在本机推理，零外传）。
 # 运行时代码为懒加载 + 全异常兜底：缺依赖时引擎照常工作，只是语义识别不可用，

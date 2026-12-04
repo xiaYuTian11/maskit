@@ -654,7 +654,7 @@ def _guard_reject(reason, resp, status=403):
 
 # 文件下载 nonce 豁免路径（G747）：仅精确匹配单个任务的 download，绝不按 /api/files/
 # 前缀放行（那会让整个文件接口绕过 token）。job_id 形如 fj_<hex>。
-_FILE_DOWNLOAD_RX = re.compile(r"^/api/files/jobs/[A-Za-z0-9_]+/download$")
+_FILE_DOWNLOAD_RX = re.compile(r"^/api/files/(?:jobs/[A-Za-z0-9_]+|exports/fx_[0-9a-f]{32})/download$")
 
 
 @app.before_request
@@ -3003,7 +3003,7 @@ def _detect_wininet_proxy(cfg=None):
 
 
 def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
-    """解析官方订阅端口（5802）出口上游代理，返回 `(url, source, reachable)`。
+    """解析官方订阅通道的出口上游代理，返回 `(url, source, reachable)`。
 
     不改变 `detect_upstream()` 对外部环境的既有契约，专供订阅通道使用。
     """
@@ -3061,27 +3061,14 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
     return "", "direct", True
 
 
-def _subscription_restart_signature(cfg, probe=False, fresh=False):
-    """Only enabled subscription settings can affect its own process.
-
-    `probe` 决定这个签名回答的是哪个问题：
-      · probe=False（默认）：**配置**视角——用户把出口配成了什么。配置保存路径用它
-        判断「要不要重建订阅通道」，只读配置、不探活，避免探活抖动误触发重建。
-      · probe=True：**实际运行**视角——真正传给 mitmdump 的 `--mode upstream:<url>`
-        会是哪个地址。watchdog 必须用这一口径，否则「配置没变」会被当成「运行正确」。
-
-    为什么必须分开（2026-12-04 实测事故）：`_sync_subscription_proxy` 启动子进程时
-    用 `probe=True, fresh=True` 决定 `--mode`，却把 `probe=False` 的签名存进
-    `_subscription["signature"]`。开机时代理软件还没起来 → 探活失败 → 起成
-    `--mode regular`（直连）；此后配置一直没变，签名恒等，watchdog 每轮都判
-    「healthy 且签名一致」直接 continue，**永远不会把直连纠正回走代理**。
-    用户唯一出路是手动停止再启动代理。
-    """
+def _subscription_restart_signature(cfg, probe=False, fresh=False, *, resolved_url=None):
+    """配置比较默认不探活，运行签名直接使用选定的出口。"""
     sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
     if not sub.get("enabled"):
         return (False,)
-    eg_url, _src, _ok = _resolve_subscription_egress(cfg, probe=probe, fresh=fresh)
-    return (True, sub["port"], sub.get("egress_mode"), eg_url,
+    if resolved_url is None:
+        resolved_url, _src, _ok = _resolve_subscription_egress(cfg, probe=probe, fresh=fresh)
+    return (True, sub["port"], sub.get("egress_mode"), resolved_url,
             tuple(subscription_mitm_hosts(sub)))
 
 
@@ -4162,7 +4149,7 @@ def _stop_subscription_proxy(standby=False, cfg=None):
                 _subscription["last_error"] = _safe_public_text(exc, 180)
 
 
-def _sync_subscription_proxy(cfg, force=False, watch=True):
+def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
     """Synchronize only this channel, never restart or fail the healthy main proxy."""
     sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
     with _subscription_lock:
@@ -4184,7 +4171,9 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
             main_ports = set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}
             if port in main_ports or _listening_port_pids({port}, fresh=True):
                 raise ValueError(f"subscription_port_occupied:{port}")
-            eg_url, eg_src, reachable = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            if egress is None:
+                egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            eg_url, eg_src, reachable = egress
             if not reachable:
                 raise ValueError("subscription_egress_unreachable")
             args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py"),
@@ -4193,10 +4182,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
                     "--set", "flow_detail=0", "--set", "termlog_verbosity=warn",
                     "--set", "connection_strategy=lazy",
                     "--set", f"http2={'true' if cfg.get('http2', False) else 'false'}"]
-            # 实际运行口径：`--mode upstream:<url>` 用的是探活后的 eg_url，所以运行态
-            # 签名必须用同一口径（probe=True）重算，不能沿用配置口径的 `signature`。
-            # 两者不一致时 watchdog 会把「直连中」误判为「运行正常」，永不纠正。
-            runtime_signature = _subscription_restart_signature(cfg, probe=True, fresh=False)
+            runtime_signature = _subscription_restart_signature(cfg, resolved_url=eg_url)
             # TLS filtering lives in the addon, so profile changes cannot broaden the old proxy.
             child_env = _child_env_for_mitmdump()
             child_env["MASKIT_SUBSCRIPTION_SIDECAR"] = "1"
@@ -4215,12 +4201,8 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
                 # Windows console-script launchers own a child Python listener; its PID differs.
                 # The port was checked before spawn, and process liveness is checked above.
                 if port in live:
-                    _subscription["signature"] = signature
-                    # 运行态口径：watchdog 用它回答「现在真的在走代理吗」。
-                    _subscription["runtime_signature"] = runtime_signature
-                    _subscription["runtime_egress"] = eg_url
-                    _subscription["egress_source"] = eg_src
-                    _subscription["last_error"] = ""
+                    _subscription.update(signature=signature, runtime_signature=runtime_signature,
+                                         runtime_egress=eg_url, egress_source=eg_src, last_error="")
                     # 降级必须留痕（AGENTS.md §3.8 同纪律）：以 --mode regular 直连跑起来
                     # 却一声不吞，用户就只能看到「面板显示已启用 + 自动出口」，
                     # 实际流量并未过代理。默认配置下 egress_proxy 是开的，走到这里
@@ -4254,16 +4236,10 @@ def _subscription_watchdog(generation):
             if generation != _subscription["generation"] or not state.get("proxy_requested"):
                 return
             healthy = _subscription_running() and _subscription["port"] in _listening_port_pids({_subscription["port"]}, fresh=True)
-            # 用**运行态**口径复核，不能用配置签名：
-            #   · 配置签名只回答「用户把出口配成了什么」，开机时探活失败导致的
-            #     `--mode regular` 降级完全不影响它，于是配置一直没变、签名恒等，
-            #     healthy 又为真 → 每轮直接 continue，直连状态永不纠正。
-            #   · 运行态签名把「实际 --mode 用的 eg_url」算进去（probe=True 重探），
-            #     代理就绪后它从 "" 变成真实地址，与记录的运行态不等 → 触发重建。
-            # 两种变化都要认：用户改了配置（配置签名变）或运行环境变了（运行签名变）。
             config_changed = _subscription_restart_signature(cfg) != _subscription.get("signature")
+            egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
             runtime_changed = (
-                _subscription_restart_signature(cfg, probe=True, fresh=True)
+                not egress[2] or _subscription_restart_signature(cfg, resolved_url=egress[0])
                 != _subscription.get("runtime_signature")
             )
             if healthy and not config_changed and not runtime_changed:
@@ -4271,7 +4247,7 @@ def _subscription_watchdog(generation):
                 continue
             failures += 1
             _subscription["restarts"] += 1
-            _sync_subscription_proxy(cfg, force=True, watch=False)
+            _sync_subscription_proxy(cfg, force=True, watch=False, egress=egress)
             generation = _subscription["generation"]
 
 
@@ -7069,17 +7045,11 @@ def api_status():
     wanted_ports.add(PROXY_PORT)
     wanted_ports.add(_subscription_port(cfg))
     live_ports = set(_listening_port_pids(wanted_ports))
-    # 优先报**实际运行**的出口，而不是配置解析值：
-    # 此前 `state["subscription_egress"]` 全库从未被写入过，这里恒走 fallback
-    # `_resolve_subscription_egress(probe=False)`，于是开机探活失败降级成直连时，
-    # 面板仍然显示「自动 → 100.118.224.56:7897」，用户看到的和跑的不是一回事。
-    # 真源现在是 `_subscription["runtime_egress"]`（`_sync_subscription_proxy` 落盘）。
-    if _subscription_running():
-        sub_egress_cur = _subscription.get("runtime_egress") or ""
-    else:
-        sub_egress_cur = ""
-    if not sub_egress_cur and _subscription_enabled(cfg):
-        sub_egress_cur, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
+    sub_runtime = _subscription.copy()
+    sub_process = sub_runtime["p"]
+    sub_running = bool(sub_process and sub_process.poll() is None)
+    sub_listening = sub_running and sub_runtime["port"] in live_ports
+    sub_egress_cur = sub_runtime["runtime_egress"] if sub_running else ""
     upstream_ports = []
     status_upstreams = []
     for u in cfg.get("upstreams") or []:
@@ -7173,9 +7143,9 @@ def api_status():
         "ui_hints": _load_ui_hints(),
         "subscription_enabled": _subscription_enabled(cfg),
         "subscription_port": _subscription_port(cfg),
-        "subscription_port_listening": _subscription_port(cfg) in live_ports,
-        "subscription_running": _subscription_running(),
-        "subscription_last_error": _subscription["last_error"],
+        "subscription_port_listening": sub_listening,
+        "subscription_running": sub_running,
+        "subscription_last_error": sub_runtime["last_error"],
         "subscription_egress": _safe_target(sub_egress_cur),
         "last_error": state.get("last_error", ""),
     })
@@ -9754,7 +9724,7 @@ def _file_save_guard(job, dest, overwrite):
 def _file_nonce_make(job_id):
     exp = int(time.time()) + 120
     nonce = secrets.token_urlsafe(24)
-    sig = _hmac.new(API_TOKEN.encode(), ("%s:%d" % (job_id, exp)).encode(), hashlib.sha256).hexdigest()
+    sig = _hmac.new(API_TOKEN.encode(), ("%s:%d:%s" % (job_id, exp, nonce)).encode(), hashlib.sha256).hexdigest()
     with _FILE_NONCE_LOCK:
         # 顺手清过期 nonce，字典只增不减会缓慢泄漏（G747）。
         now = time.time()
@@ -9771,14 +9741,14 @@ def _file_nonce_take(job_id, nonce, exp, sig):
         exp = int(exp)
     except (TypeError, ValueError):
         raise fw.FileWorkbenchError(fw.E_NONCE, 403)
-    expect = _hmac.new(API_TOKEN.encode(), ("%s:%d" % (job_id, exp)).encode(), hashlib.sha256).hexdigest()
+    expect = _hmac.new(API_TOKEN.encode(), ("%s:%d:%s" % (job_id, exp, nonce)).encode(), hashlib.sha256).hexdigest()
     if not nonce or not sig or not secrets.compare_digest(str(sig).encode("utf-8"), expect.encode("utf-8")):
         raise fw.FileWorkbenchError(fw.E_NONCE, 403)
     if time.time() > exp:
         raise fw.FileWorkbenchError(fw.E_NONCE, 403)
     with _FILE_NONCE_LOCK:
         rec = _FILE_NONCES.pop(nonce, None)   # 一次性：取出即作废，重放失败
-    if rec is None or rec[0] != job_id:
+    if rec != (job_id, exp, sig):
         raise fw.FileWorkbenchError(fw.E_NONCE, 403)
 
 
@@ -9927,7 +9897,7 @@ def api_files_hits(job_id):
 def api_files_hits_merged():
     try:
         body = request.get_json(silent=True) or {}
-        raw_ids = body.get("job_ids")
+        raw_ids = body.get("job_ids") if isinstance(body, dict) else None
         if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 100 \
                 or any(not isinstance(x, str) or not x.strip() for x in raw_ids):
             return jsonify({"ok": False, "error": "invalid_job_ids"}), 400
@@ -9940,13 +9910,28 @@ def api_files_hits_merged():
 
 @app.post("/api/files/export-zip")
 def api_files_export_zip():
+    import file_workbench as fw
+    archive = None
+    mgr = None
     try:
         body = request.get_json(silent=True) or {}
-        raw_ids = body.get("job_ids")
+        raw_ids = body.get("job_ids") if isinstance(body, dict) else None
         if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 100 \
                 or any(not isinstance(x, str) or not x.strip() for x in raw_ids):
             return jsonify({"ok": False, "error": "invalid_job_ids"}), 400
         job_ids = list(dict.fromkeys(x.strip() for x in raw_ids))
+        dest = body.get("dest_path")
+        if dest is not None:
+            desktop_loopback = (_LAN_ACCESS and _is_loopback_probe_host(request.remote_addr)
+                                and _host_allowed(request.host))
+            if (REMOTE_MODE and not desktop_loopback) or not isinstance(dest, str) or not os.path.isabs(dest):
+                raise fw.FileWorkbenchError(fw.E_SAVE_DEST, 400)
+            dest = Path(dest)
+            parent = dest.parent.resolve()
+            if (dest.suffix.lower() != ".zip" or not parent.is_dir()
+                    or _is_under(parent, DATA_ROOT) or _is_under(dest, DATA_ROOT)):
+                raise fw.FileWorkbenchError(fw.E_SAVE_DEST, 400)
+            dest = parent / dest.name
         mgr = _file_manager()
         items = []
         used_names = set()
@@ -9966,24 +9951,78 @@ def api_files_export_zip():
                 arc = "%s (%d)%s" % (stem, idx, ext)
                 idx += 1
             used_names.add(arc)
-            items.append((str(out), arc))
+            items.append((out, arc))
         if not items:
             return jsonify({"ok": False, "error": "no_output"}), 404
-        # 落磁盘临时文件再流式下发：成品单文件上限 1 GiB，100 个任务全塞进 BytesIO
-        # 最坏就是 100 GiB 常驻内存（与「内存上界必须可算」的准入论证冲突）。
-        fd, tmp_path = tempfile.mkstemp(suffix=".zip", prefix="maskit-export-")
-        os.close(fd)
-        try:
-            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                for path, arc in items:
-                    zout.write(path, arcname=arc)
-            resp = send_file(tmp_path, mimetype="application/zip", as_attachment=True,
-                             download_name="maskit-masked-files.zip")
-        except Exception:
-            _unlink_quiet(tmp_path)
-            raise
-        resp.call_on_close(lambda: _unlink_quiet(tmp_path))
+        if sum(path.stat().st_size for path, _ in items) > fw.MAX_EXPORT_BYTES:
+            return _file_export_too_large()
+        archive = mgr.reserve_export()
+        total = 0
+        # ZIP_STORED 避免对大型 PDF/Office 成品重新压缩。实际复制字节也有上界。
+        with archive.open("xb") as output, zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as zout:
+            for path, arc in items:
+                with path.open("rb") as src, zout.open(arc, "w", force_zip64=True) as member:
+                    while chunk := src.read(1024 * 1024):
+                        total += len(chunk)
+                        if total > fw.MAX_EXPORT_BYTES:
+                            return _file_export_too_large()
+                        member.write(chunk)
+        if dest is not None:
+            import shutil
+            fd, temporary = tempfile.mkstemp(prefix=".maskit-export-", suffix=".tmp", dir=dest.parent)
+            os.close(fd)
+            try:
+                shutil.copyfile(archive, temporary)
+                os.replace(temporary, dest)
+            finally:
+                _unlink_quiet(temporary)
+            return jsonify({"ok": True, "path": str(dest)})
+        if body.get("prepare_download") is True:
+            nonce, exp, sig = _file_nonce_make(archive.stem)
+            url = f"/api/files/exports/{archive.stem}/download?nonce={nonce}&exp={exp}&sig={sig}"
+            mgr.finish_export(archive, keep=True)
+            archive = None
+            return jsonify({"ok": True, "url": url, "exp": exp})
+        resp = _file_export_response(mgr, archive)
+        archive = None  # 归档保留至响应流关闭。
         return resp
+    except FileNotFoundError:
+        return jsonify({"ok": False, "error": "no_output"}), 404
+    except Exception as e:
+        return _file_err(e)
+    finally:
+        if archive is not None:
+            mgr.finish_export(archive)
+
+
+def _file_export_too_large():
+    import file_workbench as fw
+    return jsonify({"ok": False, "error": "file_export_too_large",
+                    "blocking": True, "limit_bytes": fw.MAX_EXPORT_BYTES}), 413
+
+
+def _file_export_response(mgr, archive):
+    response = send_file(archive, mimetype="application/zip", as_attachment=True,
+                         download_name="maskit-masked-files.zip", conditional=False, etag=False)
+    # 由 Werkzeug 的 ClosingIterator 关闭文件再回收归档，包含客户端中断。
+    response.direct_passthrough = False
+    response.headers["Cache-Control"] = "no-store"
+    response.call_on_close(lambda: mgr.finish_export(archive))
+    return response
+
+
+@app.get("/api/files/exports/<export_id>/download")
+def api_files_export_download(export_id):
+    try:
+        _file_nonce_take(export_id, request.args.get("nonce"),
+                         request.args.get("exp"), request.args.get("sig"))
+        mgr = _file_manager()
+        archive = mgr.claim_export(export_id)
+        try:
+            return _file_export_response(mgr, archive)
+        except Exception:
+            mgr.finish_export(archive)
+            raise
     except Exception as e:
         return _file_err(e)
 
@@ -10022,8 +10061,11 @@ def api_files_cancel(job_id):
 
 @app.delete("/api/files/jobs/<job_id>")
 def api_files_delete(job_id):
-    existed = _file_manager().delete(job_id)
-    return jsonify({"ok": True, "deleted": existed})
+    try:
+        existed = _file_manager().delete(job_id)
+        return jsonify({"ok": True, "deleted": existed})
+    except Exception as e:
+        return _file_err(e)
 
 
 @app.get("/api/files/jobs/<job_id>/preview")
@@ -11659,14 +11701,21 @@ def api_subscription_status():
     sub = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
     live_ports = set(_listening_port_pids({_subscription_port(cfg)}))
     unsupported = _subscription_support_reason(cfg)
-    eg_url, eg_src, eg_ok = _resolve_subscription_egress(cfg, probe=sub["enabled"] and not unsupported, fresh=False)
-    # 订阅通道真在跑时，以**实际运行的出口**为准（否则「配置说要走代理、实际直连」
-    # 这种降级在面板上完全看不出来）。未运行时才展示配置解析值，供用户预览。
-    running_sub = _subscription_running()
-    if running_sub:
-        eg_url = _subscription.get("runtime_egress") or ""
-        eg_src = _subscription.get("egress_source") or "direct"
-        eg_ok = True
+    runtime = _subscription.copy()
+    process = runtime["p"]
+    running_sub = bool(process and process.poll() is None)
+    listening = running_sub and runtime["port"] in live_ports
+    eg_url, eg_src, eg_ok = "", "", None
+    if running_sub and runtime["egress_source"]:
+        eg_url = runtime["runtime_egress"]
+        eg_src = runtime["egress_source"]
+        spec = parse_egress_proxy(eg_url)
+        if spec:
+            eg_ok = _probe_tcp_reachable(*spec[1])
+    elif sub["enabled"] and not unsupported and state.get("proxy_requested"):
+        _url, _source, reachable = _resolve_subscription_egress(cfg)
+        if not reachable:
+            eg_ok = False
     comb = _combined_ca_path()
     comb_exists = comb.is_file()
     comb_sha = ""
@@ -11683,16 +11732,16 @@ def api_subscription_status():
         "subscription_proxy": sub,
         "profiles": profiles,
         "wrappers": wrappers,
-        "listening": _subscription_port(cfg) in live_ports and _subscription_running(),
-        "subscription_running": _subscription_running(),
-        "last_error": _subscription["last_error"],
+        "listening": listening,
+        "subscription_running": running_sub,
+        "last_error": runtime["last_error"],
         "supported": not bool(unsupported),
         "unsupported_reason": unsupported,
         "proxy_running": bool(proc["p"] and proc["p"].poll() is None),
         "fallback_mode": str(state.get("fallback_mode") or ""),
         "effective_egress": _safe_target(eg_url),
         "egress_source": eg_src,
-        "egress_reachable": bool(eg_ok),
+        "egress_reachable": eg_ok,
         "ca_cert_exists": CA_CERT.exists(),
         "combined_ca_path": str(comb),
         "combined_ca_exists": comb_exists,
@@ -13363,6 +13412,9 @@ def start_panel_server(open_browser_on_start=True):
     # 启动时确保数据库就绪：自动建表/迁移，并在库文件损坏时自动隔离并重建自愈
     _ensure_db()
     load_config()  # 预热配置并同步运行时全局状态
+    # 重启后恢复归档清扫，即使用户此后没有打开文件工作台。
+    if (DATA_ROOT / "file-exports").is_dir():
+        threading.Thread(target=_file_manager, daemon=True).start()
     # 重启即关闭限时排障（§D1：trace 是临时状态，不能跨重启）。必须在
     # load_config 之后：本调用不依赖内存模式，但顺序上放在配置就绪后更直观。
     _es_stop_log_trace()

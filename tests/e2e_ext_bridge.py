@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """浏览器扩展桥接 e2e 冒烟：**真 Chrome + 真扩展 + 本地 mock 站点 + 真引擎**。
 
-**不进 verify-all**（SPEC §6.2：可选执行）。文件名刻意不叫 `test_*.py`，
-所以 `unittest discover -s tests` 不会带上它——它需要真浏览器，跑在 CI 上会又慢又脆。
+`--smoke` 在统一门禁中执行脱敏、流式还原和冷启动阻断三个用例。完整套件可按需运行。
 
 ## 运行前提
 
@@ -308,6 +307,7 @@ class _Engine:
     def stop(self):
         """停掉引擎 HTTP 服务（模拟「引擎不可达」，给阻断类断言用）。"""
         self.srv.shutdown()
+        self.srv.server_close()
 
     def start(self):
         """重新拉起引擎服务（必须与 stop() 成对出现，否则后续用例全挂）。"""
@@ -348,6 +348,7 @@ class ExtBridgeE2E(unittest.TestCase):
             raise unittest.SkipTest(f"playwright 未安装：{e}")
 
         cls.tmp = Path(tempfile.mkdtemp(prefix="maskit-e2e-"))
+        cls.addClassCleanup(cls.tearDownResources)
         cls.engine = _Engine(cls.tmp)
         cls.site_srv, cls.site_port = _start_site()
 
@@ -374,14 +375,21 @@ class ExtBridgeE2E(unittest.TestCase):
             raise unittest.SkipTest(f"无法启动带扩展的 Chromium（需要图形会话）：{e}")
 
         cls.sw = cls._wait_sw()
-        # 配置扩展：面板地址 + 令牌 + 把 mock 站点加入白名单
-        cls.sw.evaluate(
-            """(cfg) => chrome.storage.local.set(cfg)""",
-            {"token": EXT_TOKEN, "panelUrl": cls.engine.base, "enabled": True,
-             "enabledSites": ["chatgpt.com", "claude.ai", "deepseek.com", "127.0.0.1"]},
-        )
-        # 动态注册（onInstalled 已跑过一次，但白名单是刚写的 → 手动重同步）
-        cls.sw.evaluate("() => self.syncDynamicScripts()")
+        extension_page = cls.ctx.new_page()
+        try:
+            extension_page.goto(cls.sw.url.rsplit("/", 1)[0] + "/options.html", timeout=10000)
+            res = extension_page.evaluate(
+                """async (cfg) => {
+                    await chrome.storage.local.set(cfg);
+                    return chrome.runtime.sendMessage({ action: 'admin', op: 'resync' });
+                }""",
+                {"token": EXT_TOKEN, "panelUrl": cls.engine.base, "enabled": True,
+                 "enabledSites": ["chatgpt.com", "claude.ai", "deepseek.com", "127.0.0.1"]},
+            )
+            if not res or not res.get("ok") or res.get("failed"):
+                raise AssertionError(f"extension smoke registration failed: {res}")
+        finally:
+            extension_page.close()
 
     @classmethod
     def _wait_sw(cls, timeout=20):
@@ -451,7 +459,7 @@ class ExtBridgeE2E(unittest.TestCase):
                 pass
 
     @classmethod
-    def tearDownClass(cls):
+    def tearDownResources(cls):
         try:
             if cls.ctx:
                 cls.ctx.close()
@@ -464,11 +472,12 @@ class ExtBridgeE2E(unittest.TestCase):
             pass
         try:
             cls.site_srv.shutdown()
+            cls.site_srv.server_close()
         except Exception:
             pass
         try:
             if cls.engine:
-                cls.engine.srv.shutdown()
+                cls.engine.stop()
         except Exception:
             pass
         if cls.tmp:
@@ -1210,17 +1219,28 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-k", dest="pattern", default="", help="只跑名字含该关键词的用例")
     ap.add_argument("-v", dest="verbose", action="store_true", help="逐条打印")
+    ap.add_argument("--smoke", action="store_true", help="只跑门禁用例，跳过也视为失败")
     args = ap.parse_args()
+    if args.smoke and args.pattern:
+        ap.error("--smoke and -k cannot be combined")
 
     loader = unittest.TestLoader()
     if args.pattern:
         loader.testMethodPrefix = "test"
     suite = loader.loadTestsFromTestCase(ExtBridgeE2E)
+    if args.smoke:
+        names = (
+            "test_01_llm_json_body_is_masked_outbound",
+            "test_02_sse_split_placeholder",
+            "test_19_block_on_down_survives_sw_recycle",
+        )
+        suite = unittest.TestSuite(ExtBridgeE2E(name) for name in names)
     if args.pattern:
         suite = unittest.TestSuite(
             t for t in suite if args.pattern.lower() in t.id().lower())
     res = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
-    return 0 if res.wasSuccessful() else 1
+    complete = not args.smoke or (res.testsRun == len(names) and not res.skipped)
+    return 0 if res.wasSuccessful() and complete else 1
 
 
 if __name__ == "__main__":

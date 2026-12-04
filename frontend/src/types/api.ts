@@ -141,7 +141,8 @@ export interface SubscriptionStatusResponse {
   fallback_mode: string
   effective_egress: string
   egress_source: string
-  egress_reachable: boolean
+  /** 最近一次出口代理 TCP 探测。直连或尚未探测时为 null。 */
+  egress_reachable: boolean | null
   ca_cert_exists: boolean
   combined_ca_path: string
   combined_ca_exists: boolean

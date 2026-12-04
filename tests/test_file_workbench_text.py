@@ -587,7 +587,7 @@ finally:
         def cancel_midway(text, sid):
             calls[0] += 1
             if calls[0] >= 5:
-                mgr._cancel_flags[job_c.id].set()
+                mgr.cancel(job_c.id)
             return orig_mask_body(text, sid)
 
         tr.mask_body = cancel_midway

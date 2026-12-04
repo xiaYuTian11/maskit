@@ -25,6 +25,7 @@ onboarding-verification.tmp
 onboarding-hints.json
 onboarding-hints.tmp
 engine/config.json
+engine/file-exports/
 # 冒烟测试语料/脚本（根目录），不是运行时资产。
 _smoke_data/
 ai-coding/

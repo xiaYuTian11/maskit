@@ -6,7 +6,7 @@
 
 1. **日常开发在 `dev` 分支**：所有功能开发、Bug 修复均基于 `dev` 分支进行；
 2. **提交规范**：使用 Conventional Commits：`feat:` / `fix:` / `perf:` / `docs:` / `chore:`；
-3. **本地全量门禁必须全绿**：合并前必须在本地跑通全量 24 项门禁（`python scripts/verify-all.py`）；
+3. **本地全量门禁必须全绿**：合并前须运行 `python scripts/verify-all.py`；
 4. **合并至 `master`**：测试全通后合入 `master`，远端 CI 5 个 job 全绿后方可安排发版；
 5. **正式发版仅在 `master`**：Release 与正式版 Tag 必须且只能在 `master` 分支打出。
 
@@ -18,10 +18,11 @@
 本地跑这一条就等价于全量 CI：
 
 ```bash
-# 0. Python 3.13 + pip install -r requirements.txt（其它版本未验证）
-python -V   # 3.13.x
+# 0. Python 3.13，安装开发依赖和扩展冒烟用的 Chromium
+python -m pip install -r requirements-dev.txt -r requirements-ocr.txt
+python -m playwright install chromium
 
-# 1. 全量门禁（python / frontend / rust / version 四组共 23 项）
+# 1. 全量门禁
 python scripts/verify-all.py
 
 # 只想跑某几组 / 看清单

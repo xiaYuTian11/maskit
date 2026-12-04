@@ -4,6 +4,22 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [Unreleased]
+
+### 更新摘要 / Summary
+
+- 批量下载在后台处理，取消生成后不会再出现成品。
+- Batch downloads use background processing, and canceled jobs no longer produce finished files.
+- 订阅页会显示通道是否就绪以及当前使用的出口。
+- The subscription page shows whether the channel is ready and which route it uses.
+
+### 修复 / Fixed
+
+- 修复文件批量导出的临时包回收，限制并行生成任务，并让取消真正停止发布成品。
+- Fixed temporary ZIP cleanup, bounded file generation concurrency, and prevented canceled jobs from publishing output.
+- 订阅页分别显示通道监听、实际出口和探活状态，出口恢复后自动重连。
+- The subscription page shows listener, effective egress, and probe status separately, with automatic recovery when the egress returns.
+
 ## [0.23.0-beta.1] - 2026-12-04
 
 ### 更新摘要 / Summary

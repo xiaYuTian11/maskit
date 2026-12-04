@@ -269,19 +269,27 @@ export async function downloadJob(id: string, filename: string) {
 }
 
 export async function downloadJobsZip(jobIds: string[], filename = 'maskit-masked-files.zip') {
-  const raw = await shieldFetch<Response>('/api/files/export-zip', {
+  if (isTauri()) {
+    const { save } = await import('@tauri-apps/plugin-dialog')
+    const destPath = await save({ defaultPath: filename, filters: [{ name: 'ZIP', extensions: ['zip'] }] })
+    if (!destPath) return null
+    const result = await shieldFetch<{ path: string }>('/api/files/export-zip', {
+      method: 'POST',
+      body: JSON.stringify({ job_ids: jobIds, dest_path: destPath }),
+      timeoutMs: 0,
+    })
+    return result.path
+  }
+  const { url } = await shieldFetch<{ url: string }>('/api/files/export-zip', {
     method: 'POST',
-    body: JSON.stringify({ job_ids: jobIds }),
-    raw: true,
+    body: JSON.stringify({ job_ids: jobIds, prepare_download: true }),
     timeoutMs: 0,
   })
-  const blob = await raw.blob()
-  const href = URL.createObjectURL(blob)
   const a = document.createElement('a')
-  a.href = href
+  a.href = url
   a.download = filename
   document.body.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(href)
+  return null
 }

@@ -32,6 +32,7 @@ ST_QUEUED = "queued"
 ST_SCANNING = "scanning"
 ST_REVIEW = "awaiting_review"
 ST_APPLYING = "applying"
+ST_CANCELING = "canceling"
 ST_DONE = "done"
 ST_FAILED = "failed"
 ST_CANCELED = "canceled"
@@ -39,20 +40,23 @@ ST_EXPIRED = "expired"
 
 STATES = frozenset({
     ST_CREATED, ST_PROBING, ST_READY, ST_QUEUED, ST_SCANNING, ST_REVIEW,
-    ST_APPLYING, ST_DONE, ST_FAILED, ST_CANCELED, ST_EXPIRED,
+    ST_APPLYING, ST_CANCELING, ST_DONE, ST_FAILED, ST_CANCELED, ST_EXPIRED,
 })
 _TERMINAL = frozenset({ST_DONE, ST_FAILED, ST_CANCELED, ST_EXPIRED})
 # 正在干活的状态：TTL 不打断进行中的扫描/应用（G749）。
-_ACTIVE = frozenset({ST_QUEUED, ST_SCANNING, ST_APPLYING})
+_ACTIVE = frozenset({ST_QUEUED, ST_SCANNING, ST_APPLYING, ST_CANCELING})
 # TTL 档位（分钟）：待确认 60（可配）/ 完成 30 / 失败 10（G749）。
 DONE_TTL_MIN = 30
 FAILED_TTL_MIN = 10
+MAX_EXPORT_BYTES = 2 * 1024**3
+MAX_EXPORTS = 4
+EXPORT_TTL_S = 120
 
 # 操作允许态（G741）。其余组合一律 409。
 OP_STATES = {
     "scan": frozenset({ST_READY, ST_REVIEW, ST_DONE}),
     "apply": frozenset({ST_REVIEW}),
-    "cancel": frozenset({ST_QUEUED, ST_SCANNING, ST_APPLYING}),
+    "cancel": frozenset({ST_QUEUED, ST_SCANNING, ST_APPLYING, ST_CANCELING}),
     "download": frozenset({ST_DONE}),
 }
 
@@ -102,6 +106,12 @@ class FileJob:
     expires_at: float = 0.0
     source_path: str = ""       # 桌面 path 模式的源文件（save 守卫用）
     batch_id: str = ""          # 多文件同批次共享脱敏映射标识
+
+    _cancel: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    def check_canceled(self):
+        if self._cancel.is_set():
+            raise FileWorkbenchError(ST_CANCELED, 409)
 
     def snapshot(self):
         return {
@@ -179,13 +189,15 @@ class JobManager:
         self._jobs = {}
         self._registries = {}      # job_id -> {orig: FileHit}（内存，不落盘）
         self._carriers = {}        # carrier -> {"scan": fn, "apply": fn}
-        self._queue = []           # 等待扫描的 job_id
+        self._queue = {}           # job_id -> (运行态, 工作函数)，按入队顺序
         self._active = 0
-        self._cancel_flags = {}    # job_id -> threading.Event
         self._batch_tables = {}    # batch_id -> shared _TokenTables
         self._batch_locks = {}     # batch_id -> threading.Lock
         self.data_root = Path(data_root)
         self.jobs_dir = self.data_root / "file-jobs"
+        self.exports_dir = self.data_root / "file-exports"
+        self._export_lock = threading.Lock()
+        self._active_exports = set()
         self.cfg = cfg or {}
         self._cfg_loader = cfg_loader
         self.history = history
@@ -210,6 +222,7 @@ class JobManager:
     def _sweep_loop(self):
         while not self._sweep_stop.wait(60):
             try:
+                self.sweep_exports()
                 self.sweep_ttl()
             except Exception:
                 pass
@@ -225,6 +238,49 @@ class JobManager:
     # ---- 目录 ----
     def job_dir(self, job_id):
         return self.jobs_dir / job_id
+
+    def sweep_exports(self):
+        with self._export_lock:
+            self._sweep_exports()
+
+    def _sweep_exports(self):
+        for path in self.exports_dir.glob("fx_*.zip"):
+            if path in self._active_exports:
+                continue
+            try:
+                if time.time() - path.stat().st_mtime >= EXPORT_TTL_S:
+                    path.unlink()
+            except OSError:
+                pass
+
+    def reserve_export(self):
+        with self._export_lock:
+            self._sweep_exports()
+            if len(set(self.exports_dir.glob("fx_*.zip")) | self._active_exports) >= MAX_EXPORTS:
+                raise FileWorkbenchError(E_QUEUE_FULL, 429)
+            self.exports_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = self.exports_dir / ("fx_" + secrets.token_hex(16) + ".zip")
+            self._active_exports.add(path)
+            return path
+
+    def claim_export(self, export_id):
+        with self._export_lock:
+            path = self.exports_dir / (export_id + ".zip")
+            if path in self._active_exports or not path.is_file():
+                raise FileWorkbenchError(E_NOT_FOUND, 404)
+            self._active_exports.add(path)
+            return path
+
+    def finish_export(self, path, keep=False):
+        with self._export_lock:
+            if keep:
+                os.utime(path, None)
+            else:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass  # 延迟到清扫线程重试，例如 Windows 句柄短暂被占用。
+            self._active_exports.discard(path)
 
     def output_path(self, job_id):
         """成品在磁盘上的固定路径（`out/masked<ext>`），不存在返回 None。
@@ -248,7 +304,6 @@ class JobManager:
                       source_path=source_path, batch_id=str(batch_id or ""))
         with self._lock:
             self._jobs[job_id] = job
-            self._cancel_flags[job_id] = threading.Event()
         job._mgr = self          # 载体经此取 cfg / 命中注册表（file_carriers）
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
         return job
@@ -394,30 +449,30 @@ class JobManager:
                                      "当前状态 %s 不允许 %s" % (job.status, op))
 
     # ---- 队列 admission（G742）----
-    def _admit(self, job):
-        """返回 (run_now, position)。队列满抛 FILE_7402；不得「429 但已排队」。"""
+    def _admit(self, job, status, work):
+        """扫描和生成成品共享并发与队列预算。"""
         # @guard G742 并发钳 [1,2]；队满才 429，否则进队回 position。
         if self._active < self.concurrency:
             self._active += 1
-            job.status = ST_SCANNING
+            job.status = status
             job.position = None
-            return True, None
+            return True
         if len(self._queue) >= self.queue_max:
             raise FileWorkbenchError(E_QUEUE_FULL, 429)
-        self._queue.append(job.id)
+        self._queue[job.id] = (status, work)
         job.status = ST_QUEUED
         job.position = len(self._queue)
-        return False, job.position
+        return False
 
     def request_scan(self, job_id, mode="auto", scan_embedded=True):
         with self._lock:
             job = self._require(job_id)
             self._check_op(job, "scan")
+            work = lambda: self._run_scan(job_id, bool(scan_embedded))
+            run_now = self._admit(job, ST_SCANNING, work)
             job.mode = mode
-            job._scan_embedded = bool(scan_embedded)
-            run_now, position = self._admit(job)
         if run_now:
-            self._executor(lambda: self._run_scan(job_id, job._scan_embedded))
+            self._dispatch(job.id, work)
         return job
 
     def _batch_scope(self, batch_id):
@@ -467,6 +522,8 @@ class JobManager:
                 job = self._require(job_id)
                 carrier = self._carriers.get(job.carrier)
                 batch_id = job.batch_id
+                cancel = job._cancel
+                job.check_canceled()
             # G750：未注册载体一律失败，绝不产出原文件冒充成品。
             # @guard G750 fail-closed：扫不了就失败，不写 shield-events，注册表只在内存。
             if carrier is None:
@@ -474,7 +531,6 @@ class JobManager:
                 return
             src = self.job_dir(job_id) / "src.bin"
             staged = self.job_dir(job_id) / "staged.bin"
-            cancel = self._cancel_flags.get(job_id)
             # G745/G746：扫描在隔离作用域内，全局表零污染；后缀登记进活跃注册表。
             # 启用文件任务耐心模式（patient=True）：宁愿慢些等完，也绝不因实时 2s 速率桶截断而漏脱；
             # 若仍发生任何 NER 降级/跳过，必显式记入 warnings 与 coverage。
@@ -546,31 +602,55 @@ class JobManager:
                 pass
             if not batch_id:
                 tr.file_suffix_unregister(job_id)
-            self._release_slot(job_id)
 
-    def _release_slot(self, job_id):
+    def _dispatch(self, job_id, work):
+        started = False
+
+        def run():
+            nonlocal started
+            started = True
+            try:
+                work()
+            finally:
+                self._release_slot()
+
+        try:
+            self._executor(run)
+        except RuntimeError:
+            if started:
+                raise
+            # 无法创建线程时，释放准入额度并给任务记录终态。
+            with self._lock:
+                job = self._require(job_id)
+                if job._cancel.is_set():
+                    self._finish_cancel(job_id)
+                else:
+                    self._fail(job_id, E_FAILCLOSED)
+            self._release_slot()
+
+    def _release_slot(self):
         with self._lock:
-            if self._active > 0:
+            if not self._queue:
                 self._active -= 1
-            nxt = self._queue.pop(0) if self._queue else None
-            if nxt is not None:
-                j = self._jobs.get(nxt)
-                if j is not None and j.status == ST_QUEUED:
-                    self._active += 1
-                    j.status = ST_SCANNING
-                    j.position = None
-                    se = bool(getattr(j, "_scan_embedded", True))
-                    self._executor(lambda jid=nxt, _se=se: self._run_scan(jid, _se))
-            # 重排剩余排位
-            for i, qid in enumerate(self._queue, 1):
-                q = self._jobs.get(qid)
-                if q is not None:
-                    q.position = i
+                return
+            job_id = next(iter(self._queue))
+            status, work = self._queue.pop(job_id)
+            job = self._jobs[job_id]
+            job.status, job.position = status, None
+            self._update_queue_positions()
+        self._dispatch(job_id, work)
+
+    def _update_queue_positions(self):
+        for position, job_id in enumerate(self._queue, 1):
+            self._jobs[job_id].position = position
 
     def _fail(self, job_id, code):
         batch_id = ""
         with self._lock:
             job = self._jobs.get(job_id)
+            if job is not None and job.status == ST_CANCELING:
+                self._finish_cancel(job_id)
+                return
             if job is not None and job.status not in _TERMINAL:
                 job.status = ST_FAILED
                 job.error = code
@@ -587,7 +667,10 @@ class JobManager:
             job = self._jobs.get(job_id)
             if job is not None:
                 job.status = ST_CANCELED
+                job.position = None
+                job.progress = {}
                 batch_id = job.batch_id
+                self._registries.pop(job_id, None)
         self._cleanup_dir(job_id)
         self._record_history(job_id)
         self._maybe_release_batch(batch_id)
@@ -597,14 +680,19 @@ class JobManager:
         with self._lock:
             job = self._require(job_id)
             self._check_op(job, "apply")
-            job.status = ST_APPLYING
-        self._executor(lambda: self._run_apply(job_id, edits, redactions, options))
+            work = lambda: self._run_apply(job_id, edits, redactions, options)
+            run_now = self._admit(job, ST_APPLYING, work)
+        if run_now:
+            self._dispatch(job_id, work)
         return job
 
     def _run_apply(self, job_id, edits, redactions, options):
+        pending = self.job_dir(job_id) / ("output-" + secrets.token_hex(8) + ".pending")
+        job = None
         try:
             with self._lock:
                 job = self._require(job_id)
+                job.check_canceled()
                 carrier = self._carriers.get(job.carrier)
             if carrier is None:
                 self._fail(job_id, E_FAILCLOSED)
@@ -613,10 +701,11 @@ class JobManager:
             out_dir = self.job_dir(job_id) / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
             out = out_dir / _output_name(job.filename)
-            coverage = carrier["apply"](job, str(staged), str(out), edits or [],
+            coverage = carrier["apply"](job, str(staged), str(pending), edits or [],
                                         redactions or [], options or {})
             with self._lock:
-                job = self._require(job_id)
+                job.check_canceled()
+                os.replace(pending, out)
                 if isinstance(coverage, dict):
                     merged_cov = dict(job.coverage or {})
                     merged_cov.update(coverage)
@@ -631,29 +720,29 @@ class JobManager:
                 job.expires_at = time.time() + 30 * 60   # 完成档 30 分钟
             self._record_history(job_id)
         except Exception as e:
-            self._fail(job_id, getattr(e, "code", E_FAILCLOSED))
+            with self._lock:
+                if job is not None and job._cancel.is_set():
+                    self._finish_cancel(job_id)
+                else:
+                    self._fail(job_id, getattr(e, "code", E_FAILCLOSED))
+        finally:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ---- 取消（G741）----
     def cancel(self, job_id):
         with self._lock:
             job = self._require(job_id)
             self._check_op(job, "cancel")
-            flag = self._cancel_flags.get(job_id)
-            if flag is not None:
-                flag.set()
+            job._cancel.set()
             if job.status == ST_QUEUED:
-                # 排队任务立即生效：移出队列。
-                if job_id in self._queue:
-                    self._queue.remove(job_id)
-                job.status = ST_CANCELED
-                batch_id = job.batch_id
-                self._cleanup_dir(job_id)
-                self._record_history(job_id)
-                for i, qid in enumerate(self._queue, 1):
-                    q = self._jobs.get(qid)
-                    if q is not None:
-                        q.position = i
-                self._maybe_release_batch(batch_id)
+                self._queue.pop(job_id)
+                self._update_queue_positions()
+                self._finish_cancel(job_id)
+            else:
+                job.status = ST_CANCELING
         return job
 
     # ---- 下载态校验（G747/G750）----
@@ -668,24 +757,18 @@ class JobManager:
         # @guard G749 先清目录后删记录，Windows 句柄占用退避重试。
         with self._lock:
             job = self._jobs.get(job_id)
-        # 未登记的 id 一律当无操作：job_id 来自 URL，旧实现不先校验就清目录，
-        # 在 `..` 这类相对段上会把清理范围扩到 jobs_dir 之外（2026-11-26 实测
-        # DELETE /api/files/jobs/.. 把 DATA_ROOT 整棵删掉：配置、事件库、证书）。
-        if job is None:
-            return False
-        self._cleanup_dir(job_id)
-        batch_id = ""
-        with self._lock:
-            popped = self._jobs.pop(job_id, None)
-            batch_id = popped.batch_id if popped is not None else ""
+            # 未登记的 id 不能作为目录使用，活跃任务必须先取消。
+            if job is None:
+                return False
+            if job.status in _ACTIVE or job.status in (ST_CREATED, ST_PROBING):
+                raise FileWorkbenchError(E_STATE, 409)
+            self._cleanup_dir(job_id)
+            self._jobs.pop(job_id)
             self._registries.pop(job_id, None)
-            self._cancel_flags.pop(job_id, None)
-            if job_id in self._queue:
-                self._queue.remove(job_id)
         import transparent as tr
         tr.file_suffix_unregister(job_id)
-        self._maybe_release_batch(batch_id)
-        return job is not None
+        self._maybe_release_batch(job.batch_id)
+        return True
 
     def _cleanup_dir(self, job_id):
         import shutil
@@ -727,6 +810,7 @@ class JobManager:
             self._maybe_release_batch(bid)
 
     def startup_cleanup(self, now=None):
+        self.sweep_exports()
         # @guard G749 启动清 >24h 目录，未完成任务标失败（引擎重启即失）。
         now = now or time.time()
         # 启动清 >24h 目录；未完成任务标失败。

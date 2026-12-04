@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine"))
@@ -121,6 +122,47 @@ class KernelTests(unittest.TestCase):
         # 429 不得「已排队」
         self.assertNotIn(j4.id, mgr._queue)
         gate.set()
+
+    def test_scan_and_apply_share_slots_and_cancellation_prevents_publishing(self):
+        pending = []
+        mgr = _make_mgr(self.tmp, queue_max=2, executor=pending.append)
+        self.addCleanup(mgr.stop)
+
+        def apply(job, staged, out, edits, redactions, options):
+            Path(out).write_bytes(b"pending output")
+            mgr.cancel(job.id)
+            self.assertEqual(job.status, fw.ST_CANCELING)
+            self.assertIsNone(mgr.output_path(job.id))
+            return {}
+
+        mgr.register_carrier("text", _stub_scan, apply)
+        first, second = (_ready_job(mgr) for _ in range(2))
+        for job in (first, second):
+            mgr.request_scan(job.id)
+            pending.pop(0)()
+        last = _ready_job(mgr)
+        overflow = _ready_job(mgr)
+        mgr.request_apply(first.id)
+        mgr.request_apply(second.id)
+        mgr.request_scan(last.id)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual((first.status, second.status, last.position), (fw.ST_APPLYING, fw.ST_QUEUED, 2))
+        with self.assertRaises(fw.FileWorkbenchError) as err:
+            mgr.request_scan(overflow.id)
+        self.assertEqual(err.exception.http, 429)
+        self.assertEqual(overflow.status, fw.ST_READY)
+        mgr.cancel(second.id)
+        self.assertEqual(second.status, fw.ST_CANCELED)
+        self.assertEqual(last.position, 1)
+        pending.pop(0)()
+        self.assertEqual(first.status, fw.ST_CANCELED)
+        self.assertFalse(mgr.job_dir(first.id).exists())
+        with self.assertRaises(fw.FileWorkbenchError):
+            mgr.check_download(first.id)
+        self.assertEqual(last.status, fw.ST_SCANNING)
+        pending.pop(0)()
+        self.assertEqual(last.status, fw.ST_REVIEW)
+        self.assertEqual(mgr._active, 0)
 
     def test_g749_ttl_cleanup(self):
         """Case G749: TTL 到期 expired 清目录、启动清孤儿、删除先目录后记录（FILE_7409）。"""
@@ -655,6 +697,7 @@ class PanelTests(unittest.TestCase):
             for jid in ids:
                 self.assertEqual(mgr.get_job(jid).status, fw.ST_DONE)
 
+            before = set(mgr.exports_dir.glob("*.zip"))
             zr = self.client.post("/api/files/export-zip", headers=self.auth, json={"job_ids": ids})
             self.assertEqual(zr.status_code, 200)
             with zipfile.ZipFile(io.BytesIO(zr.data)) as zf:
@@ -665,9 +708,52 @@ class PanelTests(unittest.TestCase):
                     self.assertNotIn(phone, txt)
                     self.assertNotIn(secret, txt)
             zr.close()
+            self.assertEqual(set(mgr.exports_dir.glob("*.zip")), before)
         finally:
             for jid in ids:
                 self.client.delete(f"/api/files/jobs/{jid}", headers=self.auth)
+
+    def test_export_lease_auth_limit_abort_and_sweep(self):
+        with tempfile.TemporaryDirectory(prefix="fw-export-") as tmp:
+            mgr = _make_mgr(tmp)
+            self.addCleanup(mgr.stop)
+            job = _ready_job(mgr)
+            mgr.request_scan(job.id)
+            mgr.request_apply(job.id)
+            payload = {"job_ids": [job.id], "prepare_download": True}
+            with mock.patch.object(self.panel, "_file_manager", return_value=mgr):
+                with mock.patch.object(fw, "MAX_EXPORT_BYTES", 1):
+                    response = self.client.post("/api/files/export-zip", headers=self.auth, json=payload)
+                self.assertEqual(response.status_code, 413)
+                self.assertEqual(response.json["error"], "file_export_too_large")
+                self.assertFalse(list(mgr.exports_dir.glob("*.zip")))
+
+                response = self.client.post("/api/files/export-zip", headers=self.auth, json=payload)
+                self.assertEqual(response.status_code, 200)
+                url = response.json["url"]
+                self.assertEqual(self.client.get(url.split("?")[0]).status_code, 403)
+                transfer = self.client.get(url, buffered=False)
+                self.assertEqual(transfer.status_code, 200)
+                self.assertEqual(transfer.headers["Cache-Control"], "no-store")
+                self.assertEqual(len(list(mgr.exports_dir.glob("*.zip"))), 1)
+                transfer.close()
+                self.assertEqual(self.client.get(url).status_code, 403)
+                self.assertFalse(list(mgr.exports_dir.glob("*.zip")))
+
+                response = self.client.post("/api/files/export-zip", headers=self.auth, json=payload)
+                self.assertEqual(response.status_code, 200)
+                archive, = mgr.exports_dir.glob("*.zip")
+                stale = time.time() - fw.EXPORT_TTL_S - 1
+                os.utime(archive, (stale, stale))
+                mgr.sweep_exports()
+                self.assertFalse(archive.exists())
+
+                dest = Path(tmp) / "chosen.zip"
+                response = self.client.post("/api/files/export-zip", headers=self.auth,
+                                            json={"job_ids": [job.id], "dest_path": str(dest)})
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(dest.is_file())
+                self.assertFalse(list(mgr.exports_dir.glob("*.zip")))
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ def _font(size, cjk=True):
 
 
 def _case(name, lines, size=28, spacing=70, pad=40, width=1200, bg=(255, 255, 255),
-          fg=(0, 0, 0), blur=0.0, rotate=0, geometry_ok=True):
+          fg=(0, 0, 0), blur=0.0, rotate=0):
     """生成一张图 + 每个敏感实体的真值字形框。"""
     from PIL import Image, ImageDraw, ImageFilter
     height = pad * 2 + spacing * len(lines)
@@ -95,11 +95,18 @@ def _case(name, lines, size=28, spacing=70, pad=40, width=1200, bg=(255, 255, 25
     if blur:
         im = im.filter(ImageFilter.GaussianBlur(blur))
     if rotate:
+        from PIL import ImageOps
+        gray = im.convert("L")
+        for item in truth:
+            glyphs = ImageOps.invert(gray.crop(item["bbox"])).point(lambda p: 255 if p > 127 else 0)
+            mask = Image.new("L", im.size)
+            mask.paste(glyphs, item["bbox"][:2])
+            item["rotated_mask"] = mask.rotate(rotate, expand=True, fillcolor=0)
         im = im.rotate(rotate, expand=True, fillcolor=bg)
     buf = io.BytesIO()
     im.save(buf, "PNG")
     return {"name": name, "bytes": buf.getvalue(), "truth": truth,
-            "lines": lines, "size": im.size, "geometry_ok": geometry_ok}
+            "lines": lines, "size": im.size, "geometry_ok": not rotate}
 
 
 def dataset():
@@ -116,10 +123,9 @@ def dataset():
         _case("dark_mode", ["手机：13800138000", "姓名：张测试"], size=28,
               bg=(18, 18, 22), fg=(235, 235, 235)),
         _case("blurred", ["手机：13800138000"], size=30, blur=1.0),
-        # 5° 旋转：真值字形框在旋转后无法精确映射（除非复刻 PIL 的仿射），
-        # 因此只统计 CER/延迟，不参与"遮全率/IoU"（否则测的是评测脚本的误差）。
+        # 旋转后的字形由像素掩模验证遮全率，矩形 IoU 仍仅使用正排样例。
         _case("rotated5", ["手机：13800138000", "身份证：110101199003074514"], size=26,
-              rotate=5, geometry_ok=False),
+              rotate=5),
     ]
     return cases
 
@@ -157,8 +163,9 @@ def evaluate(verbose=True):
     import locator as L
     import transparent as tr
     import visual_redactor as vr
-    from PIL import Image
+    from PIL import Image, ImageChops
 
+    vr.configure(engine="local", allow_remote=False)
     tr._known_reset_for_tests()
     # 预热：模型加载 0.6~1s 不该算进单图延迟（生产里也是启动时预热）
     try:
@@ -186,7 +193,23 @@ def evaluate(verbose=True):
         ms = (time.perf_counter() - t0) * 1000
 
         covered, ious, missed = 0, [], []
+        remaining_ink = None
+        if not case["geometry_ok"]:
+            result = vr.redact_image_bytes(case["bytes"], "ext:eval", tr,
+                                            deadline=time.monotonic() + 60, hint_name="rotation.png")
+            if result["mode"] != vr.MODE_REDACTED:
+                rows.append({"name": case["name"], "error": "rotation_output_unavailable", "ms": ms})
+                continue
+            with Image.open(io.BytesIO(result["bytes"])) as output:
+                remaining_ink = output.convert("L").point(lambda p: 255 if p < 128 else 0)
         for item in case["truth"]:
+            if remaining_ink is not None:
+                target = item["rotated_mask"]
+                if target.getbbox() and ImageChops.multiply(target, remaining_ink).getbbox() is None:
+                    covered += 1
+                else:
+                    missed.append(item["text"])
+                continue
             hit = [r for r in rects if _covers(r.quad, item["bbox"])]
             if hit:
                 covered += 1
@@ -202,7 +225,7 @@ def evaluate(verbose=True):
                 ix1, iy1 = max(r.quad[0], item["bbox"][0]), max(r.quad[1], item["bbox"][1])
                 ix2, iy2 = min(r.quad[2], item["bbox"][2]), min(r.quad[3], item["bbox"][3])
                 inside += max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-        overmask = 1.0 - (inside / painted) if painted > 0 else 0.0
+        overmask = 1.0 - (inside / painted) if painted > 0 and case["geometry_ok"] else 0.0
 
         rows.append({
             "name": case["name"],
@@ -223,8 +246,8 @@ def evaluate(verbose=True):
 
     ok_rows = [r for r in rows if "error" not in r]
     geo_rows = [r for r in ok_rows if r.get("geometry_ok", True)]
-    total_entities = sum(r["entities"] for r in geo_rows)
-    total_covered = sum(r["covered"] for r in geo_rows)
+    total_entities = sum(r["entities"] for r in ok_rows)
+    total_covered = sum(r["covered"] for r in ok_rows)
     late = sorted(r["ms"] for r in ok_rows)
     report = {
         "cases": rows,
@@ -251,13 +274,7 @@ def evaluate(verbose=True):
                   % (r["name"], r["entities"], r["covered"], r["cer"] * 100,
                      r["iou_mean"], r["overmask"], r["verified"], r["ms"]))
             if r["missed"]:
-                if r.get("geometry_ok", True):
-                    print("   漏遮：%s" % ", ".join(r["missed"][:4]))
-                else:
-                    # 旋转用例的真值框本身不准（见 dataset 注释），不算漏遮；
-                    # 但完全没框出实体仍是回归信号，保持可见。
-                    print("   （旋转用例，不参与几何统计；未覆盖真值：%s）"
-                          % ", ".join(r["missed"][:4]))
+                print("   漏遮实体数：%d" % len(r["missed"]))
         print("-" * 86)
         print("实体遮全率 %.3f | 召回 %.3f | CER max %.2f%% | IoU 均值 %.3f / 最小 %.3f"
               % (report["coverage"], report["recall"], report["cer_max"] * 100,

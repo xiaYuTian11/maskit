@@ -715,6 +715,7 @@ def apply_ooxml(job, staged, out, edits, redactions, options):
     with zipfile.ZipFile(staged) as zin, \
             zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
+            job.check_canceled()
             fn = item.filename
             if _is_embedding(fn):
                 if keep_embedded:
@@ -841,6 +842,7 @@ def apply_text(job, staged, out, edits, redactions, options):
     except UnicodeEncodeError:
         out_bytes = text.encode("utf-8")
         warnings.append("text_encoding_utf8_fallback")
+    job.check_canceled()
     with open(out, "wb") as f:
         f.write(out_bytes)
     cov = {"masked": len(hits)}

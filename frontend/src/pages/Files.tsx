@@ -89,6 +89,7 @@ type TranslateF = ReturnType<typeof useI18n>['tf']
 const ERROR_KEYS: Record<string, string> = {
   FILE_7401: 'files.err.state',
   FILE_7402: 'files.err.queueFull',
+  file_export_too_large: 'files.err.exportTooLarge',
   FILE_7403: 'files.err.tooLarge',
   FILE_7408: 'files.err.saveDest',
   FILE_7410: 'files.err.failClosed',
@@ -256,6 +257,9 @@ export default function FilesPage() {
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<{ cur: number; total: number } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [exportingZip, setExportingZip] = useState(false)
+  const batchApplyRef = useRef<AbortController | null>(null)
+  useEffect(() => () => batchApplyRef.current?.abort(), [])
   const [history, setHistory] = useState<FileHistoryEntry[]>([])
   const [historyOpen, setHistoryOpen] = useState(false)
 
@@ -781,7 +785,7 @@ export default function FilesPage() {
   }
 
   const doApplyAll = async () => {
-    if (reviewJobs.length === 0) return
+    if (reviewJobs.length === 0 || batchApplyRef.current) return
     const payloads: { job: FileJobView; edits: TextEdit[] }[] = []
     for (const j of reviewJobs) {
       const built = buildEditsForJob(j.id)
@@ -796,21 +800,32 @@ export default function FilesPage() {
     setSavedPath('')
     let okCount = 0
     const errs: string[] = []
+    const batch = new AbortController()
+    batchApplyRef.current = batch
     try {
       for (const { job, edits } of payloads) {
-        try {
-          const res = await applyJob(
-            job.id,
-            edits,
-            redactionsByJob[job.id] || [],
-            optionsByJob[job.id] || defaultOptions(),
-          )
-          okCount += 1
-          setJobs((prev) => prev.map((x) => (x.id === res.job.id ? res.job : x)))
-          setSelected((prev) => (prev?.id === res.job.id ? res.job : prev))
-        } catch (e: unknown) {
-          errs.push(`${job.filename}: ${describeRequestError(e, tf)}`)
+        while (!batch.signal.aborted) {
+          try {
+            const res = await applyJob(
+              job.id,
+              edits,
+              redactionsByJob[job.id] || [],
+              optionsByJob[job.id] || defaultOptions(),
+            )
+            if (batch.signal.aborted) return
+            okCount += 1
+            setJobs((prev) => prev.map((x) => (x.id === res.job.id ? res.job : x)))
+            setSelected((prev) => (prev?.id === res.job.id ? res.job : prev))
+          } catch (e: unknown) {
+            if ((e as { code?: string })?.code === 'FILE_7402') {
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 1000))
+              continue
+            }
+            errs.push(`${job.filename}: ${describeRequestError(e, tf)}`)
+          }
+          break
         }
+        if (batch.signal.aborted) return
       }
       refreshJobs()
       if (errs.length > 0) {
@@ -821,7 +836,8 @@ export default function FilesPage() {
         }))
       }
     } finally {
-      setBusy(false)
+      if (!batch.signal.aborted) setBusy(false)
+      if (batchApplyRef.current === batch) batchApplyRef.current = null
     }
   }
 
@@ -890,12 +906,17 @@ export default function FilesPage() {
   }
 
   const doDownloadZip = async () => {
-    if (doneJobs.length === 0) return
+    if (doneJobs.length === 0 || exportingZip) return
     setNotice('')
+    setSavedPath('')
+    setExportingZip(true)
     try {
-      await downloadJobsZip(doneJobs.map((j) => j.id))
+      const path = await downloadJobsZip(doneJobs.map((j) => j.id))
+      if (path) setSavedPath(path)
     } catch (e: unknown) {
       setNotice(describeRequestError(e, tf))
+    } finally {
+      setExportingZip(false)
     }
   }
 
@@ -1384,7 +1405,7 @@ export default function FilesPage() {
               </Button>
             ) : null}
             {doneJobs.length >= 2 ? (
-              <Button variant="outline" size="sm" onClick={doDownloadZip}>
+              <Button variant="outline" size="sm" onClick={doDownloadZip} loading={exportingZip} disabled={exportingZip}>
                 <Archive className="mr-1.5 h-4 w-4" /> {tf('files.downloadZip', { n: doneJobs.length })}
               </Button>
             ) : null}
@@ -1749,7 +1770,7 @@ export default function FilesPage() {
                           <Ban className="mr-1.5 h-4 w-4" /> {t('files.cancel')}
                         </Button>
                       ) : null}
-                      <Button size="sm" variant="ghost" onClick={doDelete}>
+                      <Button size="sm" variant="ghost" onClick={doDelete} disabled={canCancel || selected.status === 'canceling'}>
                         <Trash2 className="mr-1.5 h-4 w-4" /> {t('files.delete')}
                       </Button>
                     </div>

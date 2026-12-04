@@ -83,6 +83,7 @@ debug-*.log
 # 任务目录含原始/中间/成品字节，历史只存打码文件名；都不属于源码。
 engine/file-jobs/
 engine/file-jobs.json
+engine/file-exports/
 
 # Node / Frontend
 frontend/node_modules/

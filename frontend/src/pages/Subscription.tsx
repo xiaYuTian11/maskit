@@ -199,7 +199,9 @@ export default function SubscriptionPage() {
     }, 1800)
   }
 
-  const subscriptionRunning = Boolean(status?.subscription_running ?? subData?.subscription_running)
+  const subscriptionListening = Boolean(status?.subscription_port_listening ?? subData?.listening)
+  const egressReachable = subData?.egress_reachable
+  const subscriptionReady = subscriptionListening && Boolean(subData?.egress_source) && egressReachable !== false
   const proxyRunning = Boolean(status?.proxy_running ?? subData?.proxy_running)
   const remoteMode = subData?.supported === false || Boolean(subData?.remote_mode)
   const unsupportedHint = subData?.unsupported_reason === 'subscription_local_capture_not_supported'
@@ -226,20 +228,19 @@ export default function SubscriptionPage() {
   })()
 
   useEffect(() => {
-    if (subscriptionRunning || subErrorRaw || !subCfg.enabled || !proxyRunning) {
+    if (subscriptionReady || subErrorRaw || !subCfg.enabled || !proxyRunning) {
       setStartingGrace(false)
       if (graceTimerRef.current !== null) {
         window.clearTimeout(graceTimerRef.current)
         graceTimerRef.current = null
       }
     }
-  }, [subscriptionRunning, subErrorRaw, subCfg.enabled, proxyRunning])
+  }, [subscriptionReady, subErrorRaw, subCfg.enabled, proxyRunning])
   const egressMode = (subCfg.egress_mode || 'auto') as 'auto' | 'custom' | 'direct'
   const uiEgressMode = draftMode ?? egressMode
   const uiEgressUrl = draftEgressUrl ?? (subCfg.egress_url ?? '')
   const effectiveEgress = subData?.effective_egress || ''
-  const egressSource = subData?.egress_source || 'direct'
-  const egressReachable = subData?.egress_reachable ?? true
+  const egressSource = subData?.egress_source || ''
 
   const doCopy = async (key: string, text: string) => {
     if (!text) return
@@ -506,12 +507,19 @@ export default function SubscriptionPage() {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="flex flex-col gap-3 rounded-lg border border-success/30 bg-success/10 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className={cn(
+                      'flex flex-col gap-3 rounded-lg border p-3.5 sm:flex-row sm:items-center sm:justify-between',
+                      subscriptionReady ? 'border-success/30 bg-success/10' : 'border-border bg-muted/30',
+                    )}>
                       <div className="flex min-w-0 items-start gap-2.5">
-                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" />
+                        {subscriptionReady
+                          ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success-ink" />
+                          : <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
                         <div className="min-w-0 space-y-1">
                           <p className="text-xs font-medium text-foreground">
-                            {tf('subscription.activeBanner', { cmd: profile.command_hint || profile.id })}
+                            {subscriptionReady
+                              ? tf('subscription.activeBanner', { cmd: profile.command_hint || profile.id })
+                              : t('subscription.configuredBanner')}
                           </p>
                           <p className="text-2xs leading-relaxed text-muted-foreground">{t('subscription.automaticHint')}</p>
                           {advancedOpen && <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
@@ -556,13 +564,13 @@ export default function SubscriptionPage() {
                       </div>
                     )}
 
-                    {!remoteMode && proxyRunning && !subscriptionRunning && subCfg.enabled && (Boolean(subErrorRaw) || !startingGrace) && (
+                    {!remoteMode && proxyRunning && !subscriptionReady && subCfg.enabled && (Boolean(subErrorRaw) || egressReachable === false || !startingGrace) && (
                       <div
                         role="status"
                         className="flex items-start gap-2 rounded-md border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning-ink"
                       >
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>{subErrorText}</span>
+                        <span>{egressReachable === false && !subErrorRaw ? t('subscription.errEgressUnreachable') : subErrorText}</span>
                       </div>
                     )}
 
@@ -627,14 +635,19 @@ export default function SubscriptionPage() {
                         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
                           127.0.0.1:{portNum}
                         </code>
+                        <span>{t(subscriptionListening ? 'subscription.listening' : 'subscription.notListening')}</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <span className="text-muted-foreground">{t('subscription.egressLabel')}</span>
                         <span className="font-mono text-[11px]">
-                          {effectiveEgress || t('settings.subscription.egressSrcDirect')}
+                          {effectiveEgress || t(egressSource === 'direct'
+                            ? 'settings.subscription.egressSrcDirect' : 'subscription.noActiveEgress')}
                         </span>
-                        <span className="text-2xs text-muted-foreground">({egressSourceLabel(egressSource)})</span>
-                        {!egressReachable && (
+                        {egressSource && egressSource !== 'direct' && (
+                          <span className="text-2xs text-muted-foreground">({egressSourceLabel(egressSource)})</span>
+                        )}
+                        {egressReachable === true && <Badge variant="outline">{t('subscription.egressProbeOk')}</Badge>}
+                        {egressReachable === false && (
                           <Badge variant="outline" className="border-destructive/40 bg-destructive/10 text-2xs text-destructive-ink">
                             {t('settings.subscription.egressUnreachable')}
                           </Badge>

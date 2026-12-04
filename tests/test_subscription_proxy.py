@@ -1255,6 +1255,34 @@ class SubscriptionEgressDegradationTests(unittest.TestCase):
       3. 以 `--mode regular` 降级跑起来时必须留下日志痕迹，不得静默。
     """
 
+    def test_status_reports_actual_proxy_probe_even_when_process_is_alive(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"].update(enabled=True, egress_mode="custom",
+                                         egress_url="http://127.0.0.1:18978")
+        running_url = "http://127.0.0.1:18979"
+        p = mock.Mock(poll=lambda: None)
+        client = panel.app.test_client()
+        headers = {"X-Shield-Token": panel.API_TOKEN}
+        with mock.patch.dict(panel._subscription, {"p": p, "runtime_egress": running_url,
+                                                   "egress_source": "custom"}), \
+             mock.patch.object(panel, "load_config", return_value=cfg), \
+             mock.patch.object(panel, "_listening_port_pids", return_value={}), \
+             mock.patch.object(panel, "_probe_tcp_reachable", return_value=False) as probe:
+            data = client.get("/api/subscription/status", headers=headers).get_json()
+            probe.assert_called_once_with("127.0.0.1", 18979)
+            self.assertTrue(data["subscription_running"])
+            self.assertFalse(data["listening"])
+            self.assertFalse(data["egress_reachable"])
+            self.assertEqual(data["effective_egress"], running_url)
+
+            panel._subscription.update(runtime_egress="", egress_source="direct")
+            probe.reset_mock()
+            data = client.get("/api/subscription/status", headers=headers).get_json()
+            probe.assert_not_called()
+            self.assertIsNone(data["egress_reachable"])
+            self.assertEqual(data["egress_source"], "direct")
+
     def test_auto_mode_all_candidates_unreachable_is_not_direct(self):
         _isolate_panel_and_db(self)
         cfg = panel.default_config()

@@ -616,7 +616,6 @@ def apply_pdf(job, staged, out, edits, redactions, options):
         from pypdf import PdfReader, PdfWriter
         reader = PdfReader(io.BytesIO(raw))
         writer = PdfWriter(clone_from=reader)
-        doc = pr._open_document(raw)
     except Exception:
         raise fw.FileWorkbenchError(E_APPLY, 422)
     warnings = list(manifest.get("warnings") or [])
@@ -637,6 +636,7 @@ def apply_pdf(job, staged, out, edits, redactions, options):
     rendered = []
     rasterized = 0
     for page in pages:
+        job.check_canceled()
         if not _page_needs_raster(page, kept, redactions, warnings,
                                   dismissed=dismissed, cred_hit_ids=cred_hit_ids):
             rendered.append(None)
@@ -667,8 +667,12 @@ def apply_pdf(job, staged, out, edits, redactions, options):
         boxes.extend(_page_redactions(redactions, page.get("page")))
         _paint(image, boxes)
         rendered.append((pr._jpeg(image), image.size))
-    out_bytes = pr._compose(writer, rendered, doc)
-    doc.close()
+    job.check_canceled()
+    doc = pr._open_document(raw)
+    try:
+        out_bytes = pr._compose(writer, rendered, doc)
+    finally:
+        doc.close()
     if out_bytes is None:
         raise fw.FileWorkbenchError(E_RASTER, 422)
     with open(out, "wb") as f:
@@ -901,6 +905,7 @@ def apply_image(job, staged, out, edits, redactions, options):
     fmt = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP",
            "bmp": "BMP", "tif": "TIFF", "tiff": "TIFF"}.get(ext, "PNG")
     keep_icc = bool(options.get("keep_icc"))
+    job.check_canceled()
     icc = (meta.binary_info.get("icc_profile") if meta is not None else None)
     buf = io.BytesIO()
     try:
