@@ -4,19 +4,31 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
-## [0.23.0-beta.1] - 2026-12-02
+## [0.23.0-beta.1] - 2026-12-04
 
 ### 更新摘要 / Summary
 - 新增默认关闭的订阅接入与 Beta 更新选项，右上角总开关统一启停，测试版不影响稳定版更新。
-- 隔离新旧代理通道的出口与故障，简化订阅配置页并说明自动生效条件。
+- 订阅通道在代理不可达时改为明确提示并暂停转发，不再悄悄直连，代理恢复后自动重连。
 - Added opt-in subscription access and Beta updates, with one top-right switch and stable update isolation.
-- Isolated proxy egress and failures, simplified subscription setup, and clarified automatic startup requirements.
+- The subscription channel now pauses with a clear notice instead of silently going direct when the proxy is unreachable, and reconnects once it is back.
 
 ### 新增与修复 / Added and fixed
 - 订阅使用独立回环通道，端口或出口故障不影响旧代理；暂停订阅明确阻断，Docker 与远程接入限制清晰提示。
 - Added an isolated loopback subscription channel so port or egress failures do not affect the existing proxy; paused access is blocked and remote limits are explicit.
+- 修复开机时软件先于代理工具启动会导致订阅通道长期直连的问题：出口不可达时不再当作「用户选择直连」，且代理就绪后自动恢复转发。
+- Fixed a case where starting the app before the proxy tool left the subscription channel on a direct connection for good: an unreachable egress is no longer treated as a deliberate direct choice, and forwarding recovers once the proxy is up.
+- 订阅页现在显示实际生效的出口与连通状态，不再只展示配置里期望的值。
+- The subscription page now reports the egress actually in use and whether it is reachable, instead of only the configured value.
 - 收紧订阅请求的协议豁免边界，补齐响应代码与引用信息还原，避免并行文本块相互串字。
 - Tightened subscription protocol exemptions and restored response code and citations without mixing parallel text blocks.
+- 补齐附件与媒体载体的校验边界，避免伪装载体漏检；支持无用户名的连接串，并收紧密钥计数词的放行范围。
+- Hardened attachment and media carrier checks so disguised carriers cannot slip through; accepted connection strings without a username and narrowed the exemption for key-count words.
+- 修复官方订阅证书自愈与切换等待，收紧邮箱后缀与短机构词误报，日志折叠不再丢失阻断来源。
+- Fixed subscription certificate self-healing and toggle waiting, reduced false positives on email suffixes and short organization words, and kept the blocking source when log rows are merged.
+- 修复托盘唤醒后窗口不显示、二次启动卡死与覆盖安装失败的问题。
+- Fixed the window not reappearing after tray wake-up, hangs on a second launch, and failures when installing over an existing version.
+- 简化订阅卡片为单一启停按钮；修复非 Windows 下命令封装脚本的路径处理与端口探测。
+- Simplified the subscription card to a single toggle and fixed command wrapper path handling and port probing on non-Windows systems.
 - Beta 更新默认关闭，独立清单与通道缓存防止误推，版本比较正确区分测试版与正式版。
 - Beta updates default off, with separate manifests and cache identity to prevent accidental rollout and correct prerelease ordering.
 

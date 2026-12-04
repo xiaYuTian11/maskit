@@ -835,6 +835,7 @@ _subscription_sync_job = {"cfg": None, "running": False}
 _subscription_sync_idle = threading.Event()
 _subscription_sync_idle.set()
 _subscription = {"p": None, "generation": 0, "signature": None,
+                 "runtime_signature": None, "runtime_egress": "", "egress_source": "",
                  "port": SUBSCRIPTION_PORT, "standby": None,
                  "last_error": "", "restarts": 0}
 lock = threading.Lock()
@@ -3011,6 +3012,7 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
     mode = sub.get("egress_mode") or "auto"
     if mode == "direct":
         return "", "direct", True
+    first_unreachable = ""
     if mode == "custom":
         raw_url = str(sub.get("egress_url") or "").strip()
         spec = parse_egress_proxy(raw_url)
@@ -3028,6 +3030,8 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
         if spec and norm and not _points_to_self_proxy(norm, c):
             if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
                 return norm, "config_egress", True
+            # 候选存在但探活失败：记住它，最后用来区分「不可达」与「显式直连」。
+            first_unreachable = first_unreachable or norm
     env_up = detect_upstream()
     if env_up and not _points_to_self_proxy(env_up, c):
         spec = parse_egress_proxy(env_up)
@@ -3035,6 +3039,7 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
         if spec and norm:
             if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
                 return norm, "env_upstream", True
+            first_unreachable = first_unreachable or norm
     win_up = _detect_wininet_proxy(c)
     if win_up and not _points_to_self_proxy(win_up, c):
         spec = parse_egress_proxy(win_up)
@@ -3042,15 +3047,40 @@ def _resolve_subscription_egress(cfg=None, probe=True, fresh=False):
         if spec and norm:
             if not probe or _probe_tcp_reachable(spec[1][0], spec[1][1], fresh=fresh):
                 return norm, "system_proxy", True
+            first_unreachable = first_unreachable or norm
+    # auto 模式把所有候选都探过了。走到这里有两种完全不同的处境，必须分开报：
+    #   · 一个候选都没有（用户没配代理、系统也没开）→ 真·直连，reachable=True，正常放行；
+    #   · 有候选但全不可达（开机时 Maskit 先于代理软件启动）→ 这是**故障**，
+    #     必须返回 reachable=False，让调用方按 fail-closed 处理。
+    # 此前两种情况都返回 `("", "direct", True)`，于是「代理还没起来」被当成
+    # 「用户选了直连」，订阅通道静默以 --mode regular 直连出网，且面板显示正常。
+    # 实测事故 2026-12-04：重启电脑后 Maskit 09:14:41 起、Clash 09:27:50 才起，
+    # agy 经 5803 全程 TLS handshake timeout，用户无从发现。
+    if first_unreachable:
+        return "", "auto_unreachable", False
     return "", "direct", True
 
 
-def _subscription_restart_signature(cfg):
-    """Only enabled subscription settings can affect its own process."""
+def _subscription_restart_signature(cfg, probe=False, fresh=False):
+    """Only enabled subscription settings can affect its own process.
+
+    `probe` 决定这个签名回答的是哪个问题：
+      · probe=False（默认）：**配置**视角——用户把出口配成了什么。配置保存路径用它
+        判断「要不要重建订阅通道」，只读配置、不探活，避免探活抖动误触发重建。
+      · probe=True：**实际运行**视角——真正传给 mitmdump 的 `--mode upstream:<url>`
+        会是哪个地址。watchdog 必须用这一口径，否则「配置没变」会被当成「运行正确」。
+
+    为什么必须分开（2026-12-04 实测事故）：`_sync_subscription_proxy` 启动子进程时
+    用 `probe=True, fresh=True` 决定 `--mode`，却把 `probe=False` 的签名存进
+    `_subscription["signature"]`。开机时代理软件还没起来 → 探活失败 → 起成
+    `--mode regular`（直连）；此后配置一直没变，签名恒等，watchdog 每轮都判
+    「healthy 且签名一致」直接 continue，**永远不会把直连纠正回走代理**。
+    用户唯一出路是手动停止再启动代理。
+    """
     sub = normalize_subscription_proxy_config((cfg or {}).get("subscription_proxy"))
     if not sub.get("enabled"):
         return (False,)
-    eg_url, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
+    eg_url, _src, _ok = _resolve_subscription_egress(cfg, probe=probe, fresh=fresh)
     return (True, sub["port"], sub.get("egress_mode"), eg_url,
             tuple(subscription_mitm_hosts(sub)))
 
@@ -4114,6 +4144,9 @@ def _stop_subscription_proxy(standby=False, cfg=None):
             server.shutdown()
             server.server_close()
         _subscription["signature"] = None
+        _subscription["runtime_signature"] = None
+        _subscription["runtime_egress"] = ""
+        _subscription["egress_source"] = ""
         if standby and not REMOTE_MODE:
             _subscription["port"] = _subscription_port(cfg)
             try:
@@ -4151,7 +4184,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
             main_ports = set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}
             if port in main_ports or _listening_port_pids({port}, fresh=True):
                 raise ValueError(f"subscription_port_occupied:{port}")
-            eg_url, _src, reachable = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            eg_url, eg_src, reachable = _resolve_subscription_egress(cfg, probe=True, fresh=True)
             if not reachable:
                 raise ValueError("subscription_egress_unreachable")
             args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py"),
@@ -4160,6 +4193,10 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
                     "--set", "flow_detail=0", "--set", "termlog_verbosity=warn",
                     "--set", "connection_strategy=lazy",
                     "--set", f"http2={'true' if cfg.get('http2', False) else 'false'}"]
+            # 实际运行口径：`--mode upstream:<url>` 用的是探活后的 eg_url，所以运行态
+            # 签名必须用同一口径（probe=True）重算，不能沿用配置口径的 `signature`。
+            # 两者不一致时 watchdog 会把「直连中」误判为「运行正常」，永不纠正。
+            runtime_signature = _subscription_restart_signature(cfg, probe=True, fresh=False)
             # TLS filtering lives in the addon, so profile changes cannot broaden the old proxy.
             child_env = _child_env_for_mitmdump()
             child_env["MASKIT_SUBSCRIPTION_SIDECAR"] = "1"
@@ -4179,7 +4216,20 @@ def _sync_subscription_proxy(cfg, force=False, watch=True):
                 # The port was checked before spawn, and process liveness is checked above.
                 if port in live:
                     _subscription["signature"] = signature
+                    # 运行态口径：watchdog 用它回答「现在真的在走代理吗」。
+                    _subscription["runtime_signature"] = runtime_signature
+                    _subscription["runtime_egress"] = eg_url
+                    _subscription["egress_source"] = eg_src
                     _subscription["last_error"] = ""
+                    # 降级必须留痕（AGENTS.md §3.8 同纪律）：以 --mode regular 直连跑起来
+                    # 却一声不吞，用户就只能看到「面板显示已启用 + 自动出口」，
+                    # 实际流量并未过代理。默认配置下 egress_proxy 是开的，走到这里
+                    # 几乎只可能是「代理暂时不可达」，属于需要用户知道的事件。
+                    if not eg_url and sub.get("egress_mode") != "direct":
+                        _emit_log(
+                            f"[panel] 订阅通道未走出口代理（mode={sub.get('egress_mode')} "
+                            f"source={eg_src or 'none'}），当前直连出站；代理就绪后会自动重建"
+                        )
                     generation = _subscription["generation"]
                     if watch:
                         threading.Thread(target=_subscription_watchdog, args=(generation,), daemon=True).start()
@@ -4204,7 +4254,19 @@ def _subscription_watchdog(generation):
             if generation != _subscription["generation"] or not state.get("proxy_requested"):
                 return
             healthy = _subscription_running() and _subscription["port"] in _listening_port_pids({_subscription["port"]}, fresh=True)
-            if healthy and _subscription_restart_signature(cfg) == _subscription.get("signature"):
+            # 用**运行态**口径复核，不能用配置签名：
+            #   · 配置签名只回答「用户把出口配成了什么」，开机时探活失败导致的
+            #     `--mode regular` 降级完全不影响它，于是配置一直没变、签名恒等，
+            #     healthy 又为真 → 每轮直接 continue，直连状态永不纠正。
+            #   · 运行态签名把「实际 --mode 用的 eg_url」算进去（probe=True 重探），
+            #     代理就绪后它从 "" 变成真实地址，与记录的运行态不等 → 触发重建。
+            # 两种变化都要认：用户改了配置（配置签名变）或运行环境变了（运行签名变）。
+            config_changed = _subscription_restart_signature(cfg) != _subscription.get("signature")
+            runtime_changed = (
+                _subscription_restart_signature(cfg, probe=True, fresh=True)
+                != _subscription.get("runtime_signature")
+            )
+            if healthy and not config_changed and not runtime_changed:
                 failures = 0
                 continue
             failures += 1
@@ -7007,7 +7069,15 @@ def api_status():
     wanted_ports.add(PROXY_PORT)
     wanted_ports.add(_subscription_port(cfg))
     live_ports = set(_listening_port_pids(wanted_ports))
-    sub_egress_cur = state.get("subscription_egress") if running else ""
+    # 优先报**实际运行**的出口，而不是配置解析值：
+    # 此前 `state["subscription_egress"]` 全库从未被写入过，这里恒走 fallback
+    # `_resolve_subscription_egress(probe=False)`，于是开机探活失败降级成直连时，
+    # 面板仍然显示「自动 → 100.118.224.56:7897」，用户看到的和跑的不是一回事。
+    # 真源现在是 `_subscription["runtime_egress"]`（`_sync_subscription_proxy` 落盘）。
+    if _subscription_running():
+        sub_egress_cur = _subscription.get("runtime_egress") or ""
+    else:
+        sub_egress_cur = ""
     if not sub_egress_cur and _subscription_enabled(cfg):
         sub_egress_cur, _src, _ok = _resolve_subscription_egress(cfg, probe=False)
     upstream_ports = []
@@ -11590,6 +11660,13 @@ def api_subscription_status():
     live_ports = set(_listening_port_pids({_subscription_port(cfg)}))
     unsupported = _subscription_support_reason(cfg)
     eg_url, eg_src, eg_ok = _resolve_subscription_egress(cfg, probe=sub["enabled"] and not unsupported, fresh=False)
+    # 订阅通道真在跑时，以**实际运行的出口**为准（否则「配置说要走代理、实际直连」
+    # 这种降级在面板上完全看不出来）。未运行时才展示配置解析值，供用户预览。
+    running_sub = _subscription_running()
+    if running_sub:
+        eg_url = _subscription.get("runtime_egress") or ""
+        eg_src = _subscription.get("egress_source") or "direct"
+        eg_ok = True
     comb = _combined_ca_path()
     comb_exists = comb.is_file()
     comb_sha = ""

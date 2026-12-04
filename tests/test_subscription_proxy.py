@@ -228,6 +228,7 @@ def _isolate_panel_and_db(case):
     })
     panel._subscription.update({
         "p": None, "generation": 0, "signature": None,
+        "runtime_signature": None, "runtime_egress": "", "egress_source": "",
         "port": sd.SUBSCRIPTION_PORT, "standby": None,
         "last_error": "", "restarts": 0,
     })
@@ -1244,6 +1245,198 @@ class FallbackHealthAndRestartSignatureTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:7897", sig)
 
 
+class SubscriptionEgressDegradationTests(unittest.TestCase):
+    """2026-12-04 回归：开机时代理未就绪导致 5803 静默降级为直连，且永不纠正。
+
+    三条行为必须同时成立，否则「面板显示走代理、实际直连」会再出现：
+      1. auto 模式下「有候选但全不可达」必须返回 reachable=False，与「真直连」区分开；
+      2. 启动后记录的**运行态签名**必须与实际 `--mode upstream:<url>` 同口径，
+         这样代理就绪后 watchdog 能算出差异并重建；
+      3. 以 `--mode regular` 降级跑起来时必须留下日志痕迹，不得静默。
+    """
+
+    def test_auto_mode_all_candidates_unreachable_is_not_direct(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        cfg["egress_proxy"] = {"enabled": True, "url": "http://198.51.100.9:7897"}
+        with mock.patch.object(panel, "_probe_tcp_reachable", return_value=False), \
+             mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""):
+            url, src, reachable = panel._resolve_subscription_egress(cfg, probe=True, fresh=True)
+        # 候选存在但探不通：这是故障，不是用户选择的直连
+        self.assertEqual(url, "")
+        self.assertEqual(src, "auto_unreachable")
+        self.assertFalse(reachable)
+
+    def test_auto_mode_no_candidate_stays_direct_and_reachable(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        cfg["egress_proxy"] = {"enabled": False, "url": ""}
+        with mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""):
+            url, src, reachable = panel._resolve_subscription_egress(cfg, probe=True, fresh=True)
+        # 一个候选都没有 = 用户真没配代理，直连是正常形态，不能 fail-closed
+        self.assertEqual(url, "")
+        self.assertEqual(src, "direct")
+        self.assertTrue(reachable)
+
+    def test_runtime_signature_diverges_when_egress_unreachable(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        cfg["egress_proxy"] = {"enabled": True, "url": "http://198.51.100.9:7897"}
+        with mock.patch.object(panel, "_probe_tcp_reachable", return_value=False), \
+             mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""):
+            # 降级时实际 --mode 是 regular，运行态签名里的出口必为 ""
+            runtime_down = panel._subscription_restart_signature(cfg, probe=True, fresh=True)
+        self.assertEqual(runtime_down[3], "")
+        # 配置口径不受探活影响，永远报用户配的地址（这正是旧 bug 的根源）
+        self.assertEqual(panel._subscription_restart_signature(cfg)[3], "http://198.51.100.9:7897")
+        # 代理就绪后运行态签名变化 → watchdog 必须能看出差异并重建
+        with mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
+             mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""):
+            runtime_up = panel._subscription_restart_signature(cfg, probe=True, fresh=True)
+        self.assertEqual(runtime_up[3], "http://198.51.100.9:7897")
+        self.assertNotEqual(runtime_down, runtime_up)
+
+    def test_watchdog_rebuilds_when_egress_becomes_reachable(self):
+        """核心回归：配置没变、端口在听、进程活着，但运行态出口变了 → 必须重建。"""
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        cfg["egress_proxy"] = {"enabled": True, "url": "http://198.51.100.9:7897"}
+        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        panel.state["proxy_requested"] = True
+
+        degraded = (True, cfg["subscription_proxy"]["port"], "auto", "",
+                    tuple(panel.subscription_mitm_hosts(
+                        panel.normalize_subscription_proxy_config(cfg["subscription_proxy"]))))
+        panel._subscription.update({
+            "p": mock.Mock(poll=lambda: None, pid=1234),
+            "generation": 7,
+            "signature": panel._subscription_restart_signature(cfg),
+            "runtime_signature": degraded,
+            "port": cfg["subscription_proxy"]["port"],
+        })
+        calls = {"n": 0}
+        syncs = []
+
+        def _ports(ports, fresh=False):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                panel.state["proxy_requested"] = False
+            return {int(p): {1234} for p in ports}
+
+        def _stop_after(_s):
+            if calls["n"] >= 2:
+                panel.state["proxy_requested"] = False
+
+        with mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
+             mock.patch.object(panel.time, "sleep", side_effect=_stop_after), \
+             mock.patch.object(panel, "_probe_tcp_reachable", return_value=True), \
+             mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""), \
+             mock.patch.object(panel, "_sync_subscription_proxy",
+                               side_effect=lambda *a, **k: syncs.append(a) or True), \
+             mock.patch.object(panel, "_emit_log", lambda _m: None):
+            panel._subscription_watchdog(generation=7)
+        # 旧实现下这里是空列表（签名恒等 → 永远 continue）
+        self.assertTrue(syncs, "代理就绪后 watchdog 必须重建订阅通道")
+
+    def test_degraded_start_emits_log_instead_of_silent_direct(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        # 必须真有一个候选代理，否则「没配代理」会被正确判为显式直连（另一个用例已锁）
+        cfg["egress_proxy"] = {"enabled": True, "url": "http://198.51.100.9:7897"}
+        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        panel.state["proxy_requested"] = True
+        sub_port = cfg["subscription_proxy"]["port"]
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, args, **kwargs):
+                captured["args"] = list(args)
+                captured["env"] = dict(kwargs.get("env") or {})
+                self.pid = 4321
+                self.stdout = None
+
+            def poll(self):
+                return None
+
+        logs = []
+        seen = {"n": 0}
+
+        def _ports(ports, fresh=False):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return {}  # 启动前占用检查：端口空闲
+            return {int(p): {4321} for p in ports}
+
+        with mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_subscription_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_stop_sidecar_process", lambda p: None), \
+             mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
+             mock.patch.object(panel, "_probe_tcp_reachable", return_value=False), \
+             mock.patch.object(panel, "detect_upstream", return_value=""), \
+             mock.patch.object(panel, "_detect_wininet_proxy", return_value=""), \
+             mock.patch.object(panel.subprocess, "Popen", FakePopen), \
+             mock.patch.object(panel, "_emit_log", lambda m: logs.append(m)), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            # auto + 代理不可达：启动路径必须 fail-closed，绝不 spawn 直连 sidecar
+            self.assertFalse(panel._sync_subscription_proxy(cfg, watch=False))
+        self.assertIn("subscription_egress_unreachable", panel._subscription["last_error"])
+        self.assertNotIn("args", captured, "不可达时不得拉起 --mode regular 直连 sidecar")
+
+    def test_direct_mode_start_is_silent(self):
+        """用户显式选直连时不该报警：告警只针对「想走代理但没走成」。"""
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "direct"
+        panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
+        panel.state["proxy_requested"] = True
+        logs = []
+        seen = {"n": 0}
+
+        class FakePopen:
+            pid = 4321
+            stdout = None
+
+            def __init__(self, *a, **k):
+                pass
+
+            def poll(self):
+                return None
+
+        def _ports(ports, fresh=False):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return {}
+            return {int(p): {4321} for p in ports}
+
+        with mock.patch.object(panel, "_reader", lambda *a, **k: None), \
+             mock.patch.object(panel, "_subscription_watchdog", lambda *a, **k: None), \
+             mock.patch.object(panel, "_stop_sidecar_process", lambda p: None), \
+             mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
+             mock.patch.object(panel.subprocess, "Popen", FakePopen), \
+             mock.patch.object(panel, "_emit_log", lambda m: logs.append(m)), \
+             mock.patch.object(panel.time, "sleep", lambda _s: None):
+            self.assertTrue(panel._sync_subscription_proxy(cfg, watch=False))
+        self.assertFalse([m for m in logs if "未走出口代理" in m])
+        self.assertEqual(panel._subscription["runtime_egress"], "")
+        self.assertEqual(panel._subscription["egress_source"], "direct")
+
+
 class LocalCaptureSubscriptionConflictTests(unittest.TestCase):
     """local 透明捕获与订阅 sidecar 不能同时运行：禁止双重捕获，主 local 参数保持不变。"""
 
@@ -1734,6 +1927,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             "p": mock.Mock(poll=lambda: None, pid=1234),
             "generation": 7,
             "signature": panel._subscription_restart_signature(cfg),
+            "runtime_signature": panel._subscription_restart_signature(cfg, probe=True),
             "port": cfg["subscription_proxy"]["port"],
         })
 
