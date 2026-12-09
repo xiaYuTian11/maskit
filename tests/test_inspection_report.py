@@ -58,6 +58,41 @@ class InspectionPureFunctionTests(unittest.TestCase):
         self.assertFalse(ins.has_blocking_reason({"signed_blocks_skipped": 1}))
         self.assertFalse(ins.has_blocking_reason({"cancelled": 1}))
         self.assertFalse(ins.has_blocking_reason({"not_target": 1}))
+
+    def test_degraded_reasons_filters_out_declared_scope(self):
+        """`degraded_reasons` 只留真降级——它决定 `ner_truncated` 是否置位。
+
+        为什么必须收紧（2026-12-09 真机）：`ner_truncated` 原名按「ner_skips 非空」
+        置位，而 agy 当日 64/65 条 skips 只有 `short_name_no_context` /
+        `short_org_no_context` / `signed_blocks_skipped`——全是不降级的类别。
+        结果详情弹窗每行都弹黄框，告警彻底失去信息量。
+        """
+        self.assertEqual(
+            ins.degraded_reasons({"short_name_no_context": 3,
+                                  "short_org_no_context": 1,
+                                  "signed_blocks_skipped": 5}),
+            {},
+            "partial_scope / exempt 类不得让 ner_truncated 置位",
+        )
+        self.assertEqual(
+            ins.degraded_reasons({"short_name_no_context": 3, "budget_exhausted": 2}),
+            {"budget_exhausted": 2},
+            "真降级必须保留（且不得带出非降级码）",
+        )
+        self.assertEqual(ins.degraded_reasons(None), {})
+        self.assertEqual(ins.degraded_reasons({}), {})
+        self.assertEqual(ins.degraded_reasons({"budget_exhausted": 0}), {},
+                         "计数为 0 的码不算发生过")
+
+    def test_degraded_reasons_agrees_with_blocking_categories(self):
+        """与 `has_blocking_reason` 同一套判据（两处漂了就是两个真相）。"""
+        for code in ins.REASON_CODES:
+            one = {code: 1}
+            self.assertEqual(
+                bool(ins.degraded_reasons(one)),
+                ins.has_blocking_reason(one),
+                f"{code} 在 degraded_reasons 与 has_blocking_reason 里结论不一致",
+            )
         self.assertFalse(ins.has_blocking_reason(None))
 
     def test_report_helpers_keep_signed_blocks_visible(self):

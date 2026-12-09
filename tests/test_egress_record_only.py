@@ -67,10 +67,15 @@ class _IsolatedCase(unittest.TestCase):
         self._old_block = getattr(tr, "_MASK_EGRESS_BLOCK", None)
         tr._known_reset_for_tests()
         tr.sessions.clear()
+        # flagged 降频表跨请求存活：用例间不清空会把下一条事件吞掉。
+        tr._egress_flagged_reset()
+        tr._scan_warn_reset()
 
     def tearDown(self):
         tr.sessions.clear()
         tr._known_reset_for_tests()
+        tr._egress_flagged_reset()
+        tr._scan_warn_reset()
         if self._old_block is not None:
             tr._MASK_EGRESS_BLOCK = self._old_block
 

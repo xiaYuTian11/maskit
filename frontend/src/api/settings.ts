@@ -32,6 +32,21 @@ export function saveConfig(cfg: Partial<ShieldConfig>): Promise<SaveConfigRespon
   })
 }
 
+export interface NerBackendInstallResponse {
+  ok: boolean
+  backend: string
+  dir?: string
+  backends?: Array<{ id: string; name: string; installed: boolean }>
+  error?: string
+}
+
+export function installNerBackend(backend: string): Promise<NerBackendInstallResponse> {
+  return shieldFetch<NerBackendInstallResponse>('/api/ner/backends/install', {
+    method: 'POST',
+    body: JSON.stringify({ backend }),
+  })
+}
+
 /** Update changed rules only; other tabs may have changed the remaining rules. */
 export function saveBuiltinRules(changes: Record<string, boolean>): Promise<SaveConfigResponse> {
   return shieldFetch<SaveConfigResponse>('/api/config/builtin_rules', {

@@ -273,6 +273,13 @@ export interface ProxyStatus {
    */
   ner?: {
     enabled: boolean
+    /** 实际生效的后端（请求的后端尚未安装时会回退到可用后端） */
+    backend?: string
+    /** 配置里选中的后端 */
+    requested_backend?: string
+    /** 请求的后端不可用时的可读原因（空字符串 = 两者一致） */
+    backend_fallback?: string
+    backends?: Array<{ id: string; name: string; installed: boolean; dir?: string; files?: string[]; download?: string }>
     available: boolean
     initialized: boolean
     reason: string
@@ -623,6 +630,11 @@ export interface TodayStats {
    * 还含 `foreign`：响应里出现了本机从未签发过的占位符形态字符串（外来 token /
    * 文档示例 / 模型自造）。`foreign` **不计入 `restore_failed` 与 `alerts`**——
    * 本机无论如何都还原不了它们，算成还原失败会让指标长期虚高。
+   *
+   * 另含 `upstream_failed`（上游返回 4xx/5xx）：此时模型根本没给出回复，
+   * 既不是「模型没提占位符」也不是「引擎没干活」，因此同样**不计入告警**，
+   * 也不进 `restore_failed`。它把这类事件从 `not_mentioned` 里摘出来，
+   * 否则上游故障会持续污染「模型是否复述占位符」的归因指标。
    */
   restore_by_status?: Record<string, number>
   tokens: { prompt: number; completion: number }
@@ -693,6 +705,12 @@ export interface ShieldConfig {
   debug: boolean
   log_retention_days?: number
   session_ttl?: number
+  /** 本地语义识别（NER）总开关；默认关闭，避免概率模型干扰确定性规则 */
+  ner_enabled?: boolean
+  /** 语义识别后端：builtin=内置中文模型，astrlink=中英混排/代码/凭据模型 */
+  ner_backend?: 'builtin' | 'astrlink'
+  /** 语义识别未完整执行时是否阻断出网；默认关闭 */
+  ner_require_complete?: boolean
   /**
    * 单请求语义识别预算上限（秒，P0-a）。
    * 环境变量 MASKIT_NER_REQ_BUDGET_S 存在时硬盘覆盖本项（界面会提示）。

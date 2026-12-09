@@ -925,6 +925,32 @@ RULES = [
     # README / ABCDEF 这类全字母串没有，一个前瞻就能分开，不必枚举词表。
     # 代价：全字母的个性化车牌会漏——那种在国内不发牌，可接受。
     (re.compile(r"(?<![A-Za-z0-9])[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领][A-Z](?=[A-Z0-9]{0,5}\d)[A-Z0-9]{5,6}(?![A-Z0-9])"), "PLATE", 0),
+    # 单位/机构名称：两个 NER 后端都靠不住（AstrLink 标签集里根本没有机构名，
+    # 内置中文 BERT 在「甲方：XX有限公司」这类句式上常漏），而「工作单位」是
+    # 常见泄漏点。这里用**确定性后缀 + 标点左锤**兑付。
+    #
+    # 为何必须锚定左边界（2026-12-09 实测踩过）：不锚定时字符类会贪婪向左吃掉动词，
+    # 「就职于XX有限公司」整句被换成一个占位符，模型看到的是 `{{ORGNAME_x}}，担任…`，
+    # 主语与介词一起消失。要求前面是标点/空白/行首/引号，主体就不会跨词。
+    # 代价：「就职于XX有限公司」这种无标点句式不命中 —— 那是 NER 的活，
+    # 且错吃动词比漏一条更糟（会改坏语义）。
+    (re.compile(
+        r"(?:(?<=[\s，。；：、！？,.;:!?\"'（(\[【《])|^)"
+        r"[^\s，。；：、！？,.;:!?\"'（）()\[\]【】《》{}]{2,40}"
+        r"(?:有限责任公司|股份有限公司|有限公司|分公司|子公司|集团|控股|医院|大学|学院|"
+        r"研究院|研究所|事务所|工作室|基金会|协会|学会|合作社|银行|证券|保险)",
+    ), "ORG_NAME", 0),
+    # 英文单位名：AstrLink 在 `Acme Corporation` 上只给 0.741（低于 0.8 阈值被丢弃），
+    # 内置中文 BERT 也不管英文——英文机构名是两个后端的共同盲区。
+    # 只认**法定实体后缀**（Corporation / Ltd / Inc / GmbH …），并要求每个词首字母大写：
+    # `the company` / `our corporation` 这类普通表达因此不会命中。
+    (re.compile(
+        r"(?<![A-Za-z0-9])"
+        r"[A-Z][A-Za-z0-9&.\-']*(?:\s+(?:&\s+)?[A-Z][A-Za-z0-9&.\-']*){0,4}\s+"
+        r"(?:Corporation|Incorporated|Company|Limited|Holdings|Group|Partners|"
+        r"Ltd\.?|Inc\.?|LLC|L\.L\.C\.|Corp\.?|Co\.|GmbH|AG|S\.A\.|Pty\.?\s+Ltd\.?)"
+        r"(?![A-Za-z0-9])",
+    ), "ORG_NAME", 0),
     # 港澳通行证：仅 H 开头 8 位（曾含 M——M+8 位数字与日期/变量名
     # M20260805 无法区分，误伤面大；规则默认关，用户真需要可在敏感词页开启）
     (re.compile(ID_BOUND_L + r"H\d{8}" + ID_BOUND_R), "HKID", 0),
@@ -3218,6 +3244,32 @@ _MASK_EGRESS_MIN_NEEDLE = 8
 # 需要旧行为（命中就拦）的用户显式设 `MASKIT_EGRESS_BLOCK=1`。
 _MASK_EGRESS_BLOCK = is_true(os.environ.get("MASKIT_EGRESS_BLOCK", "0"))
 
+# 复检 flagged 事件的**降频窗口（秒）**：同一 (host, 值指纹) 在窗口内只记一条。
+# 为什么必须降频（2026-12-09 真机）：930 条 flagged 事件里只有 10 个不同的值指纹
+# —— 同一批账号/手机号在长会话里每轮重发，于是每隔十几秒就再报一次完全相同的
+# 残留。这不是“发现 930 次新问题”，而是“同一个问题报了 930 次”，告警页被刷满后
+# 用户不再看任何告警（与 `not_mentioned` 当年占 34% 是同一类失效）。
+#
+# 指纹只取 (label, length, preview) 三元组：这三项本来就要写进事件（且不含原文），
+# 拿它们做键不会新增任何敏感值持有面。窗口内被抑制的条数不丢弃，而是累加到
+# 下一条事件的 `suppressed` 字段上——「一共发生了几次」依然可查，只是不再占 930 行。
+_MASK_EGRESS_DEDUP_WINDOW_S = max(0.0, _env_float("MASKIT_EGRESS_DEDUP_WINDOW_S", 600.0))
+_EGRESS_FLAGGED_SEEN = {}      # (host, fingerprint) -> (last_ts, suppressed_count)
+_EGRESS_FLAGGED_SEEN_MAX = 512  # 防无界增长（长跑进程里 host×值指纹 理论上可无限多）
+
+# `SCAN_WARN` 的**降频窗口（秒）**：同一 (host, 值指纹) 在窗口内只记一条。
+#
+# 为什么与复检分开一份表：两者语义不同——复检说的是「该遮的没遮」（引擎自身的
+# 缺陷面），SCAN_WARN 说的是「响应里出现了模型自己生成的 PII」（上游行为）。
+# 合表会让一边的抑制偷到另一边，排障时无法归因。
+#
+# 2026-12-09 真机：切 astrlink 后当天 SCAN_WARN 里 SECRET 从 3 条涨到 216 条，
+# 511 次命中全是同一个 6 位形态（模型在讨论脱敏代码，反复写 `token=xxx` 示例）。
+# **判定不改**（它确实匹配了未脱敏过的凭据形态），只抑制重复行。
+_SCAN_WARN_DEDUP_WINDOW_S = max(0.0, _env_float("MASKIT_SCAN_WARN_DEDUP_WINDOW_S", 600.0))
+_SCAN_WARN_SEEN = {}           # (host, fingerprint) -> (last_ts, suppressed_count)
+_SCAN_WARN_SEEN_MAX = 512
+
 
 # 复检的「同口径复判」表：label -> (规则正则, 捕获组, 值校验)。
 #
@@ -3333,6 +3385,119 @@ def _mask_egress_span_is_rule_owned(text, needle, pos, label):
         except Exception:
             continue
     return False
+
+
+def _egress_flagged_reset():
+    """清空 flagged 降频表（**只给测试与「清空映射」动作**用）。
+
+    降频表是**跨请求**状态（这正是它的作用），所以每个用例都必须从空表开始——
+    否则上一个用例放行过的 (host, 指纹) 会把下一个用例的事件吞掉，表现为
+    「事件丢了」（2026-12-09 实测：test_egress_record_only 与 test_egress_verify
+    各有一条因此假红）。
+    """
+    try:
+        _EGRESS_FLAGGED_SEEN.clear()
+    except Exception:
+        pass
+
+
+def _egress_flagged_dedup(host, leaked):
+    """同一 (host, 值指纹) 在降频窗口内只放行第一条，返回 (是否新, 被抑制条数)。
+
+    为什么在**事件层**降频而不是改复检逻辑：复检本身是对的（它确实每轮都看到
+    残留），要改的是「要不要为此多写一行日志」。把它放在事件层，复检的判定能力
+    一点不损——`egress_skipped` / `egress_passed` / `leaked` 明细仍然逐请求计算。
+
+    指纹只用 (label, length, preview)：事件里本来就写这三项，不引入原文。
+    按集合而非按顺序拼接，因为 `_leaked_values` 的输出顺序依赖 needle 遍历顺序，
+    同一批值换个顺序不该算作新问题。
+
+    被抑制的条数不丢：累加到下次放行那条的 `suppressed` 字段，于是
+    「一共发生了 930 次」依然可查，只是不再占 930 行。
+
+    永不抛异常（热路径）：出错时保守地「放行这条」——宁可多一条日志，不能因为
+    降频代码自身出错而把真泄漏吞掉。
+    """
+    try:
+        if _MASK_EGRESS_DEDUP_WINDOW_S <= 0:
+            return True, 0
+        fp = tuple(sorted(
+            (str(x.get("label") or ""), int(x.get("length") or 0), str(x.get("preview") or ""))
+            for x in (leaked or []) if isinstance(x, dict)
+        ))
+        if not fp:
+            return True, 0
+        now = time.time()
+        key = (str(host or ""), fp)
+        prev = _EGRESS_FLAGGED_SEEN.get(key)
+        if prev and (now - float(prev[0] or 0)) < _MASK_EGRESS_DEDUP_WINDOW_S:
+            _EGRESS_FLAGGED_SEEN[key] = (float(prev[0] or 0), int(prev[1] or 0) + 1)
+            return False, 0
+        suppressed = int(prev[1] or 0) if prev else 0
+        # 过期条目清一下（不设定时器：只在写入时懒清，与本文件其它缓存同一做法）。
+        if len(_EGRESS_FLAGGED_SEEN) >= _EGRESS_FLAGGED_SEEN_MAX:
+            cutoff = now - _MASK_EGRESS_DEDUP_WINDOW_S
+            for k, v in list(_EGRESS_FLAGGED_SEEN.items()):
+                if float(v[0] or 0) < cutoff:
+                    del _EGRESS_FLAGGED_SEEN[k]
+            if len(_EGRESS_FLAGGED_SEEN) >= _EGRESS_FLAGGED_SEEN_MAX:
+                _EGRESS_FLAGGED_SEEN.clear()
+        _EGRESS_FLAGGED_SEEN[key] = (now, 0)
+        return True, suppressed
+    except Exception:
+        return True, 0
+
+
+def _scan_warn_dedup(host, items):
+    """同一 (host, 值指纹) 在降频窗口内只放行第一条 SCAN_WARN，返回 (是否新, 被抑制条数)。
+
+    与 `_egress_flagged_dedup` 同构，但**独立一张表**：两者语义不同（引擎自身缺陷
+    vs 上游模型行为），合表会让一边的抑制偷到另一边。
+
+    指纹用 (label, digest/preview, length)：凭据类事件里只有 digest/preview（无原文），
+    非凭据类有 original——但这里**绝不用 original 做键**，否则等于把明文引进一个
+    长生命周期进程内字典（本函数所在的降频表不会被会话回收）。
+
+    判定口径零变化：被抑制的只是**重复行**，不是判定结果；`suppressed` 字段保留累计数。
+    永不抛异常（热路径）：出错时保守放行。
+    """
+    try:
+        if _SCAN_WARN_DEDUP_WINDOW_S <= 0:
+            return True, 0
+        fp = tuple(sorted(
+            (str(x.get("label") or ""),
+             str(x.get("digest") or x.get("preview") or ""),
+             int(x.get("length") or 0))
+            for x in (items or []) if isinstance(x, dict)
+        ))
+        if not fp:
+            return True, 0
+        now = time.time()
+        key = (str(host or ""), fp)
+        prev = _SCAN_WARN_SEEN.get(key)
+        if prev and (now - float(prev[0] or 0)) < _SCAN_WARN_DEDUP_WINDOW_S:
+            _SCAN_WARN_SEEN[key] = (float(prev[0] or 0), int(prev[1] or 0) + 1)
+            return False, 0
+        suppressed = int(prev[1] or 0) if prev else 0
+        if len(_SCAN_WARN_SEEN) >= _SCAN_WARN_SEEN_MAX:
+            cutoff = now - _SCAN_WARN_DEDUP_WINDOW_S
+            for k, v in list(_SCAN_WARN_SEEN.items()):
+                if float(v[0] or 0) < cutoff:
+                    del _SCAN_WARN_SEEN[k]
+            if len(_SCAN_WARN_SEEN) >= _SCAN_WARN_SEEN_MAX:
+                _SCAN_WARN_SEEN.clear()
+        _SCAN_WARN_SEEN[key] = (now, 0)
+        return True, suppressed
+    except Exception:
+        return True, 0
+
+
+def _scan_warn_reset():
+    """清空 SCAN_WARN 降频表（**只给测试与「清空映射」动作**用）。"""
+    try:
+        _SCAN_WARN_SEEN.clear()
+    except Exception:
+        pass
 
 
 def _leaked_values(masked_text, needles, labels, limit=8):
@@ -6859,7 +7024,7 @@ def _orig_digest(orig):
 def _leaf_cache_gen():
     """缓存代号：**任何**能改变脱敏输出的进程内配置都要在它里面。
 
-    漏一项 = 那个配置改了之后旧结果继续命中（静默给错文本）。四道保险：
+    漏一项 = 那个配置改了之后旧结果继续命中（静默给错文本）。五道保险：
       · `_LEAF_CACHE_GEN`：配置热重载（`_maybe_reload` 在设置真正变化时
         `_leaf_cache_bump()`，覆盖三态动作 / 值白名单 / 规则开关 / 标签禁用）、
         词表执行计划重建、跨进程清空映射、显式清空；
@@ -6867,6 +7032,9 @@ def _leaf_cache_gen():
       · `_ner_available_cached()`：模型**能否真跑**（文件齐备 + 依赖可导入）。
         与开关是两件事：模型从不可用变可用后，旧条目必须作废，否则同一段文本
         会出现「缓存过的一半不遮、新的一半遮」（2026-11-05 复核发现）；
+      · `_ner_backend_cached()`：**当前生效的是哪个模型**。换后端必然换输出，
+        而“装完模型自愈”这条路（不碰 config.json）不会调 `_leaf_cache_bump()` ——
+        只靠前者会让换模型后的历史叶子继续用旧模型的结果。
       · `BUILTIN_RULES`：**内容**进代号，不只比对象身份。规则表在生产路径上
         是整体换对象发布的（`_maybe_reload`），但直接改 key 也能改变输出，
         而 `id()` 看不见原地修改 —— 2026-11 实测（`test_idcard_single_switch`）：
@@ -6874,7 +7042,7 @@ def _leaf_cache_gen():
         代价是每个叶子多一次 30 项排序（实测远低于一次正则扫描）。
     """
     return (_LEAF_CACHE_GEN[0], bool(NER_ENABLED), _ner_available_cached(),
-            tuple(sorted(BUILTIN_RULES.items())))
+            _ner_backend_cached(), tuple(sorted(BUILTIN_RULES.items())))
 
 
 def _leaf_cache_bump():
@@ -6906,6 +7074,22 @@ def _ner_available_cached():
     _NER_AVAIL["t"] = now
     _NER_AVAIL["v"] = val
     return val
+
+
+def _ner_backend_cached():
+    """当前生效的 NER 后端 id（不进 `_leaf_cache_gen` 就换模型不换结果）。
+
+    不缓存：`_ACTIVE_BACKEND` 只是一次模块属性读，比 TTL 判断还便宜。
+    只接受字符串：测试里 `sys.modules["ner_engine"]` 常被换成 Mock，
+    `getattr` 会返回 Mock 对象，`str()` 它得到不稳定值 → 缓存代号凭空变化，
+    已有用例会假红（实测：test_verification_runs_even_when_ner_degraded）。
+    """
+    try:
+        import ner_engine
+        val = getattr(ner_engine, "_ACTIVE_BACKEND", "builtin")
+        return val if isinstance(val, str) and val else "builtin"
+    except Exception:
+        return "builtin"
 
 
 def _leaf_cache_stats():
@@ -9274,12 +9458,118 @@ def _take_media_skips(sid):
 # 旧值 25s 已经**没有余量**——同一张图 10:04 刚好过、10:05 就 ocr_timeout，
 # 客户端重试 5 次全灭（8 分 44 秒）。60s 能覆盖「3 张密集图（30s）+ 图片复认 +
 # 大 payload 文本脱敏」，仍远低于 `_ENGINE_DEADLINE_S`（120s）端到端预算。
-# 超预算仍阻断，因为“剩下的图没扫过就上行”比失败更糟（AGENTS §3.2 fail-closed）。
+#
+# ⚠️ 60s 对**长图切片**仍不够（2026-12-09 真机 503 事故）：`ocr_engine._tile_ranges`
+# 按 `TILE_HEIGHT=1600` 切图，一张 9600px 高的整屏截图 = 7 片，而密集图单片实测
+# 10.1s → 7×10s = 70s > 60s，必然 `ocr_timeout` 并 fail-closed 回 503。
+# 客户端（Pi）会连着重试 6 次全灭，用户看到的是「网关一直报错」。
+# 现改为**按切片数自适应**：基础 60s + 每片 12s（单片实测上限 10.1s 留 20% 余量），
+# 上限钉在引擎端到端预算的 80%（120s × 0.8 = 96s）——不能吃满 120s，
+# 否则图片脱敏刚跑完就撞上引擎 deadline，反而把“快跑完了”变成必然超时。
+# 超预算仍阻断："剩下的图没扫过就上行"比失败更糟（AGENTS §3.2 fail-closed）。
 _VISION_BUDGET_S = 60.0
+# 每多一片长图切片追加的预算（单片实测上限 10.1s，留 20% 余量）
+_VISION_BUDGET_PER_TILE_S = 12.0
+# 图片预算硬上限：引擎端到端预算（`_ENGINE_DEADLINE_S` = 120s）的 80%
+_VISION_BUDGET_MAX_S = 96.0
+# 预算预扫上限：最多看前 8 张图、每张只解码前 256KB base64（足够拿文件头尺寸）
+_VISION_PRESCAN_MAX = 8
+_VISION_PRESCAN_B64_MAX = 256 * 1024
 # 预算放 thread-local 而不是会话：会话是**跨请求**的长生命周期对象，写进去会让
 # 下一个请求继承一个快过期的 deadline（表现为“什么都没干就超预算”）。
 _VISION_TLS = threading.local()
 _VISION_SHIM = None
+
+
+def _vision_budget_for(tiles):
+    """按长图切片数派生本请求的图片预算（秒）。
+
+    `tiles` 是该请求里所有图片的切片总数（短图算 1 片）。未知时传 1。
+
+    为什么需要自适应：`ocr_engine` 的切片数是**乘性**开销（每片独立跑 det+rec），
+    而旧的固定 60s 是照“3 张短图”定的。长截图一进来就必然超时，而超时走的是
+    fail-closed 阻断（503），用户体感就是“网关坏了”。按片数放大能同时满足
+    两个约束：短图仍拿 60s（不多等），长图拿到与其工作量匹配的预算。
+
+    夹紧到 `_VISION_BUDGET_MAX_S`：给再多也没意义——引擎端到端 deadline 到点
+    会先杀掉整个请求，那比 ocr_timeout 更难归因。
+    """
+    try:
+        n = max(1, int(tiles or 1))
+    except (TypeError, ValueError):
+        n = 1
+    budget = _VISION_BUDGET_S + _VISION_BUDGET_PER_TILE_S * max(0, n - 1)
+    return min(budget, _VISION_BUDGET_MAX_S)
+
+
+def _estimate_vision_tiles(body):
+    """预估请求体内所有图片的 OCR 切片总数（用于派生图片预算）。
+
+    为什么要预扫一遍：图片预算必须在 `_mask_tree` **开始前**定好（depth==0 只一次），
+    而那时还没走到图片叶子。不预扫就只能用固定值，回到“长图必然超时”。
+
+    代价：只读文件头拿尺寸（`Image.open` 不 `load()`），不解码像素。实测一张 8MB
+    图片 open 约 1~3ms；按 `_VISION_PRESCAN_MAX` 封顶最多 8 张，最坏 <25ms，
+    而图片脱敏本身是秒级——预扫不是热路径。
+
+    任何异常一律返回 1（等于旧行为）：预算估算错只会让预算偏小，而预算偏小
+    在超时时会 fail-closed 阻断（与旧行为一致），不会造成漏扫。
+    """
+    try:
+        urls = []
+        _collect_binary_data_urls(body, urls, limit=_VISION_PRESCAN_MAX)
+        if not urls:
+            return 1
+        try:
+            from PIL import Image
+        except Exception:
+            return len(urls)
+        import io as _io
+        import base64 as _b64
+        total = 0
+        for v in urls:
+            try:
+                m = _DATA_URL_MIME_RX.match(v)
+                if not m:
+                    total += 1
+                    continue
+                payload = v.split(",", 1)[1] if "," in v else ""
+                raw = _b64.b64decode(payload[: _VISION_PRESCAN_B64_MAX], validate=False)
+                with Image.open(_io.BytesIO(raw)) as img:
+                    w, h = img.size
+                # 与 `ocr_engine._tile_ranges` 同口径：仅当高>宽且超过 TILE_HEIGHT 才切
+                try:
+                    import ocr_engine as _oe
+                    th, ov, mt = _oe.TILE_HEIGHT, _oe.TILE_OVERLAP, _oe.MAX_TILES
+                except Exception:
+                    th, ov, mt = 1600, 120, 16
+                if h > th and h >= w:
+                    step = th - ov
+                    total += min(mt, max(1, (h - th) // step + 2))
+                else:
+                    total += 1
+            except Exception:
+                total += 1
+        return max(1, total)
+    except Exception:
+        return 1
+
+
+def _collect_binary_data_urls(obj, out, limit=8, depth=0):
+    """按文档序收集二进制 data URL（预算预扫专用）。"""
+    if depth > _MASK_MAX_DEPTH or len(out) >= limit:
+        return
+    if isinstance(obj, str):
+        if len(out) < limit and obj[:5].lower() == "data:" and _is_binary_data_url(obj):
+            out.append(obj)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_binary_data_urls(v, out, limit, depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            _collect_binary_data_urls(v, out, limit, depth + 1)
 
 
 class _VisionBlocked(Exception):
@@ -9324,7 +9614,11 @@ def _vision_mask_media(value, sid):
         _VISION_SHIM = _VisionMaskerShim()
     deadline = getattr(_VISION_TLS, "deadline", None)
     if deadline is None:
-        deadline = time.monotonic() + _VISION_BUDGET_S
+        # 兜底：thread-local 未初始化（直接调用本函数 / 单测路径）。
+        # 这里也按**本张图**的切片数派生，而不是固定 60s —— 否则绕过 `_mask_tree`
+        # 的调用点（如扩展链路直接处理单图）仍会在长图上超时。
+        deadline = time.monotonic() + _vision_budget_for(
+            _estimate_vision_tiles({"u": value}))
     vstats = {}
     _v_t0 = time.perf_counter()
     try:
@@ -9576,7 +9870,12 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
     if depth == 0 and VISION_OCR_ENABLED:
         # 每次请求的图片预算从这里开始算（thread-local）：顶层调用恰好一次/请求，
         # 而递归子层不能重置它（否则一张图就把预算刷新一次，等于无预算）。
-        _VISION_TLS.deadline = time.monotonic() + _VISION_BUDGET_S
+        #
+        # 预算按**实际切片数**派生（2026-12-09 修 503）：长截图会被 `ocr_engine`
+        # 切成多片（9600px 高 = 7 片），而旧固定 60s 是照“3 张短图”定的，
+        # 7×10s 必然超时 → fail-closed 503，客户端连着重试全灭。
+        _VISION_TLS.deadline = time.monotonic() + _vision_budget_for(
+            _estimate_vision_tiles(obj))
     if depth > _MASK_MAX_DEPTH:
         raise ValueError("json_depth_exceeded: 请求嵌套超过脱敏递归上限，拒绝透传")
     if depth == 0 and key is None:
@@ -11117,6 +11416,9 @@ def _write_runtime_metrics(force=False):
                 "req_budget_s": float(_NER_REQ_BUDGET_MAX_S),
                 "budget_env_override": _NER_REQ_BUDGET_MAX_ENV is not None,
                 "available": bool(ner_engine.is_ner_available()),
+                "backend": getattr(ner_engine, "_ACTIVE_BACKEND", "builtin"),
+                "requested_backend": getattr(ner_engine, "_REQUESTED_BACKEND", "builtin"),
+                "backend_fallback": str(getattr(ner_engine, "_BACKEND_FALLBACK", "") or ""),
                 "initialized": bool(getattr(ner_engine, "_INITIALIZED", False)),
                 "failed": bool(getattr(ner_engine, "_INIT_FAILED", False)),
                 "last_error": str(getattr(ner_engine, "_LAST_ERROR", "") or "")[:300],
@@ -12345,17 +12647,26 @@ async def _request_impl(flow: http.HTTPFlow):
                 # `decision` 字段必须如实区分两种形态 —— 前端与统计靠它归因，
                 # 把「flagged」写成「blocked」会让用户以为请求被拦了（它明明上行成功）。
                 _blocking = bool(_MASK_EGRESS_BLOCK)
-                _emit("BLOCK", host=host, method=method,
-                      path=path.split("?")[0], sid=sid,
-                      reason="egress_verify", block_source="egress",
-                      bytes=len(_egress_body),
-                      decision="blocked" if _blocking else "flagged",
-                      leaked=_leaked_values(_egress_body, _needles,
-                                             _sess_now.get("labels") or {}),
-                      msg=("脱敏后仍能匹配到本次登记的原文，请求已阻断（未上行）"
-                           if _blocking else
-                           "脱敏后仍能匹配到本次登记的原文（仅记录，请求照常上行）"),
-                      upstream=up_name, **source)
+                _leaked_items = _leaked_values(_egress_body, _needles,
+                                               _sess_now.get("labels") or {})
+                # 降频（仅 flagged 形态）：同一批值在长会话里每轮重发，不降频就会
+                # 十几秒报一次完全相同的内容（2026-12-09 真机：930 条只有 10 个指纹）。
+                # **`blocked` 形态不降频**：那是真拦了请求，每一次都必须留行。
+                _new, _suppressed = _egress_flagged_dedup(host, _leaked_items) \
+                    if not _blocking else (True, 0)
+                if _new:
+                    _emit("BLOCK", host=host, method=method,
+                          path=path.split("?")[0], sid=sid,
+                          reason="egress_verify", block_source="egress",
+                          bytes=len(_egress_body),
+                          decision="blocked" if _blocking else "flagged",
+                          leaked=_leaked_items,
+                          # 窗口内被抑制的同类事件数：0 时不带这个键（避免常态噪声）。
+                          **(({"suppressed": _suppressed}) if _suppressed else {}),
+                          msg=("脱敏后仍能匹配到本次登记的原文，请求已阻断（未上行）"
+                               if _blocking else
+                               "脱敏后仍能匹配到本次登记的原文（仅记录，请求照常上行）"),
+                          upstream=up_name, **source)
                 if _blocking:
                     flow.response = http.Response.make(
                         503,
@@ -12604,7 +12915,13 @@ async def _request_impl(flow: http.HTTPFlow):
         mask_ms=round((time.perf_counter() - _mask_t0) * 1000, 1),
         # 语义识别降级审计：本轮是否有叶子没走 NER（预算耗尽 / 单条过长 / 单次超时 /
         # 模型不可用），以及各原因各几条。非空时事件行会标出来，用户不必再去翻日志。
-        **({"ner_truncated": True, "ner_skip_reasons": ner_skips} if ner_skips else {}),
+        #
+        # ⚠️ 置位判据是 `degraded_reasons`（只认 degraded 类），**不是**「ner_skips 非空」：
+        # `partial_scope`（短名降噪 / 启发层截断）与 `exempt`（签名块按契约不扫）按设计
+        # 不降级，混进来会让详情弹窗每行都弹黄框（2026-12-09 真机 64/65）。它们仍完整
+        # 出现在 `reason_codes` 里，可见性不受影响。
+        **({"ner_truncated": True, "ner_skip_reasons": ner_skips}
+           if inspection.degraded_reasons(ner_skips) else {}),
         # A-6/C-1：排队时长单列（它与 mask_ms 是两回事：一个在等前面的请求，
         # 一个是自己在算），排障时"慢"的归因靠它。
         **({"queue_wait_ms": _res.queue_wait_ms} if _res.queue_wait_ms >= 1.0 else {}),
@@ -13074,8 +13391,22 @@ def _scan_response(flow, sid, host, method, path, source, streamed_text=None):
             s_scan = _session_get(sid, {}) if sid else {}
             up_name = s_scan.get("upstream_name") or (flow.metadata.get("shield_upstream") if hasattr(flow, "metadata") else "") or ""
             model_name = s_scan.get("model") or (flow.metadata.get("shield_model") if hasattr(flow, "metadata") else "") or ""
-            _emit("SCAN_WARN", host=host, method=method, path=path, sid=sid, count=len(items), items=items[:10],
-                  upstream=up_name, model=model_name, **source)
+            # 降频（仅告警噪声治理，**不改判定**）：同一 (host, 值指纹) 在窗口内只记一条。
+            #
+            # 为什么必须做（2026-12-09 真机）：切到 astrlink 后端后，SCAN_WARN 里
+            # 的 SECRET 从当天 3 条涨到 216 条，而 511 次命中里全是同一个 6 位值形态
+            # —— 模型在讨论脱敏代码，回复里反复写 `token=xxx` / `password=xxx` 示例。
+            # 这些确实是「响应里出现了未脱敏过的凭据形态」（判定没错），但同一个值
+            # 每轮都报一次，告警页被刷满后用户不再看任何告警。
+            #
+            # 与 `egress_verify` 降频同一套做法：只抑制**重复行**，被抑制的条数
+            # 累加到下一条的 `suppressed` 字段，所以「一共发生了几次」仍可查。
+            _scan_new, _scan_suppressed = _scan_warn_dedup(host, items)
+            if _scan_new:
+                _emit("SCAN_WARN", host=host, method=method, path=path, sid=sid,
+                      count=len(items), items=items[:10],
+                      **(({"suppressed": _scan_suppressed}) if _scan_suppressed else {}),
+                      upstream=up_name, model=model_name, **source)
     except Exception as e:
         s_scan = _session_get(sid, {}) if sid else {}
         _emit("ERR", host=host, method=method, path=path, sid=sid, msg="scan:" + str(e)[:120],
@@ -14548,14 +14879,19 @@ def _response_has_placeholder_shape(text):
 
 
 def _restore_status_of(*, masked_count=0, unresolved=0, restored_count=0,
-                       placeholder_seen=False, complete=True):
+                       placeholder_seen=False, complete=True, upstream_status=None):
     """派生 `restore_status`（细分版）。
 
     优先级（高 → 低）：
-      `no_sensitive_data` > `unresolved` > `response_incomplete` >
+      `upstream_failed` > `no_sensitive_data` > `unresolved` > `response_incomplete` >
       `placeholder_rewritten` > `not_mentioned` > `restored`
 
     ⚠️ 顺序不是随意的：
+      · `upstream_failed` 排最前：上游 4xx/5xx 时模型**根本没给出回复**，此时
+        `restored=0` 既不是「模型没提占位符」也不是「引擎没干活」，而是「没有可
+        还原的内容」。不单开一态就会全部落进 `not_mentioned`（2026-12-09 真机：
+        agy 39 条 500/503 全被计成 `not_mentioned`，把「模型没提」这个归因指标污染了）。
+        它**不是** `unresolved`：本机没有任何占位符没还原，不该计入还原失败/告警。
       · `unresolved` 必须是**唯一告警态**，所以它排在除「压根没遮」之外的最前；
       · `response_incomplete`（流断了）不能算成引擎的还原能力问题，所以排在
         「形态被改写」之前 —— 否则用户会去查规则，实际是网络断了；
@@ -14564,7 +14900,12 @@ def _restore_status_of(*, masked_count=0, unresolved=0, restored_count=0,
     为什么 `not_mentioned` 单独成一态而不是并入 `restored`：它占真机 34%，
     混进 `restored` 会让「还原率」虚高到 99%，用户无法区分「模型没提」与
     「引擎没干活」。分开之后两个数字都有意义。
+
+    `upstream_status` 传上游 HTTP 状态码（`flow.response.status_code`）；
+    缺省/非整数时按「没有上游失败信息」处理，行为与改动前完全一致。
     """
+    if isinstance(upstream_status, int) and upstream_status >= 400:
+        return "upstream_failed"
     if masked_count <= 0:
         return "no_sensitive_data"
     if unresolved > 0:
@@ -14688,6 +15029,7 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
         restored_count=restored_count,
         placeholder_seen=_placeholder_seen,
         complete=_resp_complete,
+        upstream_status=getattr(flow.response, "status_code", None),
     )
     # 还原后的文本可能复述模型见到的凭据原文：落库前必须清洗。
     # 两步互补：形态正则（防用户自贴的凭据）+ 本会话原文精确串（防模型裸复述值本身）。
@@ -14861,8 +15203,9 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
         first_byte_ms=round(float(s.get("first_byte_ms") or 0), 1),
         # 语义识别降级（本轮有空叶子没走 NER）：与 MASK 事件同源，从会话带过来。
         # 两边都得有 —— 详情弹窗回源的是 RESTORE，只挂 MASK 等于弹窗里看不到降级。
+        # 置位判据与 MASK 侧一致（只认 degraded 类），否则两条事件的黄色警告会对不上。
         **({"ner_truncated": True, "ner_skip_reasons": s.get("ner_skips")}
-           if s.get("ner_skips") else {}),
+           if inspection.degraded_reasons(s.get("ner_skips")) else {}),
         # 治理器派生字段（与 MASK 同源，从会话带过来）：详情弹窗回源的正是本条 RESTORE，
         # 不带就永远渲染不出来（前端 EventDetailDialog 读 event.ner_global_throttled）。
         **{k: v for k, v in (s.get("ner_metrics") or {}).items() if k in _NER_EVENT_METRICS},
@@ -15322,6 +15665,10 @@ def _read_settings():
             if audit_cfg.get("time_budget_ms") is not None else _ENV_AUDIT_TIME_BUDGET,
             AUDIT_TIME_BUDGET_S, 0.01, 5.0),
         "ner_enabled": bool(cfg.get("ner_enabled", False)),
+        # 语义识别后端（builtin / astrlink）。必须在**引擎**侧读取并在
+        # `_maybe_reload` 里发布：面板进程切换只改了它自己那份模块状态，
+        # 不做这一步的话真正跑脱敏的引擎仍用内置模型（切了等于没切）。
+        "ner_backend": str(cfg.get("ner_backend") or "builtin").strip().lower(),
         # 图片 OCR 脱敏（多模态）：代理链路与扩展链路共用**一个**开关。
         # `ext_multimodal_vision` 是 2026-10-31 改名前的键，保留读取以免老配置失效。
         "multimodal_vision": bool(cfg.get("multimodal_vision",
@@ -15371,6 +15718,15 @@ def _maybe_reload(force=False):
     # 它不依赖配置文件是否变过。读盘已由 event_store 做 5s 节流，热路径只是一次
     # 缓存查找，不新增 syscall。
     _maybe_apply_mapping_reset()
+    # NER 后端自愈：已选中但模型尚未下载时，`set_backend` 会回退到上一个可用后端。
+    # 用户随后点「下载模型」并不会改 config.json（mtime 不动），不补这一步就要
+    # 重启引擎才生效。只在存在回退时碰模块，且全程不 import（模块未加载时跳过）。
+    _ne = sys.modules.get("ner_engine")
+    if _ne is not None and getattr(_ne, "_BACKEND_FALLBACK", ""):
+        try:
+            _ne.set_backend(getattr(_ne, "_REQUESTED_BACKEND", "builtin"))
+        except Exception:
+            pass
     try:
         mt = _DATA_ROOT.joinpath("config.json").stat().st_mtime
     except Exception:
@@ -15456,6 +15812,13 @@ def _maybe_reload(force=False):
     COMMAND_BLOCK = s.get("command_block") or _parse_command_block(None)
     global NER_ENABLED
     NER_ENABLED = bool(s.get("ner_enabled", False))
+    try:
+        import ner_engine
+        ner_engine.set_backend(s.get("ner_backend") or "builtin")
+    except Exception as e:                                  # pragma: no cover
+        # `_log` 只接受一个字符串：传关键字会在这里二次抛 TypeError，
+        # 把整个配置热重载打断（脱敏链路直接报错）。
+        _log("NER 后端切换失败（沿用当前后端）：%s" % type(e).__name__)
     global VISION_OCR_ENABLED
     VISION_OCR_ENABLED = bool(s.get("multimodal_vision", False))
     # 端点下发给 visual_redactor（它自己不读盘）。只在能力开着或模块已加载时注入，

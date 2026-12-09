@@ -60,6 +60,7 @@
   ],
   "debug": false,
   "ner_enabled": false,
+  "ner_backend": "builtin",
   "ner_require_complete": false,
   "ner_req_budget_s": 10,
   "diagnostic_unmatched": false,

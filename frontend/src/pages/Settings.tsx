@@ -41,7 +41,7 @@ import {
   Download,
   Upload,
 } from 'lucide-react'
-import { getConfig, saveConfig, saveBuiltinRules, patchConfig, testUpstream, openDataDir, restoreNetwork, getHealth, getConfigBackups, restoreConfigBackup, getPriceSyncStatus, syncPricesNow, getPriceList, getMappingStats, clearMappings, type ConfigBackup, type ConfigPatch, type SaveConfigResponse } from '@/api/settings'
+import { getConfig, saveConfig, saveBuiltinRules, patchConfig, testUpstream, openDataDir, restoreNetwork, getHealth, getConfigBackups, restoreConfigBackup, getPriceSyncStatus, syncPricesNow, getPriceList, getMappingStats, clearMappings, installNerBackend, type ConfigBackup, type ConfigPatch, type SaveConfigResponse } from '@/api/settings'
 import { runAudit, cancelAudit, getAuditJob, getAuditReport } from '@/api/audit'
 import { getStatus } from '@/api/proxy'
 import { useMutation } from '@tanstack/react-query'
@@ -861,7 +861,8 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     refetchInterval: hidden ? false : 1200,
   })
   // 版本号取引擎运行时值，不写死在前端，避免与实际产物脱节。
-  const { data: status } = useQuery({ queryKey: ['proxyStatus'], queryFn: getStatus, refetchInterval: hidden ? false : 10000 })
+  const { data: status, refetch: refetchStatus } = useQuery({ queryKey: ['proxyStatus'], queryFn: getStatus, refetchInterval: hidden ? false : 10000 })
+  const [nerInstalling, setNerInstalling] = useState('')
   const [auditReport, setAuditReport] = useState<string | null>(null)
   const auditRunning = auditJob?.running ?? false
   const auditDone = auditJob?.done ?? 0
@@ -1208,6 +1209,20 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   }
 
   const toggle = (key: keyof ShieldConfig, v: boolean) => save({ [key]: v } as Partial<ShieldConfig>)
+
+  const doInstallNerBackend = async (backend: string) => {
+    setNerInstalling(backend)
+    try {
+      const res = await installNerBackend(backend)
+      if (!res.ok) throw new Error(res.error || 'unknown error')
+      toast(t('settings.sw.nerBackendInstallOk'), 'success')
+      await refetchStatus()
+    } catch (e) {
+      toast(tf('settings.sw.nerBackendInstallFail', { error: e instanceof Error ? e.message : String(e) }), 'error')
+    } finally {
+      setNerInstalling('')
+    }
+  }
 
   const auditCfg = (cfg?.audit as Record<string, unknown>) ?? {}
   const auditSignals = (auditCfg.signals as Record<string, boolean>) ?? {}
@@ -2291,6 +2306,58 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     {tf('settings.sw.nerUnavailable', { reason: status.ner.reason || '—' })}
                   </p>
                 )}
+                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && (() => {
+                  const backends = status?.ner?.backends || []
+                  const requested = cfg?.ner_backend || status?.ner?.requested_backend || 'builtin'
+                  const activeBackend = status?.ner?.backend || requested
+                  const meta = backends.find((b) => b.id === requested)
+                  const activeMeta = backends.find((b) => b.id === activeBackend)
+                  const fallback = status?.ner?.backend_fallback || ''
+                  if (!backends.length) {
+                    return <p className="text-2xs leading-snug text-muted-foreground">{t('settings.sw.nerBackendLoading')}</p>
+                  }
+                  return (
+                    <div className="pt-1">
+                      <Label className="flex items-center gap-1 text-xs">{t('settings.sw.nerBackend')}
+                        <Hint text={t('settings.sw.nerBackendDesc')} />
+                      </Label>
+                      <div className="mt-1 flex flex-wrap items-center gap-2">
+                        <Select
+                          value={requested}
+                          onValueChange={(v) => save({ ner_backend: v as 'builtin' | 'astrlink' })}
+                        >
+                          <SelectTrigger className="h-8 w-64 text-xs"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            {backends.map((b) => (
+                              <SelectItem key={b.id} value={b.id}>
+                                {b.name}{b.installed ? '' : ` (${t('settings.sw.nerBackendMissing')})`}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!!nerInstalling}
+                          onClick={() => void doInstallNerBackend(requested)}
+                        >
+                          {nerInstalling ? t('settings.sw.nerBackendInstalling') : t('settings.sw.nerBackendDownload')}
+                        </Button>
+                      </div>
+                      <p className="mt-1 text-2xs text-muted-foreground">
+                        {meta
+                          ? (meta.installed
+                            ? tf('settings.sw.nerBackendActive', { name: meta.name })
+                            : tf('settings.sw.nerBackendNotInstalled', { name: meta.name }))
+                          : requested}
+                        {activeMeta && activeMeta.id !== requested && ' · ' + tf('settings.sw.nerBackendRunning', { name: activeMeta.name })}
+                      </p>
+                      {fallback && (
+                        <p className="mt-1 text-2xs leading-snug text-warning-ink">{fallback}</p>
+                      )}
+                    </div>
+                  )
+                })()}
                 {/* §B3 严格模式：只在开启语义识别时才提供——“要求本次检测必须完整”
                     对关掉语义识别的配置没有意义。开启后降级即在出网前阻断（503
                     semantic_incomplete），不会自动取消，只能由用户关掉本开关。 */}

@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.23.0-beta.1'
+__version__ = '0.23.2'
 import ipaddress
 import json
 import codecs
@@ -4993,6 +4993,9 @@ def default_config():
         # 且装了 onnxruntime+tokenizers）。默认关：缺模型/缺依赖时是纯负收益，
         # 且概率模型只应作为规则打码的补充。开源包不含模型（见 .gitignore）。
         "ner_enabled": False,
+        # 语义识别后端：builtin=内置中文模型，astrlink=中英混排/代码/凭据模型。
+        # 模型按需下载到数据目录；切换时清缓存并重建推理 session。
+        "ner_backend": "builtin",
         # 严格模式（§B3，默认关）：开启语义识别后，要求“本次语义检测必须完整成功”，
         # 否则在出网前阻断（503 semantic_incomplete）。老配置保持 best-effort，不自动变严。
         "ner_require_complete": False,
@@ -5284,6 +5287,22 @@ def _apply_ext_body_limit(mb=None):
     _EXT_BODY_MB_APPLIED[0] = n
     _EXT_MAX_BODY = n * 1024 * 1024
     return _EXT_MAX_BODY
+
+
+def _normalize_ner_backend(raw):
+    """NER 后端白名单：未知值回落 builtin，不让手改配置选到不存在的模型。
+
+    白名单从 `ner_engine.NER_BACKENDS` 取（同一份注册表）：面板写死一份、引擎另写一份
+    时，新增后端只会在一侧可用，而配置能存进去、引擎认不出 —— 静默回落。
+    """
+    value = str(raw or "builtin").strip().lower()
+    try:
+        import ner_engine
+        if value in ner_engine.NER_BACKENDS:
+            return value
+    except Exception:
+        pass
+    return "builtin"
 
 
 def _normalize_ner_budget(raw):
@@ -5904,6 +5923,7 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         # 的用户可显式开启（语义见 `visual_redactor.redact_image_bytes`）。
         "vision_cover_on_scan_fail": bool(raw.get("vision_cover_on_scan_fail", False)),
         "ner_enabled": bool(raw.get("ner_enabled", False)),
+        "ner_backend": _normalize_ner_backend(raw.get("ner_backend")),
         # 严格模式（§B3）：只在用户显式开启时生效；回滚/重置不得让它静默失效，
         # 也不得因为它缺字段而默认变严（缺字段 = 老配置 = best-effort）。
         "ner_require_complete": bool(raw.get("ner_require_complete", False)),
@@ -7383,6 +7403,33 @@ def _maybe_auto_sync_prices():
         pass
 
 
+@app.get("/api/ner/backends")
+def api_ner_backends():
+    """列出可下载/切换的 NER 后端与安装状态。"""
+    try:
+        import ner_engine
+        return jsonify({"ok": True, "backends": ner_engine.list_backends(),
+                        "active": ner_engine._ACTIVE_BACKEND})
+    except Exception as e:
+        return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
+
+
+@app.post("/api/ner/backends/install")
+def api_ner_backend_install():
+    """下载指定 NER 后端模型；成功后仍需把 ner_backend 配置切过去才生效。"""
+    try:
+        import ner_engine
+        data = request.get_json(silent=True) or {}
+        backend = _normalize_ner_backend(data.get("backend"))
+        if backend not in ner_engine.NER_BACKENDS:
+            return jsonify({"ok": False, "error": "未知 NER 后端"}), 400
+        result = ner_engine.install_backend(backend)
+        result["backends"] = ner_engine.list_backends()
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 502
+
+
 @app.get("/api/prices/status")
 def api_prices_status():
     """价格同步状态（前端展示来源/时间/模型数）。"""
@@ -8610,6 +8657,16 @@ def _ner_status_payload(cfg):
     enabled = bool((cfg or {}).get("ner_enabled", False))
     info = {"enabled": enabled, "available": False, "initialized": False, "reason": "",
             "skips": {}}
+    try:
+        import ner_engine
+        backend = ner_engine.set_backend(_normalize_ner_backend((cfg or {}).get("ner_backend")))
+        info["backend"] = backend
+        info["requested_backend"] = getattr(ner_engine, "_REQUESTED_BACKEND", backend)
+        info["backend_fallback"] = str(getattr(ner_engine, "_BACKEND_FALLBACK", "") or "")
+        info["backends"] = ner_engine.list_backends()
+    except Exception:
+        info["backend"] = _normalize_ner_backend((cfg or {}).get("ner_backend"))
+        info["backends"] = []
     # P0-a：单请求预算上限（秒）与环境变量硬覆盖标志。
     # 面板必须看得到**实际生效的是多少**：配置里写着 30 却被环境变量钉在 10，
     # 不显示的话用户会以为「改了没生效」。
@@ -8664,7 +8721,8 @@ def _ner_status_payload(cfg):
                     info["reason_code"] = "ner_deps_missing"
                     info["missing_deps"] = list(missing_deps)
                 else:
-                    info["reason"] = "模型文件缺失（engine/models/ner_mini_zh/model_quantized.onnx）"
+                    info["reason"] = "模型文件缺失（后端 %s，请在设置页下载；目录 %s）" % (
+                        info.get("backend"), st.get("model_dir"))
                     info["reason_code"] = "ner_model_missing"
             elif st.get("last_error"):
                 info["reason"] = str(st.get("last_error"))
@@ -8955,8 +9013,10 @@ def api_ext_mask():
                      dialog=scrubbed_dialog[:4000],
                      req_preview=scrubbed_dialog[:800],
                      mask_ms=round((time.perf_counter() - t0) * 1000, 1),
+                     # 置位判据与代理链路同源（只认 degraded 类）：扩展用户看到的
+                     # 黄色告警不能比代理链路宽——两处口径漂了就是同一个 bug 的两张脸。
                      **({"ner_truncated": True, "ner_skip_reasons": ner_skips}
-                        if ner_skips else {}),
+                        if inspection.degraded_reasons(ner_skips) else {}),
                      **(({"signed_blocks_skipped": _signed} if _signed else {})),
                      # 媒体整块豁免计数（与代理链路同字段名）：扩展链路也要看得见
                      **(({"media_skipped": _media} if _media else {})),
@@ -10319,8 +10379,9 @@ def api_ext_mask_file():
                      dialog=f"[文件脱敏: {filename}]" + _visual_dialog_suffix(visual_stats),
                      req_preview=f"Uploaded document: {filename} ({len(raw_bytes)} bytes)",
                      mask_ms=round((time.perf_counter() - t0) * 1000, 1),
+                     # 同 /ext/mask：只认真降级（degraded 类）。
                      **({"ner_truncated": True, "ner_skip_reasons": ner_skips}
-                        if ner_skips else {}))
+                        if inspection.degraded_reasons(ner_skips) else {}))
 
         masked_b64 = base64.b64encode(masked_bytes).decode("ascii")
         return jsonify({"ok": True, "base64": masked_b64, "sid": sid, "hit_count": hit_count,

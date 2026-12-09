@@ -99,6 +99,30 @@ const NER_SKIP_LABELS: Record<string, string> = {
   no_reverse_route: 'reason.noReverseRoute',
 }
 
+// 与 `inspection.BLOCKING_CATEGORIES`（= {"degraded"}）同源的降级原因码白名单。
+//
+// 为什么前端也要有一份：引擎只在「真降级」时置位 `ner_truncated`，但历史事件
+// （升级前写入）仍带着旧的宽口径值。前端按同一份白名单分档，才能做到
+// 「引擎怎么判，界面怎么显示」——两处各写一套判断时，同一个事件会在一处标黄、
+// 另一处不标（用户无法判断谁对）。新增 degraded 码时，这里与
+// `inspection.REASON_CODES` 必须同步。
+const DEGRADED_REASON_CODES = new Set([
+  'budget_exhausted',
+  'deadline',
+  'sem_timeout',
+  'infer_failed',
+  'model_unavailable',
+  'model_missing',
+  'global_throttled',
+  'om_compose',
+  'runtime',
+  'known_scan',
+  'zh_names',
+  'response_too_large',
+  'unresolved_tokens',
+  'audit_truncated',
+])
+
 /** 处置结论 → i18n 键（批次 2 统一口径，见引擎 `inspection.DECISION_*`）。
  *
  * 键集合必须与 `types/api.ts` 的 `decision` 联合类型逐一相等（G601）：漏一个就回退成
@@ -221,6 +245,16 @@ export function EventDetailDialog({
       Object.entries({ ...(event?.reason_codes ?? {}), ...(event?.ner_skip_reasons ?? {}) })
         .map(([k, n]) => [k, Number(n || 0)] as [string, number])
         .filter(([, n]) => n > 0),
+    [event],
+  )
+
+  // 已声明的取舍（partial_scope / exempt）：中性展示，不算降级。
+  // 与上面的 `reasonCodes` 分开：那一份是「本轮结论的原因」，这一份是「范围声明」。
+  const declaredScope = useMemo(
+    () =>
+      Object.entries({ ...(event?.reason_codes ?? {}), ...(event?.ner_skip_reasons ?? {}) })
+        .map(([k, n]) => [k, Number(n || 0)] as [string, number])
+        .filter(([k, n]) => n > 0 && !DEGRADED_REASON_CODES.has(k)),
     [event],
   )
 
@@ -603,14 +637,38 @@ export function EventDetailDialog({
                 「静默降级」＝用户以为开了、其实没脱：正则/词表照常，但只有 NER 能识别的
                 人名/机构/地址会整段明文上行（实测长会话下漏过 101/200 个人名）。
                 所以一旦命中就必须在这条事件的详情里说清「为什么漏、漏了几条」，
-                让用户能自己决定是调大预算还是关掉语义识别。 */}
+                让用户能自己决定是调大预算还是关掉语义识别。
+
+                分档渲染（2026-12-09）：只有 degraded 类（预算耗尽/超时/模型不可用…）
+                才是真降级，用黄色告警；partial_scope（短名降噪、启发层截断）与 exempt
+                （签名块按契约不扫）用中性灰展示——它们是**已声明的取舍**，不是故障。
+                此前一律黄色，导致 agy 当日 64/65 条每行都黄，告警彻底失去信息量。 */}
             {event.ner_truncated && (
               <div className="rounded-lg border border-warning/30 bg-warning/5 p-3 text-xs leading-relaxed text-warning-ink">
                 <div className="font-semibold">{t('detail.nerDegraded')}</div>
                 <div className="mt-1 text-muted-foreground">{t('detail.nerDegradedHint')}</div>
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  {Object.entries(event.ner_skip_reasons ?? {}).map(([k, n]) => (
-                    <Badge key={k} variant="outline" className="text-2xs font-normal">
+                  {Object.entries(event.ner_skip_reasons ?? {})
+                    .filter(([k]) => DEGRADED_REASON_CODES.has(k))
+                    .map(([k, n]) => (
+                      <Badge key={k} variant="outline" className="text-2xs font-normal">
+                        {t(NER_SKIP_LABELS[k] || k)} × {n}
+                      </Badge>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            {/* 已声明的取舍（partial_scope / exempt）：中性色，与真降级分开。
+                不放在 `reasonCodes` 卡片里是因为那里与 decision/completeness 挤在一起，
+                而这里要解释的是「为什么有内容没扫」，属于范围声明而不是结论。 */}
+            {declaredScope.length > 0 && (
+              <div className="rounded-lg border border-border/60 bg-muted/20 p-3 text-xs leading-relaxed">
+                <div className="font-semibold text-muted-foreground">{t('detail.scopeDeclaredTitle')}</div>
+                <div className="mt-1 text-muted-foreground">{t('detail.scopeDeclaredHint')}</div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {declaredScope.map(([k, n]) => (
+                    <Badge key={k} variant="outline" className="text-2xs font-normal text-muted-foreground">
                       {t(NER_SKIP_LABELS[k] || k)} × {n}
                     </Badge>
                   ))}

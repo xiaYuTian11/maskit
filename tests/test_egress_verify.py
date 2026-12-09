@@ -93,6 +93,10 @@ class _IsolatedCase(unittest.TestCase):
         tr.BUILTIN_RULES = {k: False for k in tr.DEFAULT_BUILTIN_RULES}
         tr._CUSTOM_WORD_RX_CACHE.clear()
         tr._known_reset_for_tests()
+        # 复检 flagged 降频表是跨请求状态：用例之间必须清空，否则前一个用例
+        # 放行过的指纹会把后一个用例的事件吞掉（表现为「事件丢了」）。
+        tr._egress_flagged_reset()
+        tr._scan_warn_reset()
 
     def tearDown(self):
         for k, v in self._saved.items():
@@ -100,6 +104,8 @@ class _IsolatedCase(unittest.TestCase):
         tr._cfg_mtime[0] = self._mtime
         shutil.rmtree(self._dir, ignore_errors=True)
         tr._known_reset_for_tests()
+        tr._egress_flagged_reset()
+        tr._scan_warn_reset()
 
 
 class ConstantsTests(_IsolatedCase):

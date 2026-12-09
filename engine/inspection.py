@@ -120,6 +120,29 @@ def has_blocking_reason(reasons: dict | None) -> bool:
     return any(reason_category(k) in BLOCKING_CATEGORIES for k in reasons.keys() if reasons.get(k))
 
 
+def degraded_reasons(reasons: dict | None) -> dict:
+    """只保留 `degraded` 类原因码（「所配置的检测没跑完」）。
+
+    为什么单独抽一个函数：`ner_truncated` 这个字段名承载的是「本轮语义识别降级」，
+    而它历史上是按「`ner_skips` 非空」置位的。`ner_skips` 里绝大多数是
+    `partial_scope`（短名降噪、启发层窗口截断）与 `exempt`（签名块按契约不扫）——
+    它们按设计**不降级、不阻断**（见 `BLOCKING_CATEGORIES` 的注释）。
+
+    后果有真机证据（2026-12-09 实测）：agy 当日 65 条 MASK 里 64 条被标成
+    「本轮语义识别降级」，而 skip 明细只有 `short_name_no_context` /
+    `short_org_no_context` / `signed_blocks_skipped`——一条真降级都没有。
+    详情弹窗因此每行都弹黄色警告，告警彻底失去信息量（与 `zh_names_truncated`
+    当年 99% 命中是同一类错误）。
+
+    口径收窄后：只有真降级才置位 `ner_truncated`；`partial_scope` / `exempt`
+    仍完整出现在 `reason_codes`（弹窗照常可见），只是不再冒充告警。
+    """
+    if not reasons:
+        return {}
+    return {k: int(v) for k, v in reasons.items()
+            if v and reason_category(k) in BLOCKING_CATEGORIES}
+
+
 def completeness_of(reasons: dict | None, *, failed=False) -> str:
     """由本轮原因码集合派生完整度。
 

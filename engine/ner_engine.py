@@ -18,8 +18,12 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
+import urllib.request
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -45,7 +49,58 @@ def _env_int(name, default):
         return int(default)
 
 
-_MODEL_DIR = Path(__file__).parent / "models" / "ner_mini_zh"
+# 后端注册表：新增可选 NER 模型时只在这里登记，配置/状态/下载共用同一份口径。
+# 模型下载到 DATA_ROOT/ner-models/；内置后端仍优先读打包目录，保证老安装开箱可用。
+BACKEND_BUILTIN = "builtin"
+BACKEND_ASTR = "astrlink"
+_DATA_ROOT = Path(os.environ.get("LLM_SHIELD_DATA_DIR") or str(Path(__file__).parent))
+_INSTALL_ROOT = _DATA_ROOT / "ner-models"
+NER_BACKENDS = {
+    BACKEND_BUILTIN: {
+        "name": "内置中文 NER",
+        "dir": "ner_mini_zh",
+        "files": ("model_quantized.onnx", "tokenizer.json", "config.json"),
+        "cjk_gate": True,
+        "min_score": 0.0,
+        "source": {
+            "type": "zip",
+            "url": "https://github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip",
+        },
+    },
+    BACKEND_ASTR: {
+        "name": "AstrLink Guard（中英混排/代码/凭据）",
+        "dir": "astrlink_guard",
+        "files": ("model_int8.onnx", "model_int8.onnx_data", "config.json",
+                  "tokenizer.json", "labels.json"),
+        "cjk_gate": False,
+        "min_score": 0.8,
+        "source": {
+            "type": "hf",
+            "base": "https://huggingface.co/QuantumNous/astrlink-guard/resolve/main/int8/",
+            "checksums": "CHECKSUMS.json",
+        },
+    },
+}
+
+
+def _backend_dir(backend):
+    info = NER_BACKENDS.get(backend) or NER_BACKENDS[BACKEND_BUILTIN]
+    installed = _INSTALL_ROOT / info["dir"]
+    if backend == BACKEND_BUILTIN and not all((installed / f).exists() for f in info["files"]):
+        bundled = Path(__file__).parent / "models" / info["dir"]
+        if all((bundled / f).exists() for f in info["files"]):
+            return bundled
+    return installed
+
+
+_ACTIVE_BACKEND = BACKEND_BUILTIN
+# 用户配置的后端。与 `_ACTIVE_BACKEND` 分开：配置了但没装时**不能**直接切到一个
+# 空目录，否则 `is_ner_available()` 变 False，而 `ner_require_complete` 开着时
+# 每个请求都会被 503 阻断（一次误点开关就打挂整条链路）。这里回退到上一代可用
+# 后端，并把差异透出到状态（`backend_fallback`），不静默。
+_REQUESTED_BACKEND = BACKEND_BUILTIN
+_BACKEND_FALLBACK = ""
+_MODEL_DIR = _backend_dir(_ACTIVE_BACKEND)
 # 公开别名：engine_entry 的启动预检（C-3）要把它写进告警文案，
 # 让用户知道"该往哪儿放模型"。下划线名保留给模块内既有引用。
 MODEL_DIR = _MODEL_DIR
@@ -79,6 +134,10 @@ _INTRA_THREADS = 0
 #   3. 单段成本从 ≈5.6s 降到 ≈0.5~1.1s（4000 字实测 484ms @4 线程 / 1696ms @1 线程），
 #      deadline 收手也不再整段白扔。
 MAX_TEXT_CHARS = 4000
+# 单窗口 token 硬上限（含 <s>/</s> 两个特殊 token）。BERT 类模型的
+# position embedding 只有 512 个位置，超了 ONNX 直接报错（实测 AstrLink 513 token
+# 就炸 `Add_1`），而 XLM-R 逐 byte 回退最坏 4 token/字。留 2 个位置给特殊 token。
+_MAX_WINDOW_TOKENS = 510
 # 分段时的相邻重叠字数：实体正好落在切点上时，靠重叠区在**别的段**里被完整识别。
 # 64 字足以覆盖中文人名/机构/地址的最长形态（实测最长实体 <30 字）。
 _LONG_SEG_OVERLAP = 64
@@ -168,6 +227,201 @@ _LONG_SPLIT = {"n": 0, "chars": 0}
 _INIT_LOCK = threading.Lock()
 
 
+def _required_files(backend):
+    return tuple(NER_BACKENDS.get(backend, NER_BACKENDS[BACKEND_BUILTIN])["files"])
+
+
+def _active_files():
+    """当前模型目录对应的必需文件（由**目录名**反推后端）。
+
+    不能用全局 `_ACTIVE_BACKEND` 反查：测试与自建镜像会把 `_MODEL_DIR` 指到任意
+    目录（`test_ner_governor` 用临时目录验证初始化原子性），按全局后端查会把
+    「目录里文件齐备」误判成「缺模型」，于是 `_init_ner` 直接失败。
+    """
+    try:
+        name = Path(_MODEL_DIR).name
+    except Exception:
+        return _required_files(BACKEND_BUILTIN)
+    for info in NER_BACKENDS.values():
+        if info["dir"] == name:
+            return tuple(info["files"])
+    return _required_files(BACKEND_BUILTIN)
+
+
+def _is_astr_dir(path) -> bool:
+    """该模型目录是不是 AstrLink 形态（用文件存在性判定，不看全局后端）。"""
+    try:
+        return (Path(path) / "model_int8.onnx").is_file()
+    except Exception:
+        return False
+
+
+def _backend_installed(backend):
+    """模型文件是否齐备。内置后端允许使用打包目录作为只读兜底。"""
+    info = NER_BACKENDS.get(backend) or NER_BACKENDS[BACKEND_BUILTIN]
+    for base in (_INSTALL_ROOT / info["dir"], Path(__file__).parent / "models" / info["dir"]):
+        if all((base / f).is_file() for f in info["files"]):
+            return True
+    return False
+
+
+def list_backends():
+    """面板/API 用：列出后端、安装状态与来源，不加载模型。"""
+    out = []
+    for backend, info in NER_BACKENDS.items():
+        out.append({
+            "id": backend,
+            "name": info["name"],
+            "installed": _backend_installed(backend),
+            "dir": str(_backend_dir(backend)),
+            "files": list(info["files"]),
+            "download": "HF int8 ≈36 MiB" if backend == BACKEND_ASTR else "内置包 ≈98 MiB",
+        })
+    return out
+
+
+def set_backend(name):
+    """切换 NER 后端；未安装时保留上一个可用后端并把原因透出到状态。
+
+    切换必须清缓存与 session：缓存指纹虽含模型目录，旧 session 却会继续用旧权重。
+
+    快路径必须在**拿锁之前**：面板每 2.5s 轮询一次 `/api/status`，而 `_INIT_LOCK`
+    还被模型加载（数秒）持有 —— 放在锁内的判断会让状态轮询卡住整个加载期。
+    """
+    global _ACTIVE_BACKEND, _REQUESTED_BACKEND, _BACKEND_FALLBACK
+    global _MODEL_DIR, MODEL_DIR, _SESSION, _TOKENIZER
+    global _ID2LABEL, _INITIALIZED, _INIT_FAILED, _LAST_ERROR, _CACHE, _CACHE_CHARS, _WARMED
+    name = str(name or BACKEND_BUILTIN).strip().lower()
+    if name not in NER_BACKENDS:
+        _warn_once("unknown_backend", "未知 NER 后端 %s，回退 builtin" % name)
+        name = BACKEND_BUILTIN
+    # 回退规则：只有当**当前后端确实可用**时才保留它；一个都没装时就用请求的那个
+    # （否则 `_MODEL_DIR` 会指向一个不存在的目录，状态页报“文件缺失”却指向错地方）。
+    if _backend_installed(name):
+        target = name
+    elif _backend_installed(_ACTIVE_BACKEND):
+        target = _ACTIVE_BACKEND
+    else:
+        target = name
+    if target == _ACTIVE_BACKEND and _backend_dir(target) == _MODEL_DIR:
+        # 模型刚被下载到同一个目录时，上一次的「文件缺失」必须能自行解除：
+        # 否则用户点完下载、不重启就永远看不到效果（`_INIT_FAILED` 是粘住的）。
+        if _INIT_FAILED and not _INITIALIZED and is_ner_available():
+            with _INIT_LOCK:
+                _INIT_FAILED = False
+                _LAST_ERROR = ""
+        _REQUESTED_BACKEND = name
+        _BACKEND_FALLBACK = "" if target == name else "所选后端未安装，已在用 %s" % target
+        return _ACTIVE_BACKEND
+    with _INIT_LOCK:
+        new_dir = _backend_dir(target)
+        _ACTIVE_BACKEND = target
+        _REQUESTED_BACKEND = name
+        _BACKEND_FALLBACK = "" if target == name else "所选后端未安装，已在用 %s" % target
+        _MODEL_DIR = new_dir
+        MODEL_DIR = new_dir
+        _SESSION = None
+        _TOKENIZER = None
+        _ID2LABEL = {}
+        _INITIALIZED = False
+        _INIT_FAILED = False
+        _LAST_ERROR = ""
+        _WARMED = False        # 新后端的首次推理钱还没付过，下次 warmup 照跑
+        with _CACHE_LOCK:
+            _CACHE.clear()
+            _CACHE_CHARS = 0
+    return _ACTIVE_BACKEND
+
+
+def _download_file(url, dest, timeout=180):
+    """下载模型文件；HF 直连失败时回退镜像，避免国内机器卡在 TLS。"""
+    urls = [url]
+    if "huggingface.co" in url:
+        urls.append(url.replace("https://huggingface.co", "https://hf-mirror.com", 1))
+    last = None
+    for candidate in urls:
+        try:
+            req = urllib.request.Request(candidate, headers={"User-Agent": "Maskit-NER-Downloader/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1024 * 1024)
+            return
+        except Exception as e:
+            last = e
+    raise last
+
+
+def _safe_extract_zip(zip_path, target):
+    with zipfile.ZipFile(zip_path) as z:
+        for member in z.infolist():
+            path = Path(member.filename)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError("模型包包含不安全路径")
+        z.extractall(target)
+
+
+def install_backend(name):
+    """下载/更新指定后端模型到 DATA_ROOT/ner-models，成功后再原子替换。
+
+    全程不碰当前在用的模型目录：先下载+校验到临时区，再 rename 交接。
+    任何一步失败都把旧的换回去（Windows 上偶发 rename 失败时不能把用户搞成无模型）。
+    """
+    global _INIT_FAILED, _LAST_ERROR
+    info = NER_BACKENDS.get(name)
+    if not info:
+        raise ValueError("未知 NER 后端：%s" % name)
+    _INSTALL_ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".download-%s-" % name, dir=str(_INSTALL_ROOT)))
+    stage = tmp / "stage"
+    stage.mkdir()
+    backup = None
+    target = _INSTALL_ROOT / info["dir"]
+    try:
+        src = info["source"]
+        if src["type"] == "zip":
+            archive = tmp / "model.zip"
+            _download_file(src["url"], archive)
+            _safe_extract_zip(archive, stage)
+        else:
+            checksums_path = stage / "CHECKSUMS.json"
+            _download_file(src["base"] + src["checksums"], checksums_path)
+            checksums = json.loads(checksums_path.read_text(encoding="utf-8"))
+            for filename in info["files"]:
+                dest = stage / filename
+                _download_file(src["base"] + filename, dest)
+                meta = checksums.get(filename) or {}
+                if meta.get("size") and dest.stat().st_size != int(meta["size"]):
+                    raise ValueError("模型文件校验失败：%s 大小不符" % filename)
+                if meta.get("sha256"):
+                    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+                    if digest != str(meta["sha256"]):
+                        raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
+        missing = [f for f in info["files"] if not (stage / f).is_file()]
+        if missing:
+            raise ValueError("模型包缺少文件：%s" % "、".join(missing))
+        if target.exists():
+            backup = target.with_name("%s.bak-%d" % (target.name, int(time.time())))
+            target.rename(backup)
+        try:
+            stage.rename(target)
+        except Exception:
+            if backup is not None and backup.exists() and not target.exists():
+                backup.rename(target)      # 新模型上不了，把旧的换回去
+            raise
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
+        # 装完立即解除「模型文件缺失」的失败态（否则用户装完不重启永远看不到效果）。
+        if name == _REQUESTED_BACKEND:
+            _INIT_FAILED = False
+            _LAST_ERROR = ""
+        return {"ok": True, "backend": name, "dir": str(target)}
+    except Exception:
+        if backup and backup.exists() and not target.exists():
+            backup.rename(target)
+        raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # 含汉字判定（编译一次）：整叶早返回与窗口级跳过共用，别在热路径上重复写字符比较。
 _CJK_RX = re.compile("[\u4e00-\u9fff]")
 
@@ -188,17 +442,20 @@ _PLACEHOLDER_ANY_RX = re.compile(
 
 
 def _is_fully_placeholderized(text: str) -> bool:
-    """文本是否**已全部**由占位符 + 标点/空白组成（没有可能待识别的明文）。
+    """文本是否**已全部**由占位符 + 标点/空白组成（没有可能待识别的中文实体）。
 
     这是**零风险早退**（2026-11-02 性能优化），不是近似：
       · 判据是「把所有占位符删掉后，剩下的字符里**没有任何汉字**」。
-      · 一个汉字都不剩 → 本引擎（中文 BERT，只认 NAME/ORG/ADDR）不可能产出实体；
+      · 一个汉字都不剩 → 内置引擎（中文 BERT，只认 NAME/ORG/ADDR）不可能产出实体；
         推理必然返回空，跳过与不跳过**结果逐字节相同**。
       · 只要还剩**一个**汉字就返回 False，走正常推理 —— 宁可多算，不可漏扫。
 
     命中场景（真机里大量存在）：客户端把上一轮已脱敏的历史原样发回时，
     消息内容里敏感实体已经是 `{{NAME_xxx}}`，剩下的只有标签/标点/英文。
     这些叶子每轮都跑一次 50~250ms 的推理，纯属浪费。
+
+    ⚠️ **只适用于内置后端**：AstrLink 要识 ASCII 邮箱/IP/凭据，英文叶子必须照扫。
+    它对应的早退判据是 `_is_only_placeholders`（连字母数字都不剩）。
     """
     if not text:
         return True
@@ -207,6 +464,26 @@ def _is_fully_placeholderized(text: str) -> bool:
     except Exception:
         return False        # 正则异常时保守：照常推理
     return _CJK_RX.search(rest) is None
+
+
+# 字母/数字（含全角与各类字母表）：`_is_only_placeholders` 的判据。
+_ALNUM_RX = re.compile(r"[^\W_]", re.UNICODE)
+
+
+def _is_only_placeholders(text: str) -> bool:
+    """删掉占位符后**连一个字母/数字都不剩** → 任何后端都不可能产出实体。
+
+    与 `_is_fully_placeholderized` 的区别：那个看「没汉字就跳」（内置中文 BERT 专用），
+    这个看「连字母数字都没了」，两个后端都安全。AstrLink 的实体（邮箱/IP/日期/
+    凭据）至少要包含字母或数字，纯标点/空白不可能被标出来。
+    """
+    if not text:
+        return True
+    try:
+        rest = _PLACEHOLDER_ANY_RX.sub("", text)
+    except Exception:
+        return False
+    return _ALNUM_RX.search(rest) is None
 
 # ── 代码标识符过滤（2026-10-16 真机事件库实测后加） ───────────────────────
 #
@@ -385,7 +662,19 @@ _NER_BUDGET_WAIT_MS = max(0, min(10000, _env_int("MASKIT_NER_WAIT_MS", 2000)))
 # 能跑也被拉去等待（用户看到的是“开了 NER 却经常没生效”）；偏小才是安全的，
 # 因为超支会被结算追缴。所以这里用**实测值**而不是拍一个上界。
 _EST_CPU_MS_PER_CHAR = 0.6
+# AstrLink int8 实测（2026-12-09 本机，400 字，4 线程）：墙钟 29.3ms × 4 ≈ 117 CPU-ms
+# → 0.29 CPU-ms/字，约为内置模型的 1/3。按每后端估值：用内置的数给 AstrLink 估价
+# 会把额度预支一倍多，短叶子明明能跑也会被拉去等待。
+_EST_CPU_MS_PER_CHAR_BY_BACKEND = {
+    BACKEND_BUILTIN: _EST_CPU_MS_PER_CHAR,
+    BACKEND_ASTR: 0.3,
+}
 _SEM_WAIT_MAX_S = 2.0
+
+
+def _est_cpu_ms_per_char(backend: Optional[str] = None) -> float:
+    return float(_EST_CPU_MS_PER_CHAR_BY_BACKEND.get(
+        backend or _ACTIVE_BACKEND, _EST_CPU_MS_PER_CHAR))
 
 
 def _bucket_take(est_ms, now=None):
@@ -887,11 +1176,25 @@ def _org_noise(text: str) -> bool:
     return False
 
 
-def _is_false_positive_entity(etype: Optional[str], text: Optional[str]) -> bool:
-    """统一实体出口降噪：代码/纯数字标识 + ADDR/ORG 形态守卫。"""
-    if _looks_like_code_identifier(text):
-        return True
+def _is_false_positive_entity(etype: Optional[str], text: Optional[str],
+                             backend: Optional[str] = None) -> bool:
+    """统一实体出口降噪：代码/纯数字标识 + ADDR/ORG 形态守卫。
+
+    `backend` 必须显式传入：下面的 `_addr_noise` / `_org_noise` 是**中文形态
+    启发式**（无汉字即噪声、短词无机构后缀即噪声）。AstrLink 恰恰要覆盖英文地址，
+    套上它们会把英文地址全部删掉（实测：`123 Synthetic Street, Test City` 在
+    raw 里有、过一次过滤就没了）。
+
+    `_looks_like_code_identifier` 也只对 NAME 生效：地址/日期/凭据的类型不是
+    「标识符误判」这条判据的对象（`123 Main St` 会因含数字被当成标识符）。
+    """
     s = str(text or "")
+    if (backend or _ACTIVE_BACKEND) != BACKEND_BUILTIN:
+        if etype == "NAME":
+            return _looks_like_code_identifier(s)
+        return False
+    if _looks_like_code_identifier(s):
+        return True
     if etype == "ADDR":
         return _addr_noise(s)
     if etype == "ORG":
@@ -931,11 +1234,7 @@ def is_ner_available() -> bool:
     设置页因此不报任何原因，用户看到开关开着却毫无效果。
     `status()['reason']` 的文案也据此分叉（见 panel._ner_status_payload）。
     """
-    if not (
-        (_MODEL_DIR / "model_quantized.onnx").exists()
-        and (_MODEL_DIR / "tokenizer.json").exists()
-        and (_MODEL_DIR / "config.json").exists()
-    ):
+    if not all((_MODEL_DIR / f).is_file() for f in _active_files()):
         return False
     return not _missing_deps()
 
@@ -956,6 +1255,10 @@ def status() -> Dict:
     missing_deps = _missing_deps()
     return {
         "available": is_ner_available(),
+        "backend": _ACTIVE_BACKEND,
+        "requested_backend": _REQUESTED_BACKEND,
+        "backend_fallback": _BACKEND_FALLBACK,
+        "backends": list_backends(),
         "missing_deps": missing_deps,
         "initialized": bool(_INITIALIZED),
         "failed": bool(_INIT_FAILED),
@@ -979,7 +1282,15 @@ def _init_ner():
     if _INITIALIZED:
         return True
     if _INIT_FAILED:
-        return False
+        # 模型是**可下载**的（后端的全部意义就在此）：上一次因「文件缺失」失败后，
+        # 用户可能已经把模型装进目录。只在这种失败下允许重试，且由 `is_ner_available()`
+        # 先判文件（几次 stat，不建 session）。其它失败（依赖缺、标签非法）仍不重试 ——
+        # 那个判据没变，反复重试只会把 cost 挂在每个请求上。
+        if _LAST_ERROR and "模型文件缺失" in _LAST_ERROR and is_ner_available():
+            _INIT_FAILED = False
+            _LAST_ERROR = ""
+        else:
+            return False
 
     deadline = _current_deadline()
     if deadline is None or not _acquire_until(_INIT_LOCK, deadline):
@@ -1029,7 +1340,7 @@ def _init_ner_locked():
     global _INTRA_THREADS
     if not is_ner_available():
         _INIT_FAILED = True
-        _LAST_ERROR = f"模型文件缺失（应为 {_MODEL_DIR} 下的 model_quantized.onnx / tokenizer.json / config.json）"
+        _LAST_ERROR = f"模型文件缺失（{NER_BACKENDS[_ACTIVE_BACKEND]['name']}，目录 {_MODEL_DIR}）"
         _warn_once("model_missing", _LAST_ERROR + "，语义实体识别未启用")
         return False
 
@@ -1039,10 +1350,14 @@ def _init_ner_locked():
 
         tok_path = _MODEL_DIR / "tokenizer.json"
         cfg_path = _MODEL_DIR / "config.json"
-        model_path = _MODEL_DIR / "model_quantized.onnx"
+        # 模型与标签文件按**目录内容**选（不看全局后端）：`set_backend` 与
+        # 测试里的 `_MODEL_DIR` 补丁不总是同步，按内容判才不会拿错文件。
+        is_astr = _is_astr_dir(_MODEL_DIR)
+        model_path = _MODEL_DIR / ("model_int8.onnx" if is_astr else "model_quantized.onnx")
 
         _TOKENIZER = Tokenizer.from_file(str(tok_path))
-        with open(cfg_path, "r", encoding="utf-8") as f:
+        label_path = (_MODEL_DIR / "labels.json") if (_MODEL_DIR / "labels.json").is_file() else cfg_path
+        with open(label_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         _ID2LABEL = cfg.get("id2label", {})
 
@@ -1089,13 +1404,107 @@ def _map_category(tag: str) -> Optional[str]:
     return None
 
 
+_ASTR_CATEGORY = {
+    "email": "EMAIL", "phone": "PHONE", "account": "ACCOUNT",
+    "payment_card": "CARD", "ip_address": "IP", "url": "URL",
+    "common_secret": "SECRET", "private_address": "ADDR",
+    "private_date": "DATE", "private_person": "NAME",
+}
+
+
+def _decode_builtin_window(text, pos, preds, offsets, id2label):
+    """内置 BERT 的 B/I/E/S BIO 解码（保持原有行为，不引入阈值）。"""
+    spans, curr = [], None
+    for pred, (s, e) in zip(preds, offsets):
+        if s == e:
+            continue
+        lbl = id2label.get(str(int(pred)), "O")
+        if len(lbl) < 3 or lbl[1] != "-":
+            if curr:
+                spans.append(curr)
+            curr = None
+            continue
+        prefix, tag = lbl[0], lbl[2:]
+        cat = _map_category(tag)
+        if not cat:
+            if curr:
+                spans.append(curr)
+            curr = None
+            continue
+        abs_s, abs_e = pos + s, pos + e
+        if prefix in ("B", "S"):
+            if curr:
+                spans.append(curr)
+            curr = {"type": cat, "start": abs_s, "end": abs_e, "text": text[abs_s:abs_e]}
+            if prefix == "S":
+                spans.append(curr)
+                curr = None
+        elif prefix in ("I", "E"):
+            if curr and curr["type"] == cat:
+                curr["end"] = abs_e
+                curr["text"] = text[curr["start"]:abs_e]
+                if prefix == "E":
+                    spans.append(curr)
+                    curr = None
+            else:
+                if curr:
+                    spans.append(curr)
+                curr = {"type": cat, "start": abs_s, "end": abs_e, "text": text[abs_s:abs_e]}
+                if prefix == "E":
+                    spans.append(curr)
+                    curr = None
+    if curr:
+        spans.append(curr)
+    return spans
+
+
+def _decode_astr_window(text, pos, preds, probs, offsets, id2label):
+    """AstrLink 的 B/I 解码；按模型卡推荐丢弃 span 分数 < 0.8 的结果。"""
+    spans, curr = [], None
+    threshold = float(NER_BACKENDS[BACKEND_ASTR]["min_score"])
+    for pred, score, (s, e) in zip(preds, probs, offsets):
+        if s == e:
+            continue
+        lbl = id2label.get(str(int(pred)), "O")
+        tag, _, kind = lbl.partition("-")
+        if tag == "O":
+            curr = None
+        elif tag == "B" or curr is None or curr["_kind"] != kind:
+            curr = {"_kind": kind, "start": pos + s, "end": pos + e, "score": float(score)}
+            spans.append(curr)
+        else:
+            curr["end"] = pos + e
+            curr["score"] = min(curr["score"], float(score))
+    out = []
+    for sp in spans:
+        if sp["score"] < threshold:
+            continue
+        cat = _ASTR_CATEGORY.get(sp["_kind"])
+        if not cat:
+            continue
+        out.append({"type": cat, "start": sp["start"], "end": sp["end"],
+                    "text": text[sp["start"]:sp["end"]]})
+    return out
+
+
 def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
     """分块滑窗推理，返回 (原始实体片段, 是否完整跑完)。
 
     `complete` 必须如实回报：预算超时或单块推理异常都会 `break` 并带着**残缺**的
     实体列表返回，调用方据此决定要不要写缓存（审计 M6）。
+
+    **会话参数在函数入口快照**：`set_backend` 可能在推理途中被配置热重载调用，
+    它会把 `_SESSION` / `_TOKENIZER` / `_ID2LABEL` 换成新后端的。不抽快照的话，
+    同一段文本会拿旧 session 的结果配新后端的标签表 —— 轻则漏码，重则
+    `_SESSION.run` 摊上 None 抛异常，`complete=False` 后触发严格模式 503。
     """
     import numpy as np
+
+    session = _SESSION
+    tokenizer = _TOKENIZER
+    id2label = _ID2LABEL
+    backend = _ACTIVE_BACKEND
+    cjk_gate = bool(NER_BACKENDS[backend]["cjk_gate"])
 
     CHUNK_SIZE = 400
     STRIDE = 350
@@ -1112,12 +1521,11 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
         if not chunk:
             break
 
-        # 纯英文/代码窗口直接跳过推理（P0 性能，2026-09-30）：本模型只识中文实体，
+        # 纯英文/代码窗口直接跳过推理（P0 性能，2026-09-30）：内置模型只识中文实体，
         # 不含汉字的窗口不可能产出中文实体；而 CHUNK_SIZE(400)/STRIDE(350) 有 50 字
         # 重叠，跨窗口的实体一定会在相邻窗口里被完整看到 —— 跳过不会漏码。
-        # 收益取决于内容形态（实测见 tests/measure_segment_granularity.py）：中文段落越稀疏
-        # 省得越多 —— 每 ~1500 字一段中文时省 74%；中文密到每个窗口都有汉字时基本不省。
-        if _CJK_RX.search(chunk) is None:
+        # ⚠️ 只对 `cjk_gate` 为真的后端生效：AstrLink 恰恰要覆盖纯英文窗口。
+        if cjk_gate and _CJK_RX.search(chunk) is None:
             if pos + CHUNK_SIZE >= text_len:
                 break
             pos += STRIDE
@@ -1126,7 +1534,17 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
         if _stopped(deadline):
             complete = False
             break
-        encoded = _TOKENIZER.encode(chunk)
+        encoded = tokenizer.encode(chunk)
+        # 硬上限：BERT 类模型的 position embedding 只有 512 个位置，超了 ONNX 会直接报错
+        # （实测 AstrLink：513 token → `Add_1` BroadcastIterator 失败），而 XLM-R 对罕见
+        # 字符会逐 byte 回退，最坏 4 token/字。这里按**字符比例缩窗**后重编，
+        # 宁可少扫这几十字（下一窗有 50 字重叠），也不要把整段搞成 infer_failed。
+        if len(encoded.ids) > _MAX_WINDOW_TOKENS:
+            keep = max(32, int(len(chunk) * _MAX_WINDOW_TOKENS / max(1, len(encoded.ids))) - 2)
+            chunk = chunk[:keep]
+            encoded = tokenizer.encode(chunk)
+            _warn_once("window_shrunk",
+                       f"单窗口 token 数超过模型上限，已按比例缩窗至 {len(chunk)} 字")
         input_ids = np.array([encoded.ids], dtype=np.int64)
         attention_mask = np.array([encoded.attention_mask], dtype=np.int64)
         token_type_ids = np.zeros_like(input_ids, dtype=np.int64)
@@ -1142,9 +1560,15 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
             break
         try:
             _metric_add("windows", 1)
-            outputs = _SESSION.run(None, inputs)
+            outputs = session.run(None, inputs)
             logits = outputs[0][0]
             preds = np.argmax(logits, axis=-1)
+            probs = None
+            if backend == BACKEND_ASTR:
+                z = logits - logits.max(axis=-1, keepdims=True)
+                exp = np.exp(z)
+                probs = exp / exp.sum(axis=-1, keepdims=True)
+                probs = probs.max(axis=-1)
         except Exception as e:
             # 单块推理失败：记一次日志后收手，返回已收集的部分实体。
             # 曾完全静默 break，用户侧只表现为「部分文本没打码」。
@@ -1153,74 +1577,19 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
             break
 
         offsets = encoded.offsets
-        curr = None
-
-        for pred, (s, e) in zip(preds, offsets):
-            lbl = _ID2LABEL.get(str(pred), "O")
-            if s == e:
-                continue
-            abs_s = pos + s
-            abs_e = pos + e
-
-            if lbl == "O":
-                if curr:
-                    raw_entities.append(curr)
-                    curr = None
-                continue
-
-            # 标签形态守卫（审计 L4）：下面按 `lbl[0]` 取 BIO 前缀、`lbl[2:]` 取类别，
-            # 隐含要求 "B-NAME" 这种长度 ≥3 且第 2 位是 '-' 的形态。
-            # `config.json` 被换成含空标签的模型时 `lbl[0]` 直接 IndexError；
-            # "B" 这类短标签则会让 tag 变成 ""，_map_category 返回 None 后
-            # 同样把 curr 冲掉。两种都按「无法识别的标签」收尾并跳过 ——
-            # 宁可漏一个实体，也不能让整条 NER 抛异常。
-            if len(lbl) < 3 or lbl[1] != "-":
-                if curr:
-                    raw_entities.append(curr)
-                    curr = None
-                continue
-
-            prefix = lbl[0]  # B, I, E, S
-            tag = lbl[2:]
-            cat = _map_category(tag)
-
-            if not cat:
-                if curr:
-                    raw_entities.append(curr)
-                    curr = None
-                continue
-
-            if prefix in ("B", "S"):
-                if curr:
-                    raw_entities.append(curr)
-                curr = {"type": cat, "start": abs_s, "end": abs_e, "text": text[abs_s:abs_e]}
-                if prefix == "S":
-                    raw_entities.append(curr)
-                    curr = None
-            elif prefix in ("I", "E"):
-                if curr and curr["type"] == cat:
-                    curr["end"] = abs_e
-                    curr["text"] = text[curr["start"]:abs_e]
-                    if prefix == "E":
-                        raw_entities.append(curr)
-                        curr = None
-                else:
-                    if curr:
-                        raw_entities.append(curr)
-                    curr = {"type": cat, "start": abs_s, "end": abs_e, "text": text[abs_s:abs_e]}
-                    if prefix == "E":
-                        raw_entities.append(curr)
-                        curr = None
-
-        if curr:
-            raw_entities.append(curr)
+        if backend == BACKEND_ASTR:
+            raw_entities.extend(_decode_astr_window(text, pos, preds, probs, offsets, id2label))
+        else:
+            raw_entities.extend(_decode_builtin_window(text, pos, preds, offsets, id2label))
 
         if _stopped(deadline):
             complete = False
             break
-        if pos + CHUNK_SIZE >= text_len:
+        # 推进量按**实际跑完的窗口**算（缩窗时不能用固定 STRIDE，否则会跳过中间未扫的字）。
+        # 正常窗口 len(chunk)==400 → advance 350，与旧行为逐字一致。
+        if pos + len(chunk) >= text_len:
             break
-        pos += STRIDE
+        pos += max(1, min(STRIDE, len(chunk) - (CHUNK_SIZE - STRIDE)))
 
     return raw_entities, complete
 
@@ -1236,8 +1605,11 @@ def extract_entities(text: str) -> List[Dict]:
     代码窗口里会把 `JSON.parse` 这类标识符判成人名，而误掩码会直接改坏模型
     看到的代码。过滤只删实体、不改变任何已通过判据的实体。
     """
-    return [e for e in _extract_entities_raw(text)
-            if not _is_false_positive_entity(e.get("type"), e.get("text"))]
+    entities = _extract_entities_raw(text)
+    # 两个后端共用同一出口，但降噪判据不同（`_is_false_positive_entity` 内部按后端分叉）：
+    # 内置中文 BERT 要挡 ASCII 标识符与中文形态噪声；AstrLink 恰恰要覆盖英文地址/凭据。
+    return [e for e in entities
+            if not _is_false_positive_entity(e.get("type"), e.get("text"), _ACTIVE_BACKEND)]
 
 
 def _extract_entities_raw(text: str) -> List[Dict]:
@@ -1250,6 +1622,11 @@ def _extract_entities_raw(text: str) -> List[Dict]:
     if not text or not isinstance(text, str) or len(text.strip()) < 2:
         return []
 
+    # 本次调用用哪个后端：**开头快照**，后面全部读这个局部值。
+    # 配置热重载可能在任何时刻调 `set_backend`；中途换值会让“按 A 后端估价、
+    # 用 B 后端推理”这种不一致出现（且 `_decode_chunks` 的快照会与这里不匹配）。
+    backend = _ACTIVE_BACKEND
+
     # 纯英文/代码/无汉字文本直接跳过：本引擎基于中文 BERT（OntoNotes 5.0），
     # 仅负责人名 (NAME)、机构 (ORG)、详细地址 (ADDR) 三类中文实体。
     # 纯英文或代码中无中文实体，反而会被 BERT subword 切碎产生误报（如将英文参数误报为人名）。
@@ -1258,7 +1635,11 @@ def _extract_entities_raw(text: str) -> List[Dict]:
     # 「`{{NAME_xxx}}` + 标点 + 英文」这类**已完全遮好**的历史叶子当成待扫文本，
     # 每轮白跑一次推理（真机大量存在）。前者把占位符先删掉再判汉字 ——
     # 语义严格等价（删掉的本来就是不需要识别的占位符），但少了一次 50~250ms 的推理。
-    if _is_fully_placeholderized(text):
+    # 早退：已经全部遮好的叶子不用再跑推理（两个后端判据不同，见两个函数注释）。
+    if backend == BACKEND_BUILTIN:
+        if _is_fully_placeholderized(text):
+            return []
+    elif _is_only_placeholders(text):
         return []
 
     if _cancelled():
@@ -1318,7 +1699,7 @@ def _extract_entities_raw(text: str) -> List[Dict]:
     # 等于把「两个核全占满」记成「占了大半个核」，预算从不是真正的 CPU 上限。
     patient = bool(getattr(_local, "patient", False))
     threads = _cpu_threads()
-    est_ms = max(1.0, len(text) * _EST_CPU_MS_PER_CHAR)
+    est_ms = max(1.0, len(text) * _est_cpu_ms_per_char(backend))
     est_ms = min(est_ms, float(_NER_BUDGET_MS_PER_S))
     if not _bucket_take(est_ms):
         # 代理链路只在短窗口内等（避免队头阻塞）；文件工作台启用 patient=True 时可在总预算内耐心等完。

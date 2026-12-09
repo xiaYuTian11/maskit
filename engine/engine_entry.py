@@ -93,13 +93,22 @@ def _warn_if_ner_unavailable() -> None:
         cfg = panel.load_config()
         if not cfg.get("ner_enabled"):
             return
+        # 先把配置里的后端应用进来：启动预检必须按**实际要用的后端**判，
+        # 否则选了 AstrLink 却按内置模型报「模型缺失」（或反过来静默不报）。
+        try:
+            ner_engine.set_backend(str(cfg.get("ner_backend") or "builtin"))
+        except Exception:
+            pass
         if ner_engine.is_ner_available():
             return
+        st = ner_engine.status()
+        backend = st.get("backend") or "builtin"
+        files = " / ".join(ner_engine.NER_BACKENDS.get(backend, {}).get("files", ()))
         panel._emit_log(
             "[engine] ⚠️ 语义识别（NER）已开启，但模型文件缺失 —— 实体识别不会生效。"
-            f"期望路径：{ner_engine.MODEL_DIR}（需要 config.json / tokenizer.json / "
-            "model_quantized.onnx 三个文件）。自建镜像请把模型拷进 engine/models/ner_mini_zh/，"
-            "或在设置页关闭语义识别。")
+            f"当前后端：{backend}，期望路径：{st.get('model_dir')}（需要 {files}）。"
+            "内置后端可把模型拷进 engine/models/ner_mini_zh/，或在设置页点击「下载/更新模型」；"
+            "也可在设置页关闭语义识别。")
     except Exception:  # noqa: BLE001
         pass          # 预检失败绝不阻断启动
 
@@ -118,6 +127,12 @@ def _warmup_ner_async() -> None:
             cfg = panel.load_config()
             if not cfg.get("ner_enabled"):
                 return
+            # 预热必须按配置的后端：不先 set_backend 就会预热默认（内置）模型，
+            # 而用户选的是 AstrLink —— 首个请求仍要冷启，预热的钱白花。
+            try:
+                ner_engine.set_backend(str(cfg.get("ner_backend") or "builtin"))
+            except Exception:
+                pass
             if not ner_engine.is_ner_available():
                 return
             started = time.monotonic()

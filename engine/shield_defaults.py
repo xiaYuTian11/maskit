@@ -520,6 +520,10 @@ DEFAULT_BUILTIN_RULES = {
     "IDCARD": True,
     "LANDLINE": True,
     "PHONE": True,
+    # 单位名称：两个 NER 后端都靠不住（AstrLink 的标签集里没有机构名，内置中文 BERT
+    # 在「甲方：XX有限公司」这类句式上常漏），而「工作单位」是常见泄漏点。
+    # 判据是**确定性的机构后缀 + 长度区间**，不需要模型，误伤面可控（只认带后缀的长名）。
+    "ORG_NAME": True,
     "ACCESS_KEY": False,
     "HKID": False,
     "IBAN": False,
@@ -538,6 +542,7 @@ DEFAULT_BUILTIN_RULES = {
 
 # UI 展示用：标签 → 说明
 BUILTIN_RULE_META = {
+    "ORG_NAME": "单位/机构名称（带「有限公司」「集团」「医院」「大学」等后缀的长名）",
     "PRIVATE_KEY": "PEM 私钥（整块替换，-----BEGIN...PRIVATE KEY-----）",
     "CONNSTR": "连接串密码（scheme://user:pass@host，只脱密码）",
     "PHONE": "手机号（含 138-1234-5678 / 空格分隔 / +86 前缀）",

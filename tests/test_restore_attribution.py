@@ -117,6 +117,69 @@ class RestoreStatusTests(unittest.TestCase):
             "placeholder_rewritten",
         )
 
+    def test_upstream_failure_is_its_own_state(self):
+        """上游 4xx/5xx 必须单开一态，不能落进 `not_mentioned`。
+
+        为什么（2026-12-09 真机）：agy 当日 39 条 500/503 全部被计成
+        `not_mentioned`，而那个指标的含义是「模型没提占位符」。上游挂了时模型
+        根本没给出回复，把它们算成「模型没提」等于持续污染归因结论。
+
+        它**不是** `unresolved`：本机没有任何占位符没还原，不该计入还原失败/告警。
+        """
+        for code in (400, 403, 422, 500, 502, 503, 529):
+            self.assertEqual(
+                self._status(masked_count=5, upstream_status=code),
+                "upstream_failed",
+                f"HTTP {code} 必须归为 upstream_failed",
+            )
+
+    def test_upstream_failure_beats_every_other_state(self):
+        """上游失败优先级最高：连「有占位符没还原」也盖过。
+
+        理由：上游都没给回复，那些「未还原」本身就是不可信的（流被截断）。
+        但下游聚合时仍靠 `unresolved` 计数做告警，所以这一态只影响归因，
+        不影响告警口径（见 `test_upstream_failure_not_alerted`）。
+        """
+        self.assertEqual(
+            self._status(masked_count=5, unresolved=1, restored_count=2,
+                         placeholder_seen=True, upstream_status=500),
+            "upstream_failed",
+        )
+
+    def test_upstream_success_keeps_old_behaviour(self):
+        """2xx 与缺省值必须与改动前完全一致（不改变存量行为）。"""
+        self.assertEqual(
+            self._status(masked_count=5, restored_count=2, upstream_status=200),
+            "restored",
+        )
+        self.assertEqual(
+            self._status(masked_count=5, upstream_status=200), "not_mentioned"
+        )
+        self.assertEqual(self._status(masked_count=5), "not_mentioned")
+        self.assertEqual(
+            self._status(masked_count=5, restored_count=1), "restored"
+        )
+
+    def test_non_integer_upstream_status_is_ignored(self):
+        """非整数（None / 字符串）按「无上游失败信息」处理，不能误伤。"""
+        for bad in (None, "500", 500.0, ""):
+            self.assertEqual(
+                self._status(masked_count=5, restored_count=1, upstream_status=bad),
+                "restored",
+                f"upstream_status={bad!r} 不应改变判定",
+            )
+
+    def test_upstream_failure_not_alerted(self):
+        """`upstream_failed` 不进 `restore_failed` / `alerts`（聚合层口径）。
+
+        聚合只读 `status_map['unresolved']`，本态与它无关；这里把契约钉住：
+        新增一个状态不得让告警数凭空变化。
+        """
+        self.assertNotEqual(self._status(masked_count=5, upstream_status=500),
+                            "unresolved")
+        self.assertNotEqual(self._status(masked_count=5, upstream_status=500),
+                            "no_sensitive_data")
+
 
 class EventFieldTests(unittest.TestCase):
     """归因字段必须真的进事件、且进白名单。"""
@@ -223,6 +286,159 @@ class EgressPreviewTests(unittest.TestCase):
         self.assertEqual(len(items), tr._EGRESS_PREVIEW_MAX, "缓冲没有按上限淘汰")
         # 最新的一定在
         self.assertIn(f"body {tr._EGRESS_PREVIEW_MAX + 4}", items[-1]["masked"])
+
+
+class EgressFlaggedDedupTests(unittest.TestCase):
+    """`egress_verify` flagged 事件的降频（防告警刷屏）。
+
+    设计依据（2026-12-09 真机）：930 条 flagged 事件里只有 10 个不同的值指纹，
+    同一批账号/手机号在长会话里每轮重发，于是每隔十几秒就报一次完全相同的内容。
+    告警页被刷满后用户不再看任何告警（与 `not_mentioned` 当年占 34% 同一类失效）。
+    """
+
+    LEAK = [{"label": "ACCOUNT", "length": 8, "count": 2, "preview": "m******p"}]
+
+    def setUp(self):
+        tr._egress_flagged_reset()
+        self._saved = tr._MASK_EGRESS_DEDUP_WINDOW_S
+
+    def tearDown(self):
+        tr._MASK_EGRESS_DEDUP_WINDOW_S = self._saved
+        tr._egress_flagged_reset()
+
+    def test_same_fingerprint_is_suppressed_within_window(self):
+        self.assertEqual(tr._egress_flagged_dedup("h", self.LEAK), (True, 0))
+        for _ in range(3):
+            self.assertEqual(
+                tr._egress_flagged_dedup("h", self.LEAK), (False, 0),
+                "窗口内同一指纹必须被抑制（否则告警被同一问题刷满）",
+            )
+
+    def test_different_hosts_are_independent(self):
+        self.assertEqual(tr._egress_flagged_dedup("h1", self.LEAK), (True, 0))
+        self.assertEqual(
+            tr._egress_flagged_dedup("h2", self.LEAK), (True, 0),
+            "不同上游是不同问题，不得互相抑制",
+        )
+
+    def test_different_fingerprints_are_independent(self):
+        other = [{"label": "PHONE", "length": 11, "count": 1, "preview": "1****1"}]
+        self.assertEqual(tr._egress_flagged_dedup("h", self.LEAK), (True, 0))
+        self.assertEqual(tr._egress_flagged_dedup("h", other), (True, 0))
+
+    def test_order_does_not_matter(self):
+        """指纹按集合比较：`_leaked_values` 的顺序随 needle 遍历变化。"""
+        a = [{"label": "A", "length": 1, "preview": "a"},
+             {"label": "B", "length": 2, "preview": "b"}]
+        self.assertEqual(tr._egress_flagged_dedup("h", a), (True, 0))
+        self.assertEqual(
+            tr._egress_flagged_dedup("h", list(reversed(a))), (False, 0),
+            "同一批值换个顺序不得算作新问题",
+        )
+
+    def test_suppressed_count_is_carried_on_next_emit(self):
+        """被抑制的条数不能丢：过期后第一条要带上累计值。"""
+        tr._egress_flagged_dedup("h", self.LEAK)
+        for _ in range(4):
+            tr._egress_flagged_dedup("h", self.LEAK)
+        # 模拟窗口过期：直接把记录时间推到很早
+        key = ("h", tuple(sorted((x["label"], x["length"], x["preview"])
+                                 for x in self.LEAK)))
+        ts, sup = tr._EGRESS_FLAGGED_SEEN[key]
+        tr._EGRESS_FLAGGED_SEEN[key] = (0.0, sup)
+        ok, suppressed = tr._egress_flagged_dedup("h", self.LEAK)
+        self.assertTrue(ok, "窗口过期后必须重新放行")
+        self.assertEqual(suppressed, 4, "被抑制的 4 条必须累加到下一条事件上")
+
+    def test_empty_leaked_always_passes(self):
+        self.assertEqual(tr._egress_flagged_dedup("h", []), (True, 0))
+        self.assertEqual(tr._egress_flagged_dedup("h", None), (True, 0))
+
+    def test_window_zero_disables_dedup(self):
+        """窗口设 0 = 关闭降频（保留排障时逐条看的能力）。"""
+        tr._MASK_EGRESS_DEDUP_WINDOW_S = 0.0
+        self.assertEqual(tr._egress_flagged_dedup("h", self.LEAK), (True, 0))
+        self.assertEqual(tr._egress_flagged_dedup("h", self.LEAK), (True, 0))
+
+    def test_table_is_bounded(self):
+        """降频表不得无界增长（长跑进程里 host × 指纹 理论上可无限多）。"""
+        tr._MASK_EGRESS_DEDUP_WINDOW_S = 0.001
+        for i in range(tr._EGRESS_FLAGGED_SEEN_MAX + 50):
+            tr._egress_flagged_dedup(
+                f"h{i}", [{"label": "L", "length": 1, "preview": f"p{i}"}],
+            )
+        self.assertLessEqual(len(tr._EGRESS_FLAGGED_SEEN),
+                             tr._EGRESS_FLAGGED_SEEN_MAX,
+                             "降频表没有上限淘汰，长跑进程会内存泄漏")
+
+
+class ScanWarnDedupTests(unittest.TestCase):
+    """`SCAN_WARN` 降频：只抑制重复行，**不改判定**。
+
+    设计依据（2026-12-09 真机）：切 astrlink 后端后当天 SCAN_WARN 里 SECRET
+    从 3 条涨到 216 条，511 次命中全是同一个 6 位形态（模型在讨论脱敏代码，
+    回复里反复写 `token=xxx` 示例）。判定本身没错，错的是每轮都占一行。
+    """
+
+    ITEMS = [{"label": "SECRET", "cred": True, "digest": "abc123",
+              "preview": "<SECRET 6 位>", "length": 6}]
+
+    def setUp(self):
+        tr._scan_warn_reset()
+        self._saved = tr._SCAN_WARN_DEDUP_WINDOW_S
+
+    def tearDown(self):
+        tr._SCAN_WARN_DEDUP_WINDOW_S = self._saved
+        tr._scan_warn_reset()
+
+    def test_same_fingerprint_is_suppressed(self):
+        self.assertEqual(tr._scan_warn_dedup("ciyuan", self.ITEMS), (True, 0))
+        for _ in range(3):
+            self.assertEqual(tr._scan_warn_dedup("ciyuan", self.ITEMS), (False, 0))
+
+    def test_does_not_share_table_with_egress(self):
+        """两套降频表必须独立：一边的抑制不得偷到另一边。"""
+        tr._egress_flagged_reset()
+        leak = [{"label": "SECRET", "length": 6, "preview": "<SECRET 6 位>"}]
+        self.assertEqual(tr._egress_flagged_dedup("ciyuan", leak), (True, 0))
+        self.assertEqual(
+            tr._scan_warn_dedup("ciyuan", self.ITEMS), (True, 0),
+            "复检放过过同指纹，不得因此把 SCAN_WARN 也吞掉",
+        )
+        tr._egress_flagged_reset()
+
+    def test_fingerprint_never_uses_plaintext(self):
+        """指纹只看 label/digest-or-preview/length，绝不用 `original`。
+
+        理由：降频表是长生命周期进程内字典，用明文做键等于造一份新的明文持有面。
+        两条只差 `original` 的项必须视为**同一指纹**。
+        """
+        a = [{"label": "EMAIL", "original": "a@x.com", "preview": "a@x.com", "length": 7}]
+        b = [{"label": "EMAIL", "original": "b@y.com", "preview": "a@x.com", "length": 7}]
+        self.assertEqual(tr._scan_warn_dedup("h", a), (True, 0))
+        self.assertEqual(
+            tr._scan_warn_dedup("h", b), (False, 0),
+            "指纹不应因 original 不同而不同（否则等于用明文做键）",
+        )
+
+    def test_suppressed_count_carried_after_window(self):
+        tr._scan_warn_dedup("h", self.ITEMS)
+        for _ in range(5):
+            tr._scan_warn_dedup("h", self.ITEMS)
+        key = ("h", tuple(sorted([("SECRET", "abc123", 6)])))
+        _, sup = tr._SCAN_WARN_SEEN[key]
+        tr._SCAN_WARN_SEEN[key] = (0.0, sup)
+        ok, suppressed = tr._scan_warn_dedup("h", self.ITEMS)
+        self.assertTrue(ok)
+        self.assertEqual(suppressed, 5)
+
+    def test_table_is_bounded(self):
+        tr._SCAN_WARN_DEDUP_WINDOW_S = 0.001
+        for i in range(tr._SCAN_WARN_SEEN_MAX + 50):
+            tr._scan_warn_dedup(
+                f"h{i}", [{"label": "L", "preview": f"p{i}", "length": 1}],
+            )
+        self.assertLessEqual(len(tr._SCAN_WARN_SEEN), tr._SCAN_WARN_SEEN_MAX)
 
 
 if __name__ == "__main__":
