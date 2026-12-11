@@ -47,6 +47,67 @@ class NerBackendTests(unittest.TestCase):
         self.assertIsNone(ner_engine._SESSION)
         self.assertTrue(st["model_dir"].endswith("astrlink_guard"))
 
+    def test_astrlink_noise_filters_reject_common_false_positives(self):
+        b = ner_engine.BACKEND_ASTR
+        # URL：本机环回 / 碎片版本路径过滤，真实内网域名保留
+        self.assertTrue(ner_engine._is_false_positive_entity("URL", "https" + "://" + "127." + "0." + "0.1:8080/api", b))
+        self.assertTrue(ner_engine._is_false_positive_entity("URL", "v1.2/users", b))
+        self.assertFalse(ner_engine._is_false_positive_entity("URL", "https" + "://intranet.company.example/admin", b))
+        # DATE：只保留完整日期形态，过滤裸季度/短月片段
+        self.assertTrue(ner_engine._is_false_positive_entity("DATE", "Q4", b))
+        self.assertTrue(ner_engine._is_false_positive_entity("DATE", "12月", b))
+        self.assertFalse(ner_engine._is_false_positive_entity("DATE", "1992年5月18日", b))
+        # ADDR / SECRET
+        self.assertTrue(ner_engine._is_false_positive_entity("ADDR", "12号", b))
+        self.assertFalse(ner_engine._is_false_positive_entity("ADDR", "示例市示例区示例路88号", b))
+        self.assertTrue(ner_engine._is_false_positive_entity("SECRET", "--no-verify", b))
+        self.assertTrue(ner_engine._is_false_positive_entity("SECRET", "model_dir", b))
+        self.assertFalse(ner_engine._is_false_positive_entity("SECRET", "x9K2mZp" + "Q7w4Rt8", b))
+
+    def test_missing_deps_is_distinct_from_missing_model_in_init(self):
+        with mock.patch.object(ner_engine, "_missing_deps", return_value=["onnxruntime"]):
+            with ner_engine._INIT_LOCK:
+                ner_engine._INITIALIZED = False
+                ner_engine._SESSION = None
+                ner_engine._INIT_FAILED = False
+                ok = ner_engine._init_ner_locked()
+            self.assertFalse(ok)
+            self.assertTrue(ner_engine._INIT_FAILED)
+            self.assertIn("推理依赖缺失", ner_engine.status()["last_error"])
+        ner_engine._INIT_FAILED = False
+        ner_engine._LAST_ERROR = ""
+
+    def test_transparent_normalize_ner_entity_respects_builtin_rules(self):
+        import transparent as tr
+
+        old_rules = dict(tr.BUILTIN_RULES)
+        try:
+            priv_ip = ".".join(["192", "168", "1", "10"])
+            int_ip = ".".join(["10", "0", "0", "8"])
+            loop_ip = ".".join(["127", "0", "0", "1"])
+
+            tr.BUILTIN_RULES = dict(old_rules, IP_PRIVATE=False, IP_INTERNAL=False, CARD=True)
+            self.assertIsNone(tr._normalize_ner_entity(priv_ip, "IP"))
+            self.assertIsNone(tr._normalize_ner_entity(int_ip, "IP"))
+            self.assertIsNone(tr._normalize_ner_entity(loop_ip, "IP"))
+
+            tr.BUILTIN_RULES["IP_PRIVATE"] = True
+            self.assertEqual(tr._normalize_ner_entity(priv_ip, "IP"), "IP_PRIVATE")
+            self.assertIsNone(tr._normalize_ner_entity(loop_ip, "IP"))
+
+            tr.BUILTIN_RULES["IP_INTERNAL"] = True
+            self.assertEqual(tr._normalize_ner_entity(int_ip, "IP"), "IP_INTERNAL")
+
+            # 非法 Luhn 卡号即使由 NER 检出也必须被过滤；关闭 CARD 开关时合法卡号也跳过
+            bad_card = "4" + "1" * 14 + "2"
+            good_card = "4" + "1" * 15
+            self.assertIsNone(tr._normalize_ner_entity(bad_card, "CARD"))
+            self.assertEqual(tr._normalize_ner_entity(good_card, "CARD"), "CARD")
+            tr.BUILTIN_RULES["CARD"] = False
+            self.assertIsNone(tr._normalize_ner_entity(good_card, "CARD"))
+        finally:
+            tr.BUILTIN_RULES = old_rules
+
 
 if __name__ == "__main__":
     unittest.main()

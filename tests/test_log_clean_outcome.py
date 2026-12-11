@@ -121,11 +121,34 @@ class G703KeySetParityTests(unittest.TestCase):
 
     def test_g703_i18n_keys_exist_in_both_languages(self):
         source = _read(I18N)
-        for key in ("logs.outcome.clean", "logs.outcomeHint.clean"):
+        for key in (
+            "logs.outcome.success",
+            "logs.outcome.clean",
+            "logs.outcome.warn",
+            "logs.outcome.failed",
+            "logs.outcome.interrupted",
+            "logs.outcome.pending",
+            "logs.outcomeHint.clean",
+            "logs.outcomeHint.interrupted",
+            "logs.reasonClean",
+            "logs.reasonPass",
+            "logs.reasonBypass",
+            "logs.reasonSkip",
+            "logs.reasonDnsError",
+            "logs.reasonIncomplete",
+        ):
             values = re.findall(r"'%s': '([^']*)'" % re.escape(key), source)
             self.assertEqual(len(values), 2, "%s 必须中英各一条（LOG_7103）" % key)
             for value in values:
                 self.assertTrue(value.strip(), "%s 的文案不得为空（LOG_7103）" % key)
+
+    def test_g703_outcome_collapsed_to_six_states(self):
+        keys = _keys(*KEY_SURFACES[0][1:])
+        self.assertEqual(
+            keys,
+            sorted(["success", "clean", "warn", "failed", "interrupted", "pending"]),
+            "结论列表必须精简为 6 个状态（LOG_7103）",
+        )
 
 
 class G704FilterAndIngressDedupTests(unittest.TestCase):
@@ -157,6 +180,7 @@ class G704FilterAndIngressDedupTests(unittest.TestCase):
     def test_g704_duplicate_dropdown_item_is_gone(self):
         source = _read(LOGS_PAGE)
         self.assertNotIn('value="EXT_ALL"', source, "首个下拉里仍有与入口下拉重复的 EXT_ALL 项（LOG_7104）")
+        self.assertNotIn("logs.filterAdvanced", source, "主筛选下拉已精简，不应再保留底层原语分组")
         self.assertIn("@guard G704", source, "Logs.tsx 缺少 G704 标注（LOG_7104）")
 
 

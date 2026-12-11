@@ -12,12 +12,9 @@
  */
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
-  CircleDashed,
   CircleSlash,
   Loader2,
-  ShieldAlert,
   ShieldCheck,
   XCircle,
   type LucideIcon,
@@ -43,11 +40,8 @@ export const OUTCOME_META: Record<OutcomeKey, OutcomeMeta> = {
   clean: { icon: ShieldCheck, cls: 'text-muted-foreground', dot: 'bg-muted-foreground' },
   warn: { icon: AlertTriangle, cls: 'text-warning-ink', dot: 'bg-warning' },
   failed: { icon: XCircle, cls: 'text-destructive-ink', dot: 'bg-destructive' },
-  canceled: { icon: CircleSlash, cls: 'text-muted-foreground', dot: 'bg-muted-foreground' },
+  interrupted: { icon: CircleSlash, cls: 'text-muted-foreground', dot: 'bg-muted-foreground' },
   pending: { icon: Loader2, cls: 'text-primary-ink', dot: 'bg-primary', spin: true },
-  incomplete: { icon: CircleDashed, cls: 'text-muted-foreground', dot: 'bg-muted-foreground' },
-  passthrough: { icon: ArrowRight, cls: 'text-muted-foreground', dot: 'bg-muted-foreground' },
-  alert: { icon: ShieldAlert, cls: 'text-warning-ink', dot: 'bg-warning' },
 }
 
 /**

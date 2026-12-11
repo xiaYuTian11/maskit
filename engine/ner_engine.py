@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -57,7 +58,7 @@ _DATA_ROOT = Path(os.environ.get("LLM_SHIELD_DATA_DIR") or str(Path(__file__).pa
 _INSTALL_ROOT = _DATA_ROOT / "ner-models"
 NER_BACKENDS = {
     BACKEND_BUILTIN: {
-        "name": "内置中文 NER",
+        "name": "内置中文 NER（默认推荐）",
         "dir": "ner_mini_zh",
         "files": ("model_quantized.onnx", "tokenizer.json", "config.json"),
         "cjk_gate": True,
@@ -68,7 +69,7 @@ NER_BACKENDS = {
         },
     },
     BACKEND_ASTR: {
-        "name": "AstrLink Guard（中英混排/代码/凭据）",
+        "name": "AstrLink Guard（可选，中英混排/英文地址）",
         "dir": "astrlink_guard",
         "files": ("model_int8.onnx", "model_int8.onnx_data", "config.json",
                   "tokenizer.json", "labels.json"),
@@ -207,7 +208,7 @@ _CACHE_KEY = os.urandom(32)
 # 检测版本：任何会改变实体的改动（模型/分词/分段/规则口径）都必须 +1，
 # 否则进程内会错误复用旧口径的坐标（§G1：“模型更换不得错误复用”）。
 # 键里同时含模型目录名，所以换一个 `_MODEL_DIR` 的部署也天然不复用。
-_CACHE_DETECT_VERSION = "ner-v1"
+_CACHE_DETECT_VERSION = "ner-v3"
 
 
 def _cache_fingerprint(text: str) -> str:
@@ -1176,6 +1177,81 @@ def _org_noise(text: str) -> bool:
     return False
 
 
+_ASTR_URL_RX = re.compile(
+    r"^(?:https?|wss?|ftp)://([^\s/:<>\"'`]+)(?::\d+)?(?:/[^\s<>\"'`]*)?$",
+    re.IGNORECASE,
+)
+_ASTR_URL_PATH_RX = re.compile(
+    r"^([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.[A-Za-z]{2,})(?::\d+)?/[^\s<>\"'`]+$",
+    re.IGNORECASE,
+)
+_ASTR_LOCAL_HOSTS = frozenset({"localhost"})
+_ASTR_DATE_RX = re.compile(
+    r"^(?:(?:19|20)\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:1[0-2]|[1-9])月(?:[12]?\d|3[01])日)$"
+)
+_ASTR_ACCOUNT_COMMON_RX = re.compile(r"^[a-z_-]{1,14}$")
+_ASTR_SECRET_COMMON_RX = re.compile(r"^[a-z_.-]{1,20}$")
+
+
+def _astr_url_noise(s: str) -> bool:
+    st = s.strip()
+    if len(st) < 8 or any(ch in st for ch in " \t\r\n<>\"'`()[]{}"):
+        return True
+    m = _ASTR_URL_RX.match(st) or _ASTR_URL_PATH_RX.match(st)
+    if not m:
+        return True
+    host = (m.group(1) or "").strip("[]").lower()
+    if not host or host in _ASTR_LOCAL_HOSTS:
+        return True
+    # Bare IP loopback or unroutable 127.x dev URLs should not break local tooling
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_unspecified:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def _astr_addr_noise(s: str) -> bool:
+    st = s.strip()
+    if len(st) < 4 or _ALNUM_RX.search(st) is None:
+        return True
+    if _is_bare_region(st):
+        return True
+    if " " not in st and _looks_like_code_identifier(st):
+        return True
+    if not any(ch.isalpha() or ("\u4e00" <= ch <= "\u9fff") for ch in st):
+        return True
+    return False
+
+
+def _astr_account_noise(s: str) -> bool:
+    st = s.strip()
+    if len(st) < 5 or any(ch in st for ch in " \t\r\n()[]{}<>;=,\"'`"):
+        return True
+    if st.isdigit() and len(st) < 6:
+        return True
+    if _ASTR_ACCOUNT_COMMON_RX.match(st):
+        return True
+    if "." in st and _looks_like_code_identifier(st):
+        return True
+    return False
+
+
+def _astr_secret_noise(s: str) -> bool:
+    st = s.strip()
+    if len(st) < 8 or any(ch.isspace() for ch in st):
+        return True
+    if _CJK_RX.search(st) and not any("A" <= ch <= "Z" or "a" <= ch <= "z" or "0" <= ch <= "9" for ch in st):
+        return True
+    if st.isdigit() and len(st) < 10:
+        return True
+    if _ASTR_SECRET_COMMON_RX.match(st):
+        return True
+    return False
+
+
 def _is_false_positive_entity(etype: Optional[str], text: Optional[str],
                              backend: Optional[str] = None) -> bool:
     """统一实体出口降噪：代码/纯数字标识 + ADDR/ORG 形态守卫。
@@ -1185,13 +1261,38 @@ def _is_false_positive_entity(etype: Optional[str], text: Optional[str],
     套上它们会把英文地址全部删掉（实测：`123 Synthetic Street, Test City` 在
     raw 里有、过一次过滤就没了）。
 
-    `_looks_like_code_identifier` 也只对 NAME 生效：地址/日期/凭据的类型不是
-    「标识符误判」这条判据的对象（`123 Main St` 会因含数字被当成标识符）。
+    非内置后端仍对 NAME 跑代码标识符过滤，同时对 AstrLink 独有的 URL/IP/DATE/
+    ACCOUNT/SECRET/ADDR 等做最小形态护栏，避免 2~4 字代码碎片或本地环回被误切。
     """
     s = str(text or "")
     if (backend or _ACTIVE_BACKEND) != BACKEND_BUILTIN:
+        st = s.strip()
+        if len(st) < 2:
+            return True
         if etype == "NAME":
             return _looks_like_code_identifier(s)
+        if etype == "ADDR":
+            return _astr_addr_noise(st)
+        if etype == "URL":
+            return _astr_url_noise(st)
+        if etype == "DATE":
+            return len(st) < 5 or not _ASTR_DATE_RX.match(st)
+        if etype == "ACCOUNT":
+            return _astr_account_noise(st)
+        if etype == "SECRET":
+            return _astr_secret_noise(st)
+        if etype == "IP":
+            try:
+                ipaddress.ip_address(st)
+                return False
+            except ValueError:
+                return True
+        if etype == "EMAIL":
+            return len(st) < 6 or "@" not in st or "." not in st.rsplit("@", 1)[-1]
+        if etype == "PHONE":
+            return sum(1 for ch in st if ch.isdigit()) < 7
+        if etype == "CARD":
+            return sum(1 for ch in st if ch.isdigit()) < 13
         return False
     if _looks_like_code_identifier(s):
         return True
@@ -1340,8 +1441,15 @@ def _init_ner_locked():
     global _INTRA_THREADS
     if not is_ner_available():
         _INIT_FAILED = True
-        _LAST_ERROR = f"模型文件缺失（{NER_BACKENDS[_ACTIVE_BACKEND]['name']}，目录 {_MODEL_DIR}）"
-        _warn_once("model_missing", _LAST_ERROR + "，语义实体识别未启用")
+        missing = _missing_deps()
+        if missing and all((_MODEL_DIR / f).is_file() for f in _active_files()):
+            _LAST_ERROR = (
+                f"推理依赖缺失（{', '.join(missing)}，目录 {_MODEL_DIR}）"
+            )
+            _warn_once("init_failed", _LAST_ERROR + "，语义实体识别未启用")
+        else:
+            _LAST_ERROR = f"模型文件缺失（{NER_BACKENDS[_ACTIVE_BACKEND]['name']}，目录 {_MODEL_DIR}）"
+            _warn_once("model_missing", _LAST_ERROR + "，语义实体识别未启用")
         return False
 
     try:
@@ -1482,8 +1590,16 @@ def _decode_astr_window(text, pos, preds, probs, offsets, id2label):
         cat = _ASTR_CATEGORY.get(sp["_kind"])
         if not cat:
             continue
-        out.append({"type": cat, "start": sp["start"], "end": sp["end"],
-                    "text": text[sp["start"]:sp["end"]]})
+        s0, e0 = sp["start"], sp["end"]
+        raw = text[s0:e0]
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        lead = len(raw) - len(raw.lstrip())
+        s0 += lead
+        e0 = s0 + len(trimmed)
+        out.append({"type": cat, "start": s0, "end": e0,
+                    "text": trimmed})
     return out
 
 

@@ -180,6 +180,35 @@ class RestoreStatusTests(unittest.TestCase):
         self.assertNotEqual(self._status(masked_count=5, upstream_status=500),
                             "no_sensitive_data")
 
+    def test_long_response_scans_beyond_4000_chars_for_placeholder_shape(self):
+        """超过 4000 字预览窗的长响应末尾被模型改写占位符时，不得误归因成 not_mentioned。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        sid = "long-resp-attr"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+        sfx = "a1b2c3"
+        with tr._STATE_LOCK:
+            tr.sessions[sid]["fwd"]["13800001111"] = f"{{{{PHONE_{sfx}}}}}"
+            tr.sessions[sid]["rev"][f"{{{{PHONE_{sfx}}}}}"] = "13800001111"
+            tr._note_issued_suffix(sfx)
+        self.addCleanup(lambda: tr._ISSUED_SUFFIXES.pop(sfx, None))
+
+        long_body = ("正常长文本。" * 900) + f"\n联系号已被改写为 PHONE_{sfx}"
+        flow = SimpleNamespace(
+            response=SimpleNamespace(status_code=200, content=b""),
+            metadata={},
+        )
+        captured = []
+        with mock.patch.object(tr, "_emit", side_effect=lambda typ, **kw: captured.append((typ, kw))):
+            tr._emit_restore_summary(flow, sid, "h", "POST", "/p", {},
+                                     ok=True, stream_actual="stream", streamed_text=long_body)
+        restore = [kw for typ, kw in captured if typ == "RESTORE"]
+        self.assertEqual(len(restore), 1)
+        self.assertTrue(restore[0]["placeholder_seen"])
+        self.assertEqual(restore[0]["restore_status"], "placeholder_rewritten")
+
 
 class EventFieldTests(unittest.TestCase):
     """归因字段必须真的进事件、且进白名单。"""

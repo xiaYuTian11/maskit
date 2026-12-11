@@ -6,19 +6,25 @@
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-11
+
 ### 更新摘要 / Summary
 
-- 批量下载在后台处理，取消生成后不会再出现成品。
-- Batch downloads use background processing, and canceled jobs no longer produce finished files.
-- 订阅页会显示通道是否就绪以及当前使用的出口。
-- The subscription page shows whether the channel is ready and which route it uses.
+- 默认恢复并推荐内置中文语义识别，可选扩展模型改为严格遵循内置敏感类型开关与格式校验，减少代码与版本号误报。
+- 修复订阅通道中断日志重复、长回复漏判、双进程占位符同步，并将审计日志结论精简为 6 类核心状态。
+- Restored the built-in Chinese recognizer as the default and enforced built-in rule switches and format checks on the optional engine.
+- Fixed duplicate interruption logs, cross-process placeholder sync, long-response restore checks, and simplified audit logs to 6 clear states.
 
-### 修复 / Fixed
+### 修复与优化 / Fixed and Improved
 
-- 修复文件批量导出的临时包回收，限制并行生成任务，并让取消真正停止发布成品。
-- Fixed temporary ZIP cleanup, bounded file generation concurrency, and prevented canceled jobs from publishing output.
-- 订阅页分别显示通道监听、实际出口和探活状态，出口恢复后自动重连。
-- The subscription page shows listener, effective egress, and probe status separately, with automatic recovery when the egress returns.
+- 语义识别引擎默认回切为内置中文模型，保留 AstrLink 作为按需下载的可选后端；收紧 AstrLink 对 URL、日期、版本号、命令行参数与未开启 IP 段开关的误报约束，并清晰区分缺模型文件与缺运行依赖。
+- Restored the built-in Chinese recognizer as default while keeping AstrLink downloadable on demand; tightened AstrLink filters for URLs, dates, CLI flags, and disabled IP/format rules, and separated missing-model from missing-dependency errors.
+- 修复控制面绕过请求断开时重复写中断日志的问题；修复主代理与订阅代理双进程间非凭据映射无法跨进程还原及运行指标文件互相覆盖的问题，并扩大长回复占位符形态的扫描窗口。
+- Suppressed duplicate interruption events on bypassed control-plane flows, added incremental cross-process mapping sync and separate runtime metric snapshots for main and subscription proxies, and widened the long-response restore attribution scan window.
+- 将拦截审计日志的筛选与结论徽标精简归纳为 6 类直观状态（已脱敏 / 无需脱敏 / 有告警 / 失败 / 已中断 / 进行中），在摘要列直接说明无需脱敏原因，并兼容历史链接别名。
+- Simplified audit log outcomes and dropdown filters into 6 intuitive states (Masked, No masking, Warnings, Failed, Interrupted, In progress) with clear inline reasons and backward-compatible URL aliases.
+- 批量下载使用后台异步打包并修正取消清理逻辑；订阅页拆分展示通道监听、实际出口与探活状态并在代理恢复后自动重连。
+- Moved batch exports to background packaging with cancel cleanup, and separated subscription listener, effective egress, and probe status with auto-reconnect.
 
 ## [0.23.0-beta.1] - 2026-12-04
 

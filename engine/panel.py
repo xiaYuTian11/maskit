@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.23.2'
+__version__ = '0.23.3'
 import ipaddress
 import json
 import codecs
@@ -4161,6 +4161,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                     return False
                 _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
                 _subscription["last_error"] = unsupported if unsupported and sub["enabled"] else ""
+                _subscription["last_logged_error"] = ""
                 return False
             signature = _subscription_restart_signature(cfg)
             if not force and signature == _subscription.get("signature") and _subscription_running():
@@ -4201,8 +4202,12 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                 # Windows console-script launchers own a child Python listener; its PID differs.
                 # The port was checked before spawn, and process liveness is checked above.
                 if port in live:
+                    prev_logged = str(_subscription.get("last_logged_error") or "")
                     _subscription.update(signature=signature, runtime_signature=runtime_signature,
-                                         runtime_egress=eg_url, egress_source=eg_src, last_error="")
+                                         runtime_egress=eg_url, egress_source=eg_src,
+                                         last_error="", last_logged_error="")
+                    if prev_logged:
+                        _emit_log(f"[panel] 官方订阅通道已恢复（出口 {eg_src or 'direct'}）")
                     # 降级必须留痕（AGENTS.md §3.8 同纪律）：以 --mode regular 直连跑起来
                     # 却一声不吞，用户就只能看到「面板显示已启用 + 自动出口」，
                     # 实际流量并未过代理。默认配置下 egress_proxy 是开的，走到这里
@@ -4220,8 +4225,12 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             raise RuntimeError("subscription_start_failed")
         except Exception as exc:
             _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
-            _subscription["last_error"] = _safe_public_text(exc, 180)
-            _emit_log(f"[panel] 官方订阅通道不可用（原代理不受影响）: {_subscription['last_error']}")
+            err = _safe_public_text(exc, 180)
+            prev_logged = str(_subscription.get("last_logged_error") or "")
+            _subscription["last_error"] = err
+            if err != prev_logged:
+                _subscription["last_logged_error"] = err
+                _emit_log(f"[panel] 官方订阅通道不可用（原代理不受影响）: {err}")
             if watch and state.get("proxy_requested") and sub["enabled"] and not REMOTE_MODE:
                 threading.Thread(target=_subscription_watchdog, args=(_subscription["generation"],), daemon=True).start()
             return False
@@ -7066,10 +7075,10 @@ def api_status():
     wanted_ports.add(_subscription_port(cfg))
     live_ports = set(_listening_port_pids(wanted_ports))
     sub_runtime = _subscription.copy()
-    sub_process = sub_runtime["p"]
+    sub_process = sub_runtime.get("p")
     sub_running = bool(sub_process and sub_process.poll() is None)
-    sub_listening = sub_running and sub_runtime["port"] in live_ports
-    sub_egress_cur = sub_runtime["runtime_egress"] if sub_running else ""
+    sub_listening = sub_running and sub_runtime.get("port") in live_ports
+    sub_egress_cur = sub_runtime.get("runtime_egress", "") if sub_running else ""
     upstream_ports = []
     status_upstreams = []
     for u in cfg.get("upstreams") or []:

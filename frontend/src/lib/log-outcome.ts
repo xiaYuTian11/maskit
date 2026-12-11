@@ -20,22 +20,18 @@
  * - 图标与颜色属于展示层，放在 `components/events/OutcomeBadge.tsx`；本文件只给 i18n key。
  */
 
-/** 结论：一次请求最终怎么了。与「事件类型」正交 —— 类型说明发生了什么，结论说明结果如何。 */
+/** 结论：一次请求最终怎么了。精简归纳为 6 类核心结论，降低排查理解成本。 */
 export type OutcomeKey =
   | 'success'
-  /** 扫描通过但**一个敏感词都没命中**（引擎 `decision=scanned_clean`）：请求里没有可保护的东西。
-   * 与 `success` 分开是硬需求 —— 两者此前共用绿色「成功」，用户无法从列表判断脱敏到底生效没有。 */
+  /** 无需脱敏：扫描通过但未命中敏感词，或按规则透传/绕过/未命中路由。 */
   | 'clean'
   | 'warn'
   | 'failed'
-  | 'canceled'
+  | 'interrupted'
   | 'pending'
-  | 'incomplete'
-  | 'passthrough'
-  | 'alert'
 
 /**
- * 下拉与图例的展示顺序：成功 → 无敏感词 → 需要注意 → 失败 → 未决 → 未处理 → 安全告警。
+ * 下拉与图例的展示顺序：已脱敏 → 无需脱敏 → 有告警 → 失败 → 已中断 → 进行中。
  * 与 `OUTCOME_META`（展示层）共用同一份顺序，避免两处各排一遍而漂移。
  */
 export const OUTCOME_ORDER: readonly OutcomeKey[] = [
@@ -43,11 +39,8 @@ export const OUTCOME_ORDER: readonly OutcomeKey[] = [
   'clean',
   'warn',
   'failed',
-  'canceled',
+  'interrupted',
   'pending',
-  'incomplete',
-  'passthrough',
-  'alert',
 ]
 
 /** 结论 → i18n 标签 key。 */
@@ -56,11 +49,8 @@ export const OUTCOME_LABEL_KEY: Record<OutcomeKey, string> = {
   clean: 'logs.outcome.clean',
   warn: 'logs.outcome.warn',
   failed: 'logs.outcome.failed',
-  canceled: 'logs.outcome.canceled',
+  interrupted: 'logs.outcome.interrupted',
   pending: 'logs.outcome.pending',
-  incomplete: 'logs.outcome.incomplete',
-  passthrough: 'logs.outcome.passthrough',
-  alert: 'logs.outcome.alert',
 }
 
 /** 结论 → i18n 提示 key（徽标悬停显示，解释「为什么是它」）。 */
@@ -69,11 +59,8 @@ export const OUTCOME_HINT_KEY: Record<OutcomeKey, string> = {
   clean: 'logs.outcomeHint.clean',
   warn: 'logs.outcomeHint.warn',
   failed: 'logs.outcomeHint.failed',
-  canceled: 'logs.outcomeHint.canceled',
+  interrupted: 'logs.outcomeHint.interrupted',
   pending: 'logs.outcomeHint.pending',
-  incomplete: 'logs.outcomeHint.incomplete',
-  passthrough: 'logs.outcomeHint.passthrough',
-  alert: 'logs.outcomeHint.alert',
 }
 
 /**
@@ -129,34 +116,29 @@ export interface OutcomeInput {
 export function deriveOutcome(row: OutcomeInput, nowSec: number): OutcomeKey {
   const type = row.type
 
-  // 安全审计信号不是「一次请求的归宿」，单独成一类（列表里用琥珀底色 + 信号名区分）
-  if (type === 'SCAN_WARN') return 'alert'
+  // 安全审计信号合并进「有告警」（具体信号名在摘要列展示）
+  if (type === 'SCAN_WARN') return 'warn'
 
   // 折叠后的终态优先：脱敏行折进 CANCEL/ERR 时 type 仍是 MASK，必须看 terminal
-  if (row.terminal === 'CANCEL' || type === 'CANCEL') return 'canceled'
+  if (row.terminal === 'CANCEL' || type === 'CANCEL') return 'interrupted'
   if (row.terminal === 'ERR' || type === 'ERR') return 'failed'
   // BLOCK 事件有两种形态（2026-10-26 用户第一准则）：
   //   · decision='blocked' —— 真拦截，请求没上行 → 失败
   //   · decision='flagged' —— 出口复检**只记录**（请求照常上行）→ 告警而非失败
-  // 一律判 failed 会让用户以为请求被拦了（它明明成功），而且列表满屏红色。
   if (type === 'BLOCK') return row.decision === 'flagged' ? 'warn' : 'failed'
 
-  // 没有走脱敏管线的事件：透传 / 绕过 / 跳过
-  if (type === 'PASS' || type === 'BYPASS' || type === 'SKIP') return 'passthrough'
-  // DNS 失败不是本机故障（AGENTS.md 红线：CANCEL / DNS_ERROR 视觉上不归为红色），
-  // 但请求确实没走通，所以进「有告警」而不是「成功」
+  // 没有走脱敏管线的事件（透传 / 控制面绕过 / 未命中路由）并入「无需脱敏」，具体原因见摘要列
+  if (type === 'PASS' || type === 'BYPASS' || type === 'SKIP') return 'clean'
+  // DNS 失败不是本机故障（AGENTS.md 红线：CANCEL / DNS_ERROR 视觉上不归为红色），归入「有告警」
   if (type === 'DNS_ERROR') return 'warn'
 
-  // 处置结论（MASK 侧）：阻断是失败。注意**不把 decision='passthrough' 判成「未处理」** ——
-  // 那是一次正常完成的请求（引擎看过并决定不扫描），「直通未脱敏」由处理摘要列的
-  // statePassthrough 徽标单独表达；把它塞进结论会让「未处理」筛选同时命中两类不同东西。
   if (row.decision === 'blocked') return 'failed'
 
   const hasTerminal = row.terminal === 'RESTORE' || type === 'RESTORE'
   if (!hasTerminal) {
-    // 只有请求侧记录：响应侧终态还没落库
-    if (!row.ts) return 'incomplete'
-    return nowSec - row.ts <= IN_FLIGHT_WINDOW_S ? 'pending' : 'incomplete'
+    // 只有请求侧记录：窗口内算进行中，超窗或缺时间戳归入已中断（未收到结束响应）
+    if (!row.ts) return 'interrupted'
+    return nowSec - row.ts <= IN_FLIGHT_WINDOW_S ? 'pending' : 'interrupted'
   }
 
   // 有终态（RESTORE）：按严重度依次判定
@@ -165,7 +147,7 @@ export function deriveOutcome(row: OutcomeInput, nowSec: number): OutcomeKey {
   if ((row.degraded ?? 0) > 0) return 'warn'
   if (row.completeness === 'partial' || row.completeness === 'failed') return 'warn'
   // @guard G701 上面四条告警判据必须先生效，`clean` 只能落在它们之后 ——
-  // 否则「未还原 / 兜底还原 / NER 截断 / HTTP 报错」的请求会被标成「无敏感词」。
+  // 否则「未还原 / 兜底还原 / NER 截断 / HTTP 报错」的请求会被标成「无需脱敏」。
   // @guard G702 判据只能是引擎给的处置结论 `decision`，**不得**改用 `count === 0`：
   // count 是派生量，NER 截断时它也可能是 0（那种情况 completeness=partial，已被上一行拦下）；
   // 而历史行没有 decision 字段时用 count 判定会把既有门禁用例整体翻成 clean。
@@ -221,6 +203,14 @@ export function outcomeFilterValue(key: OutcomeKey): string {
   return OUTCOME_FILTER_PREFIX + key
 }
 
+/** 旧结论名到 6 态结论的别名兼容，保障历史书签 URL（如 ?type=OUTCOME:CANCELED）仍可用。 */
+const OUTCOME_ALIASES: Record<string, OutcomeKey> = {
+  passthrough: 'clean',
+  alert: 'warn',
+  canceled: 'interrupted',
+  incomplete: 'interrupted',
+}
+
 /** 筛选哨兵值 → 结论；不是结论筛选时返回 null。
  *
  * **大小写不敏感**：Logs 页从 URL 回填 `?type=` 时会整体 `toUpperCase()`（对原语 MASK/CANCEL
@@ -231,6 +221,7 @@ export function outcomeFromFilter(value: string): OutcomeKey | null {
   const raw = (value || '').trim()
   if (raw.length <= OUTCOME_FILTER_PREFIX.length) return null
   if (raw.slice(0, OUTCOME_FILTER_PREFIX.length).toUpperCase() !== OUTCOME_FILTER_PREFIX) return null
-  const key = raw.slice(OUTCOME_FILTER_PREFIX.length).toLowerCase()
+  const rawKey = raw.slice(OUTCOME_FILTER_PREFIX.length).toLowerCase()
+  const key = OUTCOME_ALIASES[rawKey] ?? rawKey
   return (OUTCOME_ORDER as readonly string[]).includes(key) ? (key as OutcomeKey) : null
 }

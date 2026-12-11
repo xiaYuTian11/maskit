@@ -335,6 +335,8 @@ def _record_client_cancel(flow, phase):
     if getattr(flow, "_shield_cancel_recorded", False):
         return
     flow._shield_cancel_recorded = True
+    if (getattr(flow, "metadata", None) or {}).get("shield_subscription_bypass"):
+        return
     _transport_event("error", flow)
     flow.metadata["transport"] = _safe_transport_snapshot(flow)
     if _response_concluded(flow):
@@ -2366,6 +2368,56 @@ def _ipv6_private_ok(orig: str) -> bool:
     return addr.is_link_local or (addr in ipaddress.IPv6Network("fc00::/7"))
 
 
+def _classify_ner_ip(frag: str):
+    """将 NER 识别出的模糊 IP 标签映射到 Maskit 内置 IP 规则并校验开关与段属性。"""
+    s = (frag or "").strip()
+    if not s:
+        return None
+    cand = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cand)
+    except ValueError:
+        return None
+    if addr.version == 6:
+        if _rule_enabled("IPV6_PRIVATE") and _ipv6_private_ok(s):
+            return "IPV6_PRIVATE"
+        return None
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return None
+    octets = addr.packed
+    if (
+        (octets[0] == 192 and octets[1] == 168)
+        or (octets[0] == 169 and octets[1] == 254)
+        or (octets[0] == 100 and 64 <= octets[1] <= 127)
+    ):
+        return "IP_PRIVATE" if _rule_enabled("IP_PRIVATE") else None
+    if octets[0] == 10 or (octets[0] == 172 and 16 <= octets[1] <= 31):
+        return "IP_INTERNAL" if _rule_enabled("IP_INTERNAL") else None
+    if _rule_enabled("IP_PUBLIC") and _ip_public_ok(s):
+        return "IP_PUBLIC"
+    return None
+
+
+def _normalize_ner_entity(frag: str, lbl: str):
+    """对齐 NER 实体标签与内置规则开关及格式校验；禁用或非法时返回 None。"""
+    label = str(lbl or "TERM").strip() or "TERM"
+    if label in ("IP", "IP_PRIVATE", "IP_INTERNAL", "IP_PUBLIC", "IPV6_PRIVATE"):
+        return _classify_ner_ip(frag)
+    if label == "CARD":
+        return label if (_rule_enabled("CARD") and _card_ok(frag)) else None
+    if label == "EMAIL":
+        return label if (_rule_enabled("EMAIL") and _email_ok(frag)) else None
+    if label == "PHONE":
+        return label if (_rule_enabled("PHONE") and _phone_ok(frag)) else None
+    if label == "IDCARD":
+        return label if (_rule_enabled("IDCARD") and _idcard_ok(frag)) else None
+    if label == "SECRET":
+        return label if (_rule_enabled("SECRET") and _secret_value_ok(frag)) else None
+    if label in BUILTIN_RULES and not _rule_enabled(label):
+        return None
+    return label
+
+
 def _uscc_ok(orig: str) -> bool:
     """USCC 校验位验证（GB 32100-2015 MOD31）。
 
@@ -4141,6 +4193,8 @@ def reset_mappings(reason="") -> dict:
     # 叶子缓存也一并清掉：它的命中判据就是「占位符还能在 rev 里查到」，
     # 映射清空后整张表必然全部未命中，留着只是白占内存（不清也不会有错值）。
     _leaf_cache_clear()
+    # 推进跨进程增量同步高水位，避免清空之后把清空前已落盘的旧映射再拉回内存。
+    _advance_db_sync_highwater()
     _log("[LLM Shield] 内存映射已清空: 会话=%d 复用条目=%d%s"
          % (n_sessions, n_recent, (" reason=" + str(reason)) if reason else ""))
     return {"ok": True, "sessions": n_sessions, "recent_entries": n_recent}
@@ -4196,6 +4250,130 @@ def _maybe_apply_mapping_reset():
         _log(f"[LLM Shield] 内存映射清空失败: {type(e).__name__}: {e}")
 
 
+_DB_SYNC_LOCK = threading.Lock()
+_DB_SYNC_STATE = {
+    "enabled": False,
+    "db_path": "",
+    "last_id": None,
+    "last_sync_at": 0.0,
+}
+_DB_SYNC_MIN_INTERVAL_S = 1.0
+_DB_SYNC_BATCH_LIMIT = 200
+
+
+def _events_db_path():
+    env_dir = os.environ.get("LLM_SHIELD_DATA_DIR")
+    if env_dir:
+        return os.path.join(env_dir, "shield-events.sqlite3")
+    appdata = os.environ.get("APPDATA")
+    return os.path.join(appdata, "Maskit", "shield-events.sqlite3") if appdata else "shield-events.sqlite3"
+
+
+def _advance_db_sync_highwater():
+    """清空映射时把增量同步游标推进到当前库尾，防止历史条目复活。"""
+    try:
+        import sqlite3
+        db_path = _events_db_path()
+        with _DB_SYNC_LOCK:
+            if not _DB_SYNC_STATE.get("enabled") or _DB_SYNC_STATE.get("db_path") != db_path:
+                return
+            max_id = 0
+            if os.path.isfile(db_path):
+                conn = sqlite3.connect(db_path, timeout=2)
+                try:
+                    row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
+                    max_id = int((row[0] if row else 0) or 0)
+                finally:
+                    conn.close()
+            _DB_SYNC_STATE["last_id"] = max_id
+            _DB_SYNC_STATE["last_sync_at"] = time.time()
+    except Exception:
+        pass
+
+
+def _sync_recent_from_db_if_needed(force=False):
+    """跨进程（主代理 <-> 订阅代理）未命中时按 id 游标增量同步非凭据映射，受 1s 节流。"""
+    if _is_isolated():
+        return False
+    db_path = _events_db_path()
+    if not _DB_SYNC_STATE.get("enabled") or _DB_SYNC_STATE.get("db_path") != db_path:
+        return False
+    now = time.time()
+    if not force and now - float(_DB_SYNC_STATE.get("last_sync_at") or 0.0) < _DB_SYNC_MIN_INTERVAL_S:
+        return False
+    # 先在锁外消费重置代数，避免与 reset_mappings -> _advance_db_sync_highwater 形成锁顺序反转
+    _maybe_apply_mapping_reset()
+    try:
+        import sqlite3
+        with _DB_SYNC_LOCK:
+            if not _DB_SYNC_STATE.get("enabled") or _DB_SYNC_STATE.get("db_path") != db_path:
+                return False
+            last_id = _DB_SYNC_STATE.get("last_id")
+            if last_id is None:
+                return False
+            now = time.time()
+            if not force and now - float(_DB_SYNC_STATE.get("last_sync_at") or 0.0) < _DB_SYNC_MIN_INTERVAL_S:
+                return False
+            _DB_SYNC_STATE["last_sync_at"] = now
+            if not os.path.isfile(db_path):
+                return False
+            conn = sqlite3.connect(db_path, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT id, ts, payload FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (int(last_id), _DB_SYNC_BATCH_LIMIT),
+                ).fetchall()
+            finally:
+                conn.close()
+            if not rows:
+                return False
+            ttl = _recent_ttl()
+            collected = []
+            issued = set()
+            max_id = int(last_id)
+            for row_id, row_ts, payload_str in rows:
+                if int(row_id) > max_id:
+                    max_id = int(row_id)
+                try:
+                    p = json.loads(payload_str)
+                except Exception:
+                    continue
+                ev_ts = row_ts if row_ts is not None else p.get("ts")
+                within_ttl = True
+                if ev_ts is not None:
+                    try:
+                        within_ttl = (now - float(ev_ts)) <= ttl
+                    except Exception:
+                        within_ttl = True
+                for it in p.get("items", []) or []:
+                    tok = it.get("tok")
+                    orig = it.get("original")
+                    label = it.get("label") or ""
+                    if not tok or not _PLACEHOLDER_RX.match(tok):
+                        continue
+                    sfx = _token_suffix(tok)
+                    if sfx:
+                        issued.add(sfx)
+                    if not within_ttl or not orig or is_credential(label) or _PLACEHOLDER_RX.match(orig):
+                        continue
+                    collected.append((tok, orig, label))
+            _DB_SYNC_STATE["last_id"] = max_id
+        if not issued and not collected:
+            return False
+        with _STATE_LOCK:
+            for sfx in issued:
+                _note_issued_suffix(sfx)
+            for tok, orig, label in collected:
+                _RECENT_FWD[orig] = [tok, label, now]
+                _RECENT_REV[tok] = [orig, label, now]
+                _suffix_index_add(tok)
+        if collected:
+            _prune_recent(now)
+        return bool(collected)
+    except Exception:
+        return False
+
+
 def _warmup_recent_from_db():
     """引擎启动时从本地 SQLite 事件库预热恢复历史占位符映射。
 
@@ -4221,18 +4399,16 @@ def _warmup_recent_from_db():
     """
     try:
         import sqlite3
-        # 数据目录只认一处，不做候选回落：回落等于隔离环境读生产库。
-        env_dir = os.environ.get("LLM_SHIELD_DATA_DIR")
-        if env_dir:
-            db_path = os.path.join(env_dir, "shield-events.sqlite3")
-        else:
-            appdata = os.environ.get("APPDATA")
-            db_path = (os.path.join(appdata, "Maskit", "shield-events.sqlite3")
-                       if appdata else "shield-events.sqlite3")
+        db_path = _events_db_path()
+        now = time.time()
         if not os.path.isfile(db_path):
+            with _DB_SYNC_LOCK:
+                _DB_SYNC_STATE["enabled"] = True
+                _DB_SYNC_STATE["db_path"] = db_path
+                _DB_SYNC_STATE["last_id"] = 0
+                _DB_SYNC_STATE["last_sync_at"] = now
             return
 
-        now = time.time()
         cutoff = now - 48 * 3600  # 恢复最近 48 小时内的映射
         # LIMIT 兜底：重度使用下 48h 可能有几万条事件，逐条 json.loads 会把
         # 引擎启动拖慢。倒序取最近的 _WARMUP_MAX_EVENTS 条足够覆盖活跃会话，
@@ -4242,9 +4418,14 @@ def _warmup_recent_from_db():
         conn = sqlite3.connect(db_path, timeout=5)
         try:
             rows = conn.execute(
-                "SELECT payload FROM events WHERE ts >= ? ORDER BY id DESC LIMIT ?",
+                "SELECT id, payload FROM events WHERE ts >= ? ORDER BY id DESC LIMIT ?",
                 (cutoff, _WARMUP_MAX_EVENTS),
             ).fetchall()
+            if rows:
+                max_id = int(rows[0][0])
+            else:
+                mrow = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
+                max_id = int((mrow[0] if mrow else 0) or 0)
         finally:
             conn.close()
 
@@ -4253,7 +4434,7 @@ def _warmup_recent_from_db():
         seen_orig = set()
         collected = []
         issued = set()
-        for (payload_str,) in rows:
+        for _row_id, payload_str in rows:
             try:
                 p = json.loads(payload_str)
                 for it in p.get("items", []) or []:
@@ -4288,6 +4469,11 @@ def _warmup_recent_from_db():
                 _RECENT_FWD[orig] = [tok, label, now]
                 _RECENT_REV[tok] = [orig, label, now]
                 _suffix_index_add(tok)
+        with _DB_SYNC_LOCK:
+            _DB_SYNC_STATE["enabled"] = True
+            _DB_SYNC_STATE["db_path"] = db_path
+            _DB_SYNC_STATE["last_id"] = max_id
+            _DB_SYNC_STATE["last_sync_at"] = now
         count = len(collected)
         if count > 0:
             _prune_recent(now)
@@ -7715,11 +7901,15 @@ def _mask_text(text, sid):
     _short_org_skips = [0]
 
     def _plan_entity(s0, e0, lbl):
-        """实体区间 → planned 条目（None = 跳过）。收窄边界、NAME/短 ORG 复核、登记映射。"""
+        """实体区间 → planned 条目（None = 跳过）。收窄边界、规则/短词复核、登记映射。"""
         raw_frag = text[s0:e0]
         frag = raw_frag.strip()
         if len(frag) < 2:
             return None
+        norm_lbl = _normalize_ner_entity(frag, lbl)
+        if not norm_lbl:
+            return None
+        lbl = norm_lbl
         # 区间两端可能带空白，收窄到 strip 后的边界，免得把空格/换行一起换成占位符
         # （还原后会丢排版）。
         lead = len(raw_frag) - len(raw_frag.lstrip())
@@ -7808,6 +7998,10 @@ def _mask_text(text, sid):
                     lbl = str(ent.get("type") or "TERM")
                     if e_orig - s_orig < 2 or s_orig < 0 or e_orig > len(original):
                         continue
+                    norm_lbl = _normalize_ner_entity(original[s_orig:e_orig].strip(), lbl)
+                    if not norm_lbl:
+                        continue
+                    lbl = norm_lbl
                     mapped_range = om.map_range(s_orig, e_orig)
                     if mapped_range is None:
                         continue
@@ -7969,6 +8163,15 @@ def _lookup(token, sid):
         if c_rec:
             hit = c_rec[0]
             _touch_recent(token, hit)
+
+    # 跨进程同步兜底：双引擎进程（主代理与订阅代理）各有内存复用表，未命中时
+    # 从共享事件库增量同步一次新写入的非凭据映射，避免对端签发的占位符被判外来。
+    if hit is None and _sync_recent_from_db_if_needed():
+        recent = _tables().rev.get(token)
+        if recent:
+            if _is_custom_word_orig(recent[0]) or _is_custom_word_token(token) or time.time() - recent[2] <= _recent_ttl():
+                _touch_recent(token, recent[0])
+                hit = recent[0]
 
     # 防占位符套娃解包（如 A 被误脱敏为 B，递归解包直到真实明文）
     depth = 0
@@ -10048,7 +10251,19 @@ def _seed_known(text, sid):
     s = _session_get(sid)
     if not s or not text:
         return
-    for token in set(_PLACEHOLDER_RX.findall(text)):
+    tokens = set(_PLACEHOLDER_RX.findall(text))
+    if not tokens:
+        return
+    need_db_sync = False
+    with _STATE_LOCK:
+        tbl_rev = _tables().rev
+        for token in tokens:
+            if token not in s["rev"] and token not in tbl_rev:
+                need_db_sync = True
+                break
+    if need_db_sync:
+        _sync_recent_from_db_if_needed()
+    for token in tokens:
         # B-1a ③：`in` 判断与写入是两步，多个 worker 同时处理同一会话时会重复写
         # （本身幂等，但 `_touch_recent` 的续期与 `_RECENT_*` 的淘汰语义要一致）。
         with _STATE_LOCK:
@@ -10726,46 +10941,49 @@ def error(flow):
     if cancel_event is not None:
         cancel_event.set()
     _dispose_stream(flow)
-    _transport_event("error", flow)
-    flow.metadata["transport"] = _safe_transport_snapshot(flow)
-    if getattr(flow, "_shield_cancel_reason", None) in (
-            "client_cancelled", "client_disconnected", "client_protocol_error"):
-        _record_client_cancel(flow, flow.metadata["transport"].get("phase", "unknown"))
+    bypassed = bool((getattr(flow, "metadata", None) or {}).get("shield_subscription_bypass"))
+    if not bypassed:
+        _transport_event("error", flow)
+        flow.metadata["transport"] = _safe_transport_snapshot(flow)
+        if getattr(flow, "_shield_cancel_reason", None) in (
+                "client_cancelled", "client_disconnected", "client_protocol_error"):
+            _record_client_cancel(flow, flow.metadata["transport"].get("phase", "unknown"))
     token = _aux_token(flow)
     owned_session = token.session_ref if token is not None else None
     _aux_abandon(flow)
     sid = flow.metadata.get("session_id")
     try:
-        host = _upstream_host_of(flow)
-        path = flow.metadata.get("shield_orig_path") or getattr(flow.request, "path", "")
-        s = _session_get(sid, {}) if sid else {}
-        source = s.get("source", {})
-        # 诊断串与 `_record_client_cancel` **同一份**（旧版本地各拼一份，导致先落地的
-        # 薄记录把这条富记录挡掉，2026-10-02 实测事故）。
-        detail, raw = _flow_error_detail(flow)
-        if not (sid or raw):
-            return
-        ev_type = "ERR"
-        if "Client disconnected" in raw:
-            ev_type = "CANCEL"  # 客户端断开；不能据此推断用户主动操作
-        elif "getaddrinfo" in raw or "Name or service not known" in raw:
-            ev_type = "DNS_ERROR"  # 上游域名解析失败，属上游侧
-        up_name = flow.metadata.get("shield_upstream") or (s.get("upstream_name") if s else "") or ""
-        if not up_name and _is_subscription_flow(flow) and host:
-            prof = match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
-            if prof:
-                up_name = prof["id"]
-        model = flow.metadata.get("shield_model") or (s.get("model") if s else "") or ""
-        # 已完成交付的响应，其后的客户端关连接不算取消：连同「取消已记录过」一起去重，
-        # 判据与 `_record_client_cancel` 同源（只影响 CANCEL，ERR/DNS_ERROR 口径不变）。
-        concluded_cancel = ev_type == "CANCEL" and _response_concluded(flow)
-        if not getattr(flow, "_shield_cancel_recorded", False) and not concluded_cancel:
-            _emit(ev_type, transport=_transport_snapshot(flow), host=host or "", method=getattr(flow.request, "method", "") or "",
-                  path=path.split("?")[0] if isinstance(path, str) else "",
-                  sid=sid or "", msg="flow_error:" + detail,
-                  failure_owner=_flow_failure_owner(flow, raw),
-                  error_type=_flow_error_type(flow),
-                  upstream=up_name, model=model, **source)
+        if not bypassed:
+            host = _upstream_host_of(flow)
+            path = flow.metadata.get("shield_orig_path") or getattr(flow.request, "path", "")
+            s = _session_get(sid, {}) if sid else {}
+            source = s.get("source", {})
+            # 诊断串与 `_record_client_cancel` **同一份**（旧版本地各拼一份，导致先落地的
+            # 薄记录把这条富记录挡掉，2026-10-02 实测事故）。
+            detail, raw = _flow_error_detail(flow)
+            if not (sid or raw):
+                return
+            ev_type = "ERR"
+            if "Client disconnected" in raw:
+                ev_type = "CANCEL"  # 客户端断开；不能据此推断用户主动操作
+            elif "getaddrinfo" in raw or "Name or service not known" in raw:
+                ev_type = "DNS_ERROR"  # 上游域名解析失败，属上游侧
+            up_name = flow.metadata.get("shield_upstream") or (s.get("upstream_name") if s else "") or ""
+            if not up_name and _is_subscription_flow(flow) and host:
+                prof = match_subscription_profile(SUBSCRIPTION_PROXY, host, path)
+                if prof:
+                    up_name = prof["id"]
+            model = flow.metadata.get("shield_model") or (s.get("model") if s else "") or ""
+            # 已完成交付的响应，其后的客户端关连接不算取消：连同「取消已记录过」一起去重，
+            # 判据与 `_record_client_cancel` 同源（只影响 CANCEL，ERR/DNS_ERROR 口径不变）。
+            concluded_cancel = ev_type == "CANCEL" and _response_concluded(flow)
+            if not getattr(flow, "_shield_cancel_recorded", False) and not concluded_cancel:
+                _emit(ev_type, transport=_transport_snapshot(flow), host=host or "", method=getattr(flow.request, "method", "") or "",
+                      path=path.split("?")[0] if isinstance(path, str) else "",
+                      sid=sid or "", msg="flow_error:" + detail,
+                      failure_owner=_flow_failure_owner(flow, raw),
+                      error_type=_flow_error_type(flow),
+                      upstream=up_name, model=model, **source)
     except Exception:
         pass
     if sid and not flow.metadata.get("shield_mask_pending"):
@@ -11429,8 +11647,13 @@ def _write_runtime_metrics(force=False):
             }
         except Exception as e:
             payload["ner_error"] = "%s: %s" % (type(e).__name__, e)
-        tmp = _DATA_ROOT / (_RUNTIME_METRICS_FILE + ".tmp")
-        dst = _DATA_ROOT / _RUNTIME_METRICS_FILE
+        metrics_file = (
+            "engine-runtime-subscription.json"
+            if _SUBSCRIPTION_SIDECAR and _RUNTIME_METRICS_FILE == "engine-runtime.json"
+            else _RUNTIME_METRICS_FILE
+        )
+        tmp = _DATA_ROOT / (metrics_file + ".tmp")
+        dst = _DATA_ROOT / metrics_file
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(str(tmp), str(dst))     # 原子替换：读者不会看到半截 JSON
         return True
@@ -15010,10 +15233,21 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
     except Exception:
         resp_preview = ""
         resp_dialog = ""
-    # 归因用的响应文本：只在**已经拿到**的预览/对话上判（不额外拷贝全文）。
-    # `_LOOSE_SHAPE_RX` 只扫这几千字符，成本可忽略。
+    # 归因用的响应文本：先扫预览/对话；长响应（如前段长思维链/工具调用）若 0 还原且未命中预览，
+    # 扩大到前 64KB 再核验一次占位符形态，避免长回复末尾被改写占位符误归类为 not_mentioned。
     _resp_text_for_shape = resp_dialog or resp_preview
     _placeholder_seen = _response_has_placeholder_shape(_resp_text_for_shape)
+    if not _placeholder_seen and restored_count == 0 and masked_count > 0:
+        try:
+            _ext_scan = ""
+            if streamed_text is not None:
+                _ext_scan = streamed_text[:65536]
+            elif flow.response and flow.response.content:
+                _ext_scan = flow.response.content[:65536].decode("utf-8", errors="replace")
+            if _ext_scan:
+                _placeholder_seen = _response_has_placeholder_shape(_ext_scan)
+        except Exception:
+            pass
     # `complete=False` 只在「响应确实没走完」时置位：流式收尾被中断/客户端断开。
     _resp_complete = True
     try:

@@ -973,11 +973,25 @@ export default function LogsPage() {
         </span>
       )
     }
-    // 无命中的行（PASS/BYPASS/SKIP/ERR…）：展示「—」
+    // 无命中的行（scanned_clean / PASS / BYPASS / SKIP / DNS_ERROR / interrupted）：给出清晰短因而非裸 "—"
+    const reasonText =
+      row.type === 'PASS'
+        ? t('logs.reasonPass')
+        : row.type === 'BYPASS'
+          ? t('logs.reasonBypass')
+          : row.type === 'SKIP'
+            ? t('logs.reasonSkip')
+            : row.type === 'DNS_ERROR'
+              ? t('logs.reasonDnsError')
+              : row.decision === 'scanned_clean'
+                ? t('logs.reasonClean')
+                : outcomeOf(row) === 'interrupted' && !describeTerminal(row)
+                  ? t('logs.reasonIncomplete')
+                  : '—'
     const pathText = [row.method, row.host, row.path].filter(Boolean).join(' ')
     return (
-      <span className="text-2xs text-muted-foreground" title={pathText || row.status || ''}>
-        —
+      <span className="text-2xs text-muted-foreground" title={pathText || row.status || reasonText}>
+        {reasonText}
       </span>
     )
   }
@@ -1042,17 +1056,9 @@ export default function LogsPage() {
                 与右侧 ingress 下拉是**同一维度、同一个值**（都按 `e.ingress === 'ext'` 过滤），
                 重复占位且把首项下拉的选项数翻倍。
                 只删下拉项：`EXT_ALL` 常量与 `log-events.ts` 的过滤判据全部保留，
-                老书签 `?type=EXT_ALL` 回填后仍能正常过滤。 */}
-            {/* 底层原语：排障时才需要，平时不占视线 */}
-            <SelectGroup>
-              <SelectLabel className="text-2xs text-muted-foreground">{t('logs.filterAdvanced')}</SelectLabel>
-              <SelectItem value="MASK">{t('logs.filterMasked')}</SelectItem>
-              <SelectItem value="RESTORE">{t('logs.filterRestored')}</SelectItem>
-              <SelectItem value="PASS">{t('logs.filterPass')}</SelectItem>
-              <SelectItem value="BYPASS">{t('logs.filterBypass')}</SelectItem>
-              <SelectItem value="SKIP">{t('logs.filterSkip')}</SelectItem>
-              <SelectItem value="DNS_ERROR">{t('logs.filterDns')}</SelectItem>
-            </SelectGroup>
+                老书签 `?type=EXT_ALL` 回填后仍能正常过滤。
+                主下拉精简为「全部 + 6 类结论」，移除底层原语分组以降低用户理解成本；
+                老 URL `?type=MASK` 等仍由 `log-events.ts` 兼容过滤。 */}
           </SelectContent>
         </Select>
 

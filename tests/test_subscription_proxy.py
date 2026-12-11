@@ -134,6 +134,7 @@ def _isolate_panel_and_db(case):
         panel.proc.clear()
         panel.proc.update(saved["panel_proc"])
         panel._subscription.clear()
+        panel._subscription.update({"p": None, "standby": None})
         panel._subscription.update(saved["sub_state"])
         panel._subscription_sync_job.clear()
         panel._subscription_sync_job.update(saved["sub_sync_job"])
@@ -2617,6 +2618,140 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
                  mock.patch.dict(os.environ, {"PATH": ""}):
                 found = panel._find_real_cli_binary("agy", skip_dirs=(wrapper_dir,))
             self.assertEqual(found, str(native_bin.resolve()), plat)
+
+    def test_bypass_flow_error_does_not_emit_cancel_or_err(self):
+        _isolate_panel_and_db(self)
+        sid = "bypass-err-cancel-sid"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+
+        class _Err:
+            def __str__(self):
+                return "Client disconnected."
+
+        flow = SimpleNamespace(
+            request=SimpleNamespace(method="POST", host="daily-cloudcode-pa.googleapis.com",
+                                    pretty_host="daily-cloudcode-pa.googleapis.com",
+                                    path="/v1internal:loadCodeAssist"),
+            metadata={"session_id": sid, "shield_subscription_bypass": True,
+                      "shield_upstream": "antigravity"},
+            error=_Err(), response=None,
+            _shield_cancel_reason="client_disconnected",
+        )
+        captured = []
+        with mock.patch.object(tr, "_emit", side_effect=lambda typ, **kw: captured.append((typ, kw))):
+            tr._record_client_cancel(flow, "response")
+            tr.error(flow)
+        self.assertEqual(captured, [], "控制面绕过流断开不得发射重复 CANCEL / ERR 日志")
+        self.assertNotIn(sid, tr.sessions, "error 兜底仍应清理会话状态")
+
+    def test_cross_process_db_sync_restores_non_credentials_and_honors_reset(self):
+        tmp = _isolate_panel_and_db(self)
+        db_file = tmp / "shield-events.sqlite3"
+        event_store.DB_PATH = db_file
+        event_store.init_db()
+        old_sync = dict(tr._DB_SYNC_STATE)
+        self.addCleanup(lambda: (
+            tr._DB_SYNC_STATE.update(old_sync),
+            tr.reset_mappings("test_cleanup"),
+        ))
+
+        with mock.patch.dict(os.environ, {"LLM_SHIELD_DATA_DIR": str(tmp)}):
+            tr.reset_mappings("test_start")
+            tr._warmup_recent_from_db()
+
+            # 模拟另一进程写入事件库：一条非凭据映射 + 一条凭据（无 original）
+            conn = sqlite3.connect(str(db_file), timeout=5)
+            try:
+                now = time.time()
+                conn.execute(
+                    "INSERT INTO events (ts, type, host, sid, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        now,
+                        "MASK",
+                        "api.example.test",
+                        "proc-a-sid",
+                        json.dumps({
+                            "ts": now,
+                            "type": "MASK",
+                            "items": [
+                                {"tok": "{{NAME_ab12cd}}", "original": "张示例", "label": "NAME"},
+                                {"tok": "{{NAME_mn56op}}", "original": "李示例", "label": "NAME"},
+                                {"tok": "{{SECRET_ef34gh}}", "digest": "deadbeef", "preview": "sk-***", "label": "SECRET"},
+                            ],
+                        }),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            tr._DB_SYNC_STATE["last_sync_at"] = 0.0
+            sid_b = "proc-b-sid"
+            tr._new_session(sid_b)
+            self.addCleanup(lambda: tr._drop(sid_b))
+
+            self.assertEqual(tr._lookup("{{NAME_ab12cd}}", sid_b), "张示例")
+            self.assertIsNone(tr._lookup("{{SECRET_ef34gh}}", sid_b))
+
+            # 新会话携带历史占位符时 _seed_known 也能同步并塞入会话表
+            conn = sqlite3.connect(str(db_file), timeout=5)
+            try:
+                now = time.time()
+                conn.execute(
+                    "INSERT INTO events (ts, type, host, sid, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        now,
+                        "MASK",
+                        "api.example.test",
+                        "proc-a-sid-2",
+                        json.dumps({
+                            "ts": now,
+                            "type": "MASK",
+                            "items": [{"tok": "{{NAME_cafe12}}", "original": "王示例", "label": "NAME"}],
+                        }),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            tr._DB_SYNC_STATE["last_sync_at"] = 0.0
+            tr._seed_known("请继续处理 {{NAME_cafe12}} 的内容", sid_b)
+            self.assertEqual(tr.sessions[sid_b]["rev"].get("{{NAME_cafe12}}"), "王示例")
+
+            # 清空映射后高水位前推，不得把清空前的历史条目重新同步回内存
+            tr.reset_mappings("user_clear")
+            tr._DB_SYNC_STATE["last_sync_at"] = 0.0
+            self.assertIsNone(tr._lookup("{{NAME_ab12cd}}", "proc-c-sid"))
+
+    def test_subscription_sidecar_writes_separate_runtime_metrics_file(self):
+        tmp = _isolate_panel_and_db(self)
+        (tmp / "engine-runtime.json").write_text(json.dumps({"marker": "main"}), encoding="utf-8")
+        tr._DATA_ROOT = tmp
+        tr._SUBSCRIPTION_SIDECAR = True
+        tr._RUNTIME_METRICS_LAST[0] = 0.0
+        ok = tr.write_runtime_metrics(force=True)
+        self.assertTrue(ok)
+        self.assertTrue((tmp / "engine-runtime-subscription.json").is_file())
+        self.assertEqual(json.loads((tmp / "engine-runtime.json").read_text(encoding="utf-8"))["marker"], "main")
+
+    def test_sync_subscription_proxy_dedupes_unreachable_error_logs(self):
+        _isolate_panel_and_db(self)
+        cfg = panel.default_config()
+        cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["egress_mode"] = "auto"
+        panel.state["proxy_requested"] = True
+        logs = []
+
+        with mock.patch.object(panel, "_resolve_subscription_egress", return_value=("", "auto", False)), \
+             mock.patch.object(panel, "_emit_log", side_effect=lambda m: logs.append(m)), \
+             mock.patch.object(panel, "_SubscriptionStandbyServer", side_effect=OSError("mock")), \
+             mock.patch.object(panel, "_listening_port_pids", return_value={}):
+            self.assertFalse(panel._sync_subscription_proxy(cfg, watch=False))
+            self.assertFalse(panel._sync_subscription_proxy(cfg, force=True, watch=False))
+
+        errs = [m for m in logs if "subscription_egress_unreachable" in m]
+        self.assertEqual(len(errs), 1, f"相同不可达错误不得周期性刷屏: {logs}")
 
 
 if __name__ == "__main__":

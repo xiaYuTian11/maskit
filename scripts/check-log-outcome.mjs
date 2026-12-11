@@ -94,43 +94,43 @@ t('失败：独立 ERR / BLOCK', () => {
   assert.equal(deriveOutcome(ev({ type: 'BLOCK', sid: '' }), NOW), 'failed')
 })
 
-t('已取消：独立 CANCEL', () => {
-  assert.equal(deriveOutcome(ev({ type: 'CANCEL', sid: '' }), NOW), 'canceled')
+t('已中断：独立 CANCEL', () => {
+  assert.equal(deriveOutcome(ev({ type: 'CANCEL', sid: '' }), NOW), 'interrupted')
 })
 
-t('已取消：折叠行（type 仍是 MASK，必须看 terminal）', () => {
+t('已中断：折叠行（type 仍是 MASK，必须看 terminal）', () => {
   // 这是最关键的一条：只看 type 会把它判成「进行中」甚至「成功」
-  assert.equal(deriveOutcome(ev({ terminal: 'CANCEL' }), NOW), 'canceled')
+  assert.equal(deriveOutcome(ev({ terminal: 'CANCEL' }), NOW), 'interrupted')
 })
 
 t('失败：折叠行折进 ERR', () => {
   assert.equal(deriveOutcome(ev({ terminal: 'ERR' }), NOW), 'failed')
 })
 
-t('未处理：PASS / BYPASS / SKIP', () => {
+t('无需脱敏：PASS / BYPASS / SKIP 归入 clean', () => {
   for (const type of ['PASS', 'BYPASS', 'SKIP']) {
-    assert.equal(deriveOutcome(ev({ type, sid: '' }), NOW), 'passthrough', type)
+    assert.equal(deriveOutcome(ev({ type, sid: '' }), NOW), 'clean', type)
   }
 })
 
-t('安全告警：SCAN_WARN 审计信号单独成类', () => {
-  assert.equal(deriveOutcome(ev({ type: 'SCAN_WARN', sid: '' }), NOW), 'alert')
+t('有告警：SCAN_WARN 审计信号并入 warn', () => {
+  assert.equal(deriveOutcome(ev({ type: 'SCAN_WARN', sid: '' }), NOW), 'warn')
 })
 
 t('进行中：只有 MASK 且仍在窗口内', () => {
   assert.equal(deriveOutcome(ev({ ts: NOW - 5 }), NOW), 'pending')
 })
 
-t('未完成：只有 MASK 且超过窗口', () => {
-  assert.equal(deriveOutcome(ev({ ts: NOW - IN_FLIGHT_WINDOW_S - 1 }), NOW), 'incomplete')
+t('已中断：只有 MASK 且超过窗口', () => {
+  assert.equal(deriveOutcome(ev({ ts: NOW - IN_FLIGHT_WINDOW_S - 1 }), NOW), 'interrupted')
 })
 
 t('边界：正好等于窗口仍算进行中（<=）', () => {
   assert.equal(deriveOutcome(ev({ ts: NOW - IN_FLIGHT_WINDOW_S }), NOW), 'pending')
 })
 
-t('未完成：没有 ts 时不敢断言进行中', () => {
-  assert.equal(deriveOutcome(ev({ ts: undefined }), NOW), 'incomplete')
+t('已中断：没有 ts 时不敢断言进行中', () => {
+  assert.equal(deriveOutcome(ev({ ts: undefined }), NOW), 'interrupted')
 })
 
 t('明确直通（decision=passthrough）不判成「未处理」', () => {
@@ -180,12 +180,16 @@ t('终态归因：没有归因时返回 null（状态列显示「—」）', () 
 
 // ------------------------------------------------------------------ 筛选哨兵
 
-t('结论筛选哨兵：往返一致，大小写不敏感，普通类型与未知结论都不认', () => {
+t('结论筛选哨兵：6 态往返一致，旧书签别名兼容，大小写不敏感，未知结论不认', () => {
+  assert.deepEqual([...OUTCOME_ORDER], ['success', 'clean', 'warn', 'failed', 'interrupted', 'pending'])
   for (const key of OUTCOME_ORDER) {
     assert.equal(outcomeFromFilter(outcomeFilterValue(key)), key)
   }
-  // URL 回填会把 ?type= 整体转大写（见 Logs 页），哨兵必须能接住
-  assert.equal(outcomeFromFilter('OUTCOME:CANCELED'), 'canceled')
+  // URL 回填会把 ?type= 整体转大写（见 Logs 页），旧结论名也必须兼容映射到 6 态
+  assert.equal(outcomeFromFilter('OUTCOME:CANCELED'), 'interrupted')
+  assert.equal(outcomeFromFilter('OUTCOME:INCOMPLETE'), 'interrupted')
+  assert.equal(outcomeFromFilter('OUTCOME:PASSTHROUGH'), 'clean')
+  assert.equal(outcomeFromFilter('OUTCOME:ALERT'), 'warn')
   assert.equal(outcomeFromFilter('outcome:success'), 'success')
   assert.equal(outcomeFromFilter('CANCEL'), null)
   assert.equal(outcomeFromFilter('OUTCOME:not-a-real-outcome'), null)
@@ -227,7 +231,7 @@ t('折叠：MASK + CANCEL 合成一行并带上归因', () => {
   assert.equal(rows[0].terminal, 'CANCEL')
   assert.equal(rows[0].reason, 'client_disconnected')
   assert.equal(rows[0].failure_owner, 'client')
-  assert.equal(deriveOutcome(rows[0], NOW), 'canceled')
+  assert.equal(deriveOutcome(rows[0], NOW), 'interrupted')
   assert.deepEqual(describeTerminal(rows[0]), { key: 'logs.term.clientDisconnected' })
 })
 
@@ -310,10 +314,10 @@ t('噪声：孤立 CANCEL 默认隐藏，已折叠的取消行照常显示', () 
     ev({ seq: 4, sid: 'noise', type: 'SKIP' }),
   ]
   const hidden = mergeMaskRestore(events, { nowSec: NOW, hideNoise: true })
-  // paired 折叠行留下（结论=已取消），orphan CANCEL 与 SKIP 被隐藏
+  // paired 折叠行留下（结论=已中断），orphan CANCEL 与 SKIP 被隐藏
   assert.equal(hidden.length, 1)
   assert.equal(hidden[0].terminal, 'CANCEL')
-  assert.equal(deriveOutcome(hidden[0], NOW), 'canceled')
+  assert.equal(deriveOutcome(hidden[0], NOW), 'interrupted')
 
   const shown = mergeMaskRestore(events, { nowSec: NOW, hideNoise: false })
   assert.equal(shown.length, 3)
@@ -349,9 +353,9 @@ t('按结论筛选：只留对应结论的行', () => {
     ev({ seq: 5, sid: 'bad', count: 1 }),
     ev({ seq: 6, sid: 'bad', type: 'RESTORE', restored: 0, http_status: 502 }),
   ]
-  const canceled = mergeMaskRestore(events, { nowSec: NOW, filterType: outcomeFilterValue('canceled') })
-  assert.equal(canceled.length, 1)
-  assert.equal(canceled[0].sid, 'gone')
+  const interrupted = mergeMaskRestore(events, { nowSec: NOW, filterType: outcomeFilterValue('interrupted') })
+  assert.equal(interrupted.length, 1)
+  assert.equal(interrupted[0].sid, 'gone')
 
   const failed = mergeMaskRestore(events, { nowSec: NOW, filterType: outcomeFilterValue('failed') })
   assert.equal(failed.length, 1)
