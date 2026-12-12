@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-## [0.23.4] - 2026-12-12
+## [0.23.5] - 2026-12-12
 
 ### 更新摘要 / Summary
 
@@ -23,6 +23,8 @@
 - Backend metadata (description, languages, size, recommended flag, English display name) now lives in the engine registry, so adding a backend takes one entry and no front-end changes.
 - 修复一个依赖本机模型文件的用例：在未放置模型的环境里它会误报，导致主干每次推送的自动检查失败。
 - Fixed a test that depended on local model files, which failed the main-branch checks in environments without the model.
+- 修复 Windows 打包机缺失解包工具导致发布构建中断的问题：改为有则用系统工具、无则用 Python 解包。
+- Fixed the release build aborting on Windows packaging runners that no longer ship an unzip utility, by falling back to Python extraction.
 
 ## [0.23.3] - 2026-12-11
 

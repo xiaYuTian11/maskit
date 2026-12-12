@@ -203,7 +203,13 @@ jobs:
         run: |
           mkdir -p engine/models/ner_mini_zh
           curl -sSL https://github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip -o ner_mini_zh.zip
-          unzip -q -o ner_mini_zh.zip -d engine/models/ner_mini_zh
+          # windows-latest 镜像已不再自带 unzip（2026-12-12 实测 exit 127，
+          # 发版因此卡在打包前）；本 job 一定装过 setup-python，改用 python 解包兜底。
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o ner_mini_zh.zip -d engine/models/ner_mini_zh
+          else
+            python -c "import zipfile; zipfile.ZipFile('ner_mini_zh.zip').extractall('engine/models/ner_mini_zh')"
+          fi
           rm -f ner_mini_zh.zip
           for model_file in model_quantized.onnx tokenizer.json config.json; do
             test -s "engine/models/ner_mini_zh/$model_file"
