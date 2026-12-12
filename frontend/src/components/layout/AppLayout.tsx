@@ -19,6 +19,7 @@ import {
   Sun,
   ScanSearch,
   Network,
+  Brain,
   AlertCircle,
   RefreshCw,
   Loader2,
@@ -92,6 +93,7 @@ const NAV_ITEMS = [
   { to: '/files', key: 'files', icon: FileLock2 },
   { to: '/words', key: 'words', icon: ScanSearch },
   { to: '/audit', key: 'audit', icon: ShieldCheck },
+  { to: '/ner', key: 'ner', icon: Brain },
   { to: '/settings', key: 'settings', icon: Settings },
 ]
 
@@ -437,6 +439,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
     if (p === '/subscription') return t('nav.subscription')
     if (p === '/files') return t('nav.files')
     if (p === '/audit') return t('nav.audit')
+    if (p === '/ner') return t('nav.ner')
     if (p === '/settings') return t('nav.settings')
     return t('layout.appName')
   })()

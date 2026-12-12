@@ -1,5 +1,6 @@
 """NER 后端注册与切换的最小门禁：不依赖模型文件/推理依赖。"""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -65,15 +66,27 @@ class NerBackendTests(unittest.TestCase):
         self.assertFalse(ner_engine._is_false_positive_entity("SECRET", "x9K2mZp" + "Q7w4Rt8", b))
 
     def test_missing_deps_is_distinct_from_missing_model_in_init(self):
-        with mock.patch.object(ner_engine, "_missing_deps", return_value=["onnxruntime"]):
-            with ner_engine._INIT_LOCK:
-                ner_engine._INITIALIZED = False
-                ner_engine._SESSION = None
-                ner_engine._INIT_FAILED = False
-                ok = ner_engine._init_ner_locked()
-            self.assertFalse(ok)
-            self.assertTrue(ner_engine._INIT_FAILED)
-            self.assertIn("推理依赖缺失", ner_engine.status()["last_error"])
+        """模型齐备、只缺推理依赖 → 报「推理依赖缺失」。
+
+        模型目录必须自己造：`engine/models/` 被 gitignore，CI 检出后不存在，
+        若依赖本机模型文件，本机绿而 CI 红（2026-12-11 实测）。用空占位文件
+        走通「文件齐备」这条路即可，_init_ner_locked 在缺依赖时不会读文件内容。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp)
+            (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (model_dir / "model_quantized.onnx").write_bytes(b"")
+            (model_dir / "config.json").write_text('{"id2label": {"0": "O"}}', encoding="utf-8")
+            with mock.patch.object(ner_engine, "_MODEL_DIR", model_dir), \
+                 mock.patch.object(ner_engine, "_missing_deps", return_value=["onnxruntime"]):
+                with ner_engine._INIT_LOCK:
+                    ner_engine._INITIALIZED = False
+                    ner_engine._SESSION = None
+                    ner_engine._INIT_FAILED = False
+                    ok = ner_engine._init_ner_locked()
+                self.assertFalse(ok)
+                self.assertTrue(ner_engine._INIT_FAILED)
+                self.assertIn("推理依赖缺失", ner_engine.status()["last_error"])
         ner_engine._INIT_FAILED = False
         ner_engine._LAST_ERROR = ""
 

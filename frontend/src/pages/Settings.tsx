@@ -9,7 +9,7 @@
 import { PageHeader } from '@/components/patterns/PageHeader'
 import { Section } from '@/components/patterns/Section'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVisibility } from '@/lib/useVisibility'
 import { pickUserNotes } from '@/lib/releaseNotes'
@@ -41,7 +41,7 @@ import {
   Download,
   Upload,
 } from 'lucide-react'
-import { getConfig, saveConfig, saveBuiltinRules, patchConfig, testUpstream, openDataDir, restoreNetwork, getHealth, getConfigBackups, restoreConfigBackup, getPriceSyncStatus, syncPricesNow, getPriceList, getMappingStats, clearMappings, installNerBackend, type ConfigBackup, type ConfigPatch, type SaveConfigResponse } from '@/api/settings'
+import { getConfig, saveConfig, saveBuiltinRules, patchConfig, testUpstream, openDataDir, restoreNetwork, getHealth, getConfigBackups, restoreConfigBackup, getPriceSyncStatus, syncPricesNow, getPriceList, getMappingStats, clearMappings, type ConfigBackup, type ConfigPatch, type SaveConfigResponse } from '@/api/settings'
 import { runAudit, cancelAudit, getAuditJob, getAuditReport } from '@/api/audit'
 import { getStatus } from '@/api/proxy'
 import { useMutation } from '@tanstack/react-query'
@@ -175,43 +175,6 @@ const CREDENTIAL_HEADER_NAMES = new Set([
 ])
 
 const isCredentialHeader = (k: string) => CREDENTIAL_HEADER_NAMES.has(k.trim().toLowerCase())
-
-/**
- * NER 跳过原因 → 展示文案（审计 M7）。
- *
- * 键名必须与 `engine/ner_engine.py` 的 `_warn_once(...)` 调用点逐字一致；
- * 引擎侧新增原因时这里要同步加一行，否则会退化成显示裸键名。
- * labelKey 写成静态字面量是刻意的：`scripts/check-i18n.mjs` 只静态扫描源码里的
- * labelKey 赋值与 t 函数调用，拼接出来的键它看不见。
- *
- * ⚠️ 别在本文件注释里写出「labelKey 冒号加引号字符串」或「t 括号加引号字符串」的
- *    样例：那个门禁**不剥离注释**，会把样例当成真实引用去字典里查，然后报
- *    「keys used in source but missing」——实测踩过一次。
- */
-const NER_SKIP_ITEMS: { key: string; labelKey: string }[] = [
-  { key: 'too_long', labelKey: 'settings.sw.nerSkipTooLong' },
-  { key: 'budget_exhausted', labelKey: 'settings.sw.nerSkipBudget' },
-  { key: 'cancelled', labelKey: 'settings.sw.nerSkipCancelled' },
-  { key: 'infer_failed', labelKey: 'settings.sw.nerSkipInfer' },
-  { key: 'deadline', labelKey: 'settings.sw.nerSkipDeadline' },
-  { key: 'model_unavailable', labelKey: 'settings.sw.nerSkipModelUnavailable' },
-  { key: 'init_failed', labelKey: 'settings.sw.nerSkipInit' },
-  { key: 'model_missing', labelKey: 'settings.sw.nerSkipModelMissing' },
-  { key: 'om_compose', labelKey: 'settings.sw.nerSkipCompose' },
-  { key: 'runtime', labelKey: 'settings.sw.nerSkipRuntime' },
-  { key: 'global_throttled', labelKey: 'settings.sw.nerSkipGlobalThrottled' },
-  { key: 'sem_timeout', labelKey: 'settings.sw.nerSkipSemTimeout' },
-  { key: 'signed_blocks_skipped', labelKey: 'settings.sw.nerSkipSignedBlocks' },
-  // B-1（2026-10-25）：已知值正向打码降级。与 NER 降级同性质，必须有可见落点——
-  // 静默降级会让用户以为「这个值本来就不该被遮」。
-  { key: 'known_scan', labelKey: 'settings.sw.nerSkipKnownScan' },
-  // C-1（2026-10-25）：中文姓名启发层降级。
-  { key: 'zh_names', labelKey: 'settings.sw.nerSkipZhNames' },
-  { key: 'zh_names_truncated', labelKey: 'settings.sw.nerSkipZhNamesTruncated' },
-  // 2026-10-28：短中文姓名与短机构词降噪（无上下文佐证 → 按误报跳过，不打码）
-  { key: 'short_name_no_context', labelKey: 'settings.sw.nerSkipShortName' },
-  { key: 'short_org_no_context', labelKey: 'settings.sw.nerSkipShortOrg' },
-]
 
 function detectClientType(u: UpstreamConfig): string {
   // 按现有 paths 智能回显（/v1 或同时包含两家协议回显为通用聚合；老配置原样尊重）
@@ -861,8 +824,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     refetchInterval: hidden ? false : 1200,
   })
   // 版本号取引擎运行时值，不写死在前端，避免与实际产物脱节。
-  const { data: status, refetch: refetchStatus } = useQuery({ queryKey: ['proxyStatus'], queryFn: getStatus, refetchInterval: hidden ? false : 10000 })
-  const [nerInstalling, setNerInstalling] = useState('')
+  const { data: status } = useQuery({ queryKey: ['proxyStatus'], queryFn: getStatus, refetchInterval: hidden ? false : 10000 })
   const [auditReport, setAuditReport] = useState<string | null>(null)
   const auditRunning = auditJob?.running ?? false
   const auditDone = auditJob?.done ?? 0
@@ -1209,20 +1171,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   }
 
   const toggle = (key: keyof ShieldConfig, v: boolean) => save({ [key]: v } as Partial<ShieldConfig>)
-
-  const doInstallNerBackend = async (backend: string) => {
-    setNerInstalling(backend)
-    try {
-      const res = await installNerBackend(backend)
-      if (!res.ok) throw new Error(res.error || 'unknown error')
-      toast(t('settings.sw.nerBackendInstallOk'), 'success')
-      await refetchStatus()
-    } catch (e) {
-      toast(tf('settings.sw.nerBackendInstallFail', { error: e instanceof Error ? e.message : String(e) }), 'error')
-    } finally {
-      setNerInstalling('')
-    }
-  }
 
   const auditCfg = (cfg?.audit as Record<string, unknown>) ?? {}
   const auditSignals = (auditCfg.signals as Record<string, boolean>) ?? {}
@@ -2295,163 +2243,21 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   ['fail_closed', t('settings.sw.failClosed'), t('settings.sw.failClosedDesc')],
                   ['response_scan', t('settings.sw.responseScan'), t('settings.sw.responseScanDesc')],
                   ['auto_start_proxy', t('settings.sw.autoStart'), t('settings.sw.autoStartDesc')],
-                  ['ner_enabled', t('settings.sw.nerAi'), t('settings.sw.nerAiDesc')],
                 ] as [string, string, string][]).map(([k, label, desc]) => (
                   <SettingToggle key={k} label={label} desc={desc} checked={!!(cfg as Record<string, unknown> | undefined)?.[k]} onChange={(v) => toggle(k, v)} />
                 ))}
-                {/* NER 依赖模型文件与 onnxruntime/tokenizers：开启但不可用时必须给出原因，
-                    否则用户只看到「开了没效果」（原因由引擎 /api/status 提供）*/}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && status?.ner && !status.ner.available && (
-                  <p className="text-2xs leading-snug text-warning-ink">
-                    {tf('settings.sw.nerUnavailable', { reason: status.ner.reason || '—' })}
-                  </p>
-                )}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && (() => {
-                  const backends = status?.ner?.backends || []
-                  const requested = cfg?.ner_backend || status?.ner?.requested_backend || 'builtin'
-                  const activeBackend = status?.ner?.backend || requested
-                  const meta = backends.find((b) => b.id === requested)
-                  const activeMeta = backends.find((b) => b.id === activeBackend)
-                  const fallback = status?.ner?.backend_fallback || ''
-                  if (!backends.length) {
-                    return <p className="text-2xs leading-snug text-muted-foreground">{t('settings.sw.nerBackendLoading')}</p>
-                  }
-                  return (
-                    <div className="pt-1">
-                      <Label className="flex items-center gap-1 text-xs">{t('settings.sw.nerBackend')}
-                        <Hint text={t('settings.sw.nerBackendDesc')} />
-                      </Label>
-                      <div className="mt-1 flex flex-wrap items-center gap-2">
-                        <Select
-                          value={requested}
-                          onValueChange={(v) => save({ ner_backend: v as 'builtin' | 'astrlink' })}
-                        >
-                          <SelectTrigger className="h-8 w-64 text-xs"><SelectValue /></SelectTrigger>
-                          <SelectContent>
-                            {backends.map((b) => (
-                              <SelectItem key={b.id} value={b.id}>
-                                {b.name}{b.installed ? '' : ` (${t('settings.sw.nerBackendMissing')})`}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={!!nerInstalling}
-                          onClick={() => void doInstallNerBackend(requested)}
-                        >
-                          {nerInstalling ? t('settings.sw.nerBackendInstalling') : t('settings.sw.nerBackendDownload')}
-                        </Button>
-                      </div>
-                      <p className="mt-1 text-2xs text-muted-foreground">
-                        {meta
-                          ? (meta.installed
-                            ? tf('settings.sw.nerBackendActive', { name: meta.name })
-                            : tf('settings.sw.nerBackendNotInstalled', { name: meta.name }))
-                          : requested}
-                        {activeMeta && activeMeta.id !== requested && ' · ' + tf('settings.sw.nerBackendRunning', { name: activeMeta.name })}
-                      </p>
-                      {fallback && (
-                        <p className="mt-1 text-2xs leading-snug text-warning-ink">{fallback}</p>
-                      )}
-                    </div>
-                  )
-                })()}
-                {/* §B3 严格模式：只在开启语义识别时才提供——“要求本次检测必须完整”
-                    对关掉语义识别的配置没有意义。开启后降级即在出网前阻断（503
-                    semantic_incomplete），不会自动取消，只能由用户关掉本开关。 */}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && (
-                  <SettingToggle
-                    label={t('settings.sw.nerRequireComplete')}
-                    desc={t('settings.sw.nerRequireCompleteDesc')}
-                    checked={!!(cfg as Record<string, unknown> | undefined)?.ner_require_complete}
-                    onChange={(v) => toggle('ner_require_complete', v)}
-                  />
-                )}
-                {/* 严格模式 + 长会话的风险提示（批次 8）：两者会互相放大 —— 会话越长，
-                    语义识别越容易超单请求预算，而严格模式一旦降级就在出网前阻断。
-                    实测数字（0.16 秒/千字，缓存未命中）写在文案里，用户才能自己换算。 */}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_require_complete && (
-                  <p className="text-2xs leading-snug text-warning-ink">
-                    {t('settings.sw.nerRequireCompleteLongSession')}
-                  </p>
-                )}
-                {/* P0-a：单请求语义识别预算（秒）。实测客户端解包超时 180s，
-                    而旧默认 60s 会让冷缓存那一轮（实测 58.5s）把请求直接推过超时线。 */}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && (
-                  <div className="pt-1">
-                    <Label className="flex items-center gap-1 text-xs">{t('settings.sw.nerBudget')}
-                      <Hint text={t('settings.sw.nerBudgetTooltip')} />
-                    </Label>
-                    <div className="mt-1 flex items-center gap-2">
-                      <Input type="number" min={1} max={120} step={1} className="h-8 w-24 text-xs"
-                        // key 与日志保留天数同因：defaultValue 只在挂载时生效，
-                        // 首帧 cfg 是 undefined，没有 key 会显示兜底值并被随手写回。
-                        key={`nerbudget-${String((cfg as Record<string, unknown> | undefined)?.ner_req_budget_s ?? 10)}`}
-                        defaultValue={String((cfg as Record<string, unknown> | undefined)?.ner_req_budget_s ?? 10)}
-                        onBlur={(e) => {
-                          const raw = e.target.value.trim()
-                          const parsed = Number(raw)
-                          const current = Number((cfg as Record<string, unknown> | undefined)?.ner_req_budget_s ?? 10)
-                          // 空/非法/非正数：还原并提示（与后端 _normalize_ner_budget 同口径）
-                          if (raw === '' || !Number.isFinite(parsed) || parsed <= 0) {
-                            e.target.value = String(current)
-                            toast(t('settings.toast.nerBudgetInvalid'), 'error')
-                            return
-                          }
-                          const v = Math.min(120, Math.max(1, Math.round(parsed)))
-                          e.target.value = String(v)
-                          if (v !== current) save({ ner_req_budget_s: v }, t('settings.toast.nerBudgetUpdated'))
-                        }} />
-                      <span className="text-2xs text-muted-foreground">
-                        {status?.ner?.budget_env_override
-                          ? tf('settings.sw.nerBudgetEnvFixed', { s: String(status?.ner?.req_budget_s ?? '') })
-                          : t('settings.sw.nerBudgetHint')}
-                      </span>
-                    </div>
-                    {/* 治理器实际生效值（批次 8）：预算已改为按 **CPU 毫秒** 计、
-                        并发/线程/容量随**可用核数**（cgroup 配额 ∩ 亲和性）自适应。
-                        不显示的话，用户看到「预算 10 秒」却不知道引擎实际按几核、
-                        开几线程在跑——而「2 核机器 CPU 跑满」的排查第一步就是看这个。 */}
-                    {status?.ner?.governor?.budget_ms_per_s != null && (
-                      <p className="mt-1 text-2xs leading-snug text-muted-foreground">
-                        {tf('settings.sw.nerGovernorLine', {
-                          cores: String(status.ner.governor?.cpu_cores ?? '—'),
-                          conc: String(status.ner.governor?.concurrency ?? '—'),
-                          threads: String(status.ner.governor?.cpu_threads ?? '—'),
-                          budget: String(status.ner.governor?.budget_ms_per_s ?? '—'),
-                        })}
-                      </p>
-                    )}
-                  </div>
-                )}
-                {/* 跳过原因计数（审计 M7）：`available` 为 true 只说明引擎能跑，
-                    **不说明每一段文本都做了识别**。`MAX_TEXT_CHARS` 会让超长叶子整条
-                    跳过，预算耗尽也会中途停手——这些此前只写一条进程级日志，界面上
-                    完全看不出，用户只会觉得「开了 NER 但没效果」。
-                    只列非零项：一排 0 是噪声，不是信息。 */}
-                {!!(cfg as Record<string, unknown> | undefined)?.ner_enabled && status?.ner?.available
-                  && (() => {
-                    const skips = status.ner.skips || {}
-                    // 直接遍历**引擎报上来的键**，而不是只遍历本文件这份清单：
-                    // 漏登记一个键就等于该降级在界面上不存在，而引擎新增原因时最容易忘的
-                    // 恰好就是这里加一行（历史上 call_timeout / model_unavailable 就是这么漏的）。
-                    // 未登记的键回退到原始键名，宁可粗糙也不能消失。
-                    const labelOf = (k: string) => {
-                      const labelKey = NER_SKIP_ITEMS.find((it) => it.key === k)?.labelKey
-                      return (labelKey && t(labelKey)) || k
-                    }
-                    const parts = Object.keys(skips)
-                      .filter((k) => Number(skips[k] || 0) > 0)
-                      .map((k) => tf('settings.sw.nerSkipItem', { label: labelOf(k), n: Number(skips[k]) }))
-                    if (parts.length === 0) return null
-                    return (
-                      <p className="text-2xs leading-snug text-warning-ink">
-                        {tf('settings.sw.nerSkips', { detail: parts.join(' / ') })}
-                      </p>
-                    )
-                  })()}
+                {/* 语义识别（NER）已独立成页：后端切换、模型下载、预算与诊断都在那里，
+                    设置页只保留入口，避免同一组控件两处维护。 */}
+                <Link
+                  to="/ner"
+                  className="flex items-center justify-between gap-2 rounded-md border-b border-border px-1.5 py-2.5 text-[13px] transition-colors last:border-0 hover:bg-muted/60"
+                >
+                  <span>{t('settings.sw.nerAi')}</span>
+                  <span className="flex items-center gap-1 text-2xs text-muted-foreground">
+                    {t('settings.sw.nerGoToPage')}
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </span>
+                </Link>
               </div>
             </div>
             {/* 日志与隐私 */}

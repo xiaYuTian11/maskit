@@ -63,6 +63,16 @@ NER_BACKENDS = {
         "files": ("model_quantized.onnx", "tokenizer.json", "config.json"),
         "cjk_gate": True,
         "min_score": 0.0,
+        # 展示元数据：语义识别页按注册表渲染卡片，新增后端只加一条即可。
+        # `*_en` 是可选的英文展示字段（引擎日志/错误文案仍用中文 `name`）：
+        # 缺省时前端自动回退到中文字段，不会出现空行。
+        "desc": "中文人名、机构与具体地址识别，开箱即用。",
+        "desc_en": "Detects Chinese names, organisations, and street addresses. Works out of the box.",
+        "languages": "中文",
+        "languages_en": "Chinese",
+        "name_en": "Built-in Chinese NER (recommended)",
+        "size": "≈98 MiB",
+        "recommended": True,
         "source": {
             "type": "zip",
             "url": "https://github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip",
@@ -75,6 +85,13 @@ NER_BACKENDS = {
                   "tokenizer.json", "labels.json"),
         "cjk_gate": False,
         "min_score": 0.8,
+        "desc": "中英混排文本、代码片段与英文地址识别，按需下载。",
+        "desc_en": "Handles mixed EN/ZH text, code snippets, and English addresses. Download on demand.",
+        "languages": "中 / 英",
+        "languages_en": "Chinese / English",
+        "name_en": "AstrLink Guard (optional, mixed EN/ZH)",
+        "size": "≈36 MiB",
+        "recommended": False,
         "source": {
             "type": "hf",
             "base": "https://huggingface.co/QuantumNous/astrlink-guard/resolve/main/int8/",
@@ -277,6 +294,14 @@ def list_backends():
             "dir": str(_backend_dir(backend)),
             "files": list(info["files"]),
             "download": "HF int8 ≈36 MiB" if backend == BACKEND_ASTR else "内置包 ≈98 MiB",
+            # 展示元数据（语义识别页卡片）：未登记的后端回退为空串/False，前端有兜底。
+            "desc": info.get("desc", ""),
+            "desc_en": info.get("desc_en", ""),
+            "languages": info.get("languages", ""),
+            "languages_en": info.get("languages_en", ""),
+            "name_en": info.get("name_en", ""),
+            "size": info.get("size", ""),
+            "recommended": bool(info.get("recommended", False)),
         })
     return out
 

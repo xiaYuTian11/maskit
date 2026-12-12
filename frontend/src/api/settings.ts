@@ -32,11 +32,27 @@ export function saveConfig(cfg: Partial<ShieldConfig>): Promise<SaveConfigRespon
   })
 }
 
+export interface NerBackendInfo {
+  id: string
+  name: string
+  installed: boolean
+  dir?: string
+  files?: string[]
+  download?: string
+  desc?: string
+  desc_en?: string
+  languages?: string
+  languages_en?: string
+  name_en?: string
+  size?: string
+  recommended?: boolean
+}
+
 export interface NerBackendInstallResponse {
   ok: boolean
   backend: string
   dir?: string
-  backends?: Array<{ id: string; name: string; installed: boolean }>
+  backends?: NerBackendInfo[]
   error?: string
 }
 

@@ -8229,17 +8229,18 @@ class NerSkipReasonSurfacesTests(unittest.TestCase):
         self.assertIn("deadline", keys)
         self.assertIn("model_unavailable", keys)
         dialog = (self.ROOT / "frontend/src/components/events/EventDetailDialog.tsx").read_text(encoding="utf-8")
-        settings = (self.ROOT / "frontend/src/pages/Settings.tsx").read_text(encoding="utf-8")
+        # 语义识别已独立成页：跳过原因清单现在在 Ner.tsx（原 Settings.tsx 已收敛为入口）
+        ner_page = (self.ROOT / "frontend/src/pages/Ner.tsx").read_text(encoding="utf-8")
         i18n = (self.ROOT / "frontend/src/lib/i18n.tsx").read_text(encoding="utf-8")
         for k in sorted(keys):
             self.assertIn("%s:" % k, dialog, "详情弹窗的 NER_SKIP_LABELS 缺 %s" % k)
-            self.assertIn("'%s'" % k, settings, "设置页的 NER_SKIP_ITEMS 缺 %s" % k)
+            self.assertIn("'%s'" % k, ner_page, "语义识别页的 NER_SKIP_ITEMS 缺 %s" % k)
         # 历史键必须继续有落点：旧版本写进库里的 `too_long` 仍会被渲染，
         # 而 2026-09-28（P1）起引擎**不再产生**它（超长文本改为分段识别）。
         # 这条反向守卫钉住「别顺手把标签一起清掉」——清掉老用户看到的就是裸键名。
         for legacy in ("too_long",):
             self.assertIn("%s:" % legacy, dialog, "详情弹窗的历史跳过键标签被删了：%s" % legacy)
-            self.assertIn("'%s'" % legacy, settings, "设置页的历史跳过键标签被删了：%s" % legacy)
+            self.assertIn("'%s'" % legacy, ner_page, "语义识别页的历史跳过键标签被删了：%s" % legacy)
         # 弹窗引用的标签键必须**真在字典里**（中英各一份），否则用户看到的是裸键名
         for m in re.finditer(r"'settings\.sw\.nerSkip[A-Za-z]+'", dialog):
             key = m.group(0).strip("'")

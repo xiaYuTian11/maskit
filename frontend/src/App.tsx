@@ -14,6 +14,7 @@ const LogsPage = lazy(() => import('@/pages/Logs'))
 const StatsPage = lazy(() => import('@/pages/Stats'))
 const SettingsPage = lazy(() => import('@/pages/Settings'))
 const AuditPage = lazy(() => import('@/pages/Audit'))
+const NerPage = lazy(() => import('@/pages/Ner'))
 const WordsPage = lazy(() => import('@/pages/Words'))
 const ClientsPage = lazy(() => import('@/pages/Clients'))
 const ExtensionPage = lazy(() => import('@/pages/Extension'))
@@ -174,6 +175,7 @@ function App() {
           <Route path="/subscription" element={<SubscriptionPage />} />
           <Route path="/files" element={<FilesPage />} />
           <Route path="/audit" element={<AuditPage />} />
+          <Route path="/ner" element={<NerPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

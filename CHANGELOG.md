@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [0.23.4] - 2026-12-12
+
+### 更新摘要 / Summary
+
+- 新增独立的语义识别页面：可以对比、切换和下载识别模型，并集中查看运行状态、降级原因与识别缓存。
+- 语义识别选项不再挤在高级设置里；以后接入新模型只需在模型清单里增加一条。
+- Added a dedicated semantic recognition page to compare, switch, and download models, with runtime status, degradation reasons, and cache hits in one place.
+- Semantic options no longer crowd advanced settings; adding a new model now takes a single registry entry.
+
+### 新增与修复 / Added and Fixed
+
+- 新增语义识别独立页（侧栏「语义识别」）：识别后端改为卡片列表，支持切换与下载、单请求预算、严格模式、降级原因计数、缓存命中率与治理器实际生效值；高级设置里原区块收敛为一行入口链接。
+- Added a standalone semantic recognition page: recognition backends are now cards with switching and download, plus per-request budget, strict mode, skip counters, cache hit rate, and effective governor values; the advanced-settings block is now a single link.
+- 识别后端元数据（说明、语言、体积、推荐标记与英文展示名）统一登记在引擎注册表，新增后端只需加一条记录，前端无需改动。
+- Backend metadata (description, languages, size, recommended flag, English display name) now lives in the engine registry, so adding a backend takes one entry and no front-end changes.
+- 修复一个依赖本机模型文件的用例：在未放置模型的环境里它会误报，导致主干每次推送的自动检查失败。
+- Fixed a test that depended on local model files, which failed the main-branch checks in environments without the model.
+
 ## [0.23.3] - 2026-12-11
 
 ### 更新摘要 / Summary

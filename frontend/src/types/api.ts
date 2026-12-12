@@ -279,7 +279,7 @@ export interface ProxyStatus {
     requested_backend?: string
     /** 请求的后端不可用时的可读原因（空字符串 = 两者一致） */
     backend_fallback?: string
-    backends?: Array<{ id: string; name: string; installed: boolean; dir?: string; files?: string[]; download?: string }>
+    backends?: Array<{ id: string; name: string; installed: boolean; dir?: string; files?: string[]; download?: string; desc?: string; desc_en?: string; languages?: string; languages_en?: string; name_en?: string; size?: string; recommended?: boolean }>
     available: boolean
     initialized: boolean
     reason: string
