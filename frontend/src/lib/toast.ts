@@ -21,7 +21,7 @@ export function toast(message: string, kind: ToastKind = 'success', duration?: n
   const el = document.createElement('div')
   const color =
     kind === 'error'
-      ? 'text-destructive border-destructive/30'
+      ? 'text-destructive-ink border-destructive/30'
       : kind === 'success'
         ? 'text-foreground border-border'
         : 'text-foreground border-border'

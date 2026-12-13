@@ -1302,7 +1302,7 @@ export default function FilesPage() {
           <Button variant="outline" onClick={loadCaps}>
             <RefreshCw className="mr-1.5 h-4 w-4" /> {t('files.retry')}
           </Button>
-          {capsError ? <p className="text-[12px] text-muted-foreground">{capsError}</p> : null}
+          {capsError ? <p className="text-xs text-muted-foreground">{capsError}</p> : null}
         </CardContent></Card>
       </div>
     )
@@ -1316,7 +1316,7 @@ export default function FilesPage() {
         <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
-            className="h-8 pl-8 pr-7 text-[12px]"
+            className="h-8 pl-8 pr-7 text-xs"
             placeholder={t('files.searchPlaceholder')}
             value={hitSearch}
             onChange={(e) => setHitSearch(e.target.value)}
@@ -1325,6 +1325,7 @@ export default function FilesPage() {
             <button
               type="button"
               onClick={() => setHitSearch('')}
+              aria-label={t('common.close')}
               className="absolute right-2 top-2 text-muted-foreground hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
@@ -1332,7 +1333,7 @@ export default function FilesPage() {
           ) : null}
         </div>
         <Select value={hitStatusFilter} onValueChange={(v) => setHitStatusFilter(v as 'all' | 'edited' | 'kept')}>
-          <SelectTrigger className="h-8 w-[124px] text-[12px]"><SelectValue /></SelectTrigger>
+          <SelectTrigger className="h-8 w-[124px] text-xs"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t('files.filterStatusAll')}</SelectItem>
             <SelectItem value="edited">{t('files.filterStatusEdited')}</SelectItem>
@@ -1340,15 +1341,15 @@ export default function FilesPage() {
           </SelectContent>
         </Select>
         <div className="flex flex-wrap items-center gap-1">
-          <Button type="button" variant="outline" size="sm" className="h-8 px-2 text-[11px]"
+          <Button type="button" variant="outline" size="sm" className="h-8 px-2 text-2xs"
             onClick={() => bulkUpdateFiltered('keep')}>
             {t('files.bulkKeepAll')}
           </Button>
-          <Button type="button" variant="outline" size="sm" className="h-8 px-2 text-[11px]"
+          <Button type="button" variant="outline" size="sm" className="h-8 px-2 text-2xs"
             onClick={() => bulkUpdateFiltered('mask')}>
             {t('files.bulkMaskAll')}
           </Button>
-          <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-[11px]"
+          <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-2xs"
             onClick={() => bulkUpdateFiltered('clear')}>
             {t('files.bulkClearReplace')}
           </Button>
@@ -1360,7 +1361,7 @@ export default function FilesPage() {
           <button
             type="button"
             onClick={() => setHitLabelFilter('ALL')}
-            className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+            className={`rounded-full border px-2.5 py-0.5 text-2xs transition ${
               hitLabelFilter === 'ALL'
                 ? 'border-primary bg-primary/10 font-medium text-primary-ink'
                 : 'border-border/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground'
@@ -1373,7 +1374,7 @@ export default function FilesPage() {
               key={lbl}
               type="button"
               onClick={() => setHitLabelFilter(lbl)}
-              className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+              className={`rounded-full border px-2.5 py-0.5 text-2xs transition ${
                 hitLabelFilter === lbl
                   ? 'border-primary bg-primary/10 font-medium text-primary-ink'
                   : 'border-border/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground'
@@ -1431,7 +1432,7 @@ export default function FilesPage() {
           >
             <UploadCloud className="h-8 w-8 text-muted-foreground" />
             <div className="text-sm font-medium">{t('files.dropTitle')}</div>
-            <div className="text-[12px] text-muted-foreground">
+            <div className="text-xs text-muted-foreground">
               {tf('files.dropHint', { mb: caps.max_size_mb, exts: accept || '—' })}
             </div>
             {caps.path_source && desktopMode ? (
@@ -1449,7 +1450,7 @@ export default function FilesPage() {
               </Button>
             ) : null}
             {uploading ? (
-              <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>
                   {uploadProgress
@@ -1458,7 +1459,7 @@ export default function FilesPage() {
                 </span>
               </div>
             ) : null}
-            {uploadError ? <div className="text-[12px] text-destructive">{uploadError}</div> : null}
+            {uploadError ? <div className="text-xs text-destructive-ink">{uploadError}</div> : null}
             <input
               ref={inputRef}
               type="file"
@@ -1488,7 +1489,7 @@ export default function FilesPage() {
                 <Badge variant="outline">{jobs.length}</Badge>
               </CardTitle>
               {finishedJobs.length > 0 ? (
-                <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-muted-foreground"
+                <Button variant="ghost" size="xs" className="text-muted-foreground"
                   onClick={doClearFinished}>
                   {t('files.clearFinished')}
                 </Button>
@@ -1512,7 +1513,7 @@ export default function FilesPage() {
                     </span>
                     <Badge variant="secondary">{reviewJobs.length}</Badge>
                   </div>
-                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                  <div className="mt-0.5 text-2xs text-muted-foreground">
                     {tf('files.unifiedEntryDesc', { files: reviewJobs.length })}
                   </div>
                 </button>
@@ -1537,7 +1538,7 @@ export default function FilesPage() {
                         <Badge variant={statusTone(job.status)}>{t(`files.status.${job.status}`)}</Badge>
                       </div>
                     </div>
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <div className="mt-1 flex items-center gap-2 text-2xs text-muted-foreground">
                       <span>{tf('files.size', { n: (job.size / 1024).toFixed(0) })}</span>
                       {job.page_count ? <span>{tf('files.pages', { n: job.page_count })}</span> : null}
                       {job.hit_count ? <span>{tf('files.hitCount', { n: job.hit_count })}</span> : null}
@@ -1575,28 +1576,28 @@ export default function FilesPage() {
                       </Button>
                     </div>
                   </div>
-                  <p className="text-[12px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     {tf('files.unifiedSubtitle', { n: reviewJobs.length })}
                   </p>
                 </CardHeader>
                 <CardContent className="space-y-2">
-                  {notice ? <p className="text-[12px] text-destructive">{notice}</p> : null}
+                  {notice ? <p className="text-xs text-destructive-ink">{notice}</p> : null}
                   {savedPath ? (
-                    <p className="text-[12px] text-emerald-600 dark:text-emerald-400">{savedPath}</p>
+                    <p className="text-xs text-success-ink">{savedPath}</p>
                   ) : null}
                   {mergedBusy ? (
                     <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
                       <Loader2 className="h-4 w-4 animate-spin" /> {t('files.loading')}
                     </div>
                   ) : mergedError ? (
-                    <div className="text-[12px] text-destructive">{mergedError}</div>
+                    <div className="text-xs text-destructive-ink">{mergedError}</div>
                   ) : mergedHits.length === 0 ? (
                     <div className="py-6 text-[13px] text-muted-foreground">{t('files.noHits')}</div>
                   ) : (
                     <>
                       {renderHitFilterBar()}
                       {filteredMergedHits.length === 0 ? (
-                        <div className="rounded-lg border border-border/60 p-6 text-center text-[12px] text-muted-foreground">
+                        <div className="rounded-lg border border-border/60 p-6 text-center text-xs text-muted-foreground">
                           {t('files.noFilteredHits')}
                         </div>
                       ) : (
@@ -1633,12 +1634,12 @@ export default function FilesPage() {
                                     >
                                       {tf('files.filesBadge', { n: hit.files.length })}
                                     </span>
-                                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">×{hit.count}</span>
+                                    <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">×{hit.count}</span>
                                   </div>
                                   {hit.editable ? (
                                     <div className="flex shrink-0 items-center gap-2">
                                       <Input
-                                        className="h-7 w-[180px] text-[12px]"
+                                        className="h-7 w-[180px] text-xs"
                                         placeholder={t('files.replacement')}
                                         value={repVal}
                                         disabled={kept}
@@ -1656,7 +1657,7 @@ export default function FilesPage() {
                                       ) : null}
                                     </div>
                                   ) : (
-                                    <span className="shrink-0 text-[11px] text-muted-foreground">
+                                    <span className="shrink-0 text-2xs text-muted-foreground">
                                       {tf('files.credential', { digest: hit.digest || '' })}
                                     </span>
                                   )}
@@ -1672,9 +1673,9 @@ export default function FilesPage() {
               </Card>
             ) : !selected ? (
               <Card><CardContent className="space-y-2 p-8 text-center text-sm text-muted-foreground">
-                {notice ? <p className="text-[12px] text-destructive">{notice}</p> : null}
+                {notice ? <p className="text-xs text-destructive-ink">{notice}</p> : null}
                 {savedPath ? (
-                  <p className="text-[12px] text-emerald-600 dark:text-emerald-400">{savedPath}</p>
+                  <p className="text-xs text-success-ink">{savedPath}</p>
                 ) : null}
                 <p>{doneJobs.length >= 2 ? t('files.batchZipNotice') : t('files.selectJob')}</p>
               </CardContent></Card>
@@ -1690,20 +1691,20 @@ export default function FilesPage() {
                   </CardHeader>
                   <CardContent className="space-y-3">
                     {selected.status === 'failed' && selected.error ? (
-                      <p className="text-[12px] text-destructive">{describeError(selected.error, tf)}</p>
+                      <p className="text-xs text-destructive-ink">{describeError(selected.error, tf)}</p>
                     ) : null}
-                    {notice ? <p className="text-[12px] text-destructive">{notice}</p> : null}
+                    {notice ? <p className="text-xs text-destructive-ink">{notice}</p> : null}
                     {savedPath ? (
-                      <p className="text-[12px] text-emerald-600 dark:text-emerald-400">{savedPath}</p>
+                      <p className="text-xs text-success-ink">{savedPath}</p>
                     ) : null}
                     {selected.status === 'queued' && selected.position ? (
-                      <p className="text-[12px] text-muted-foreground">
+                      <p className="text-xs text-muted-foreground">
                         {tf('files.queuePos', { pos: selected.position })}
                       </p>
                     ) : null}
                     {selected.status === 'scanning' ? (
                       <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[12px] text-muted-foreground">
+                        <div className="flex items-center justify-between text-xs text-muted-foreground">
                           <span>
                             {selProg.total > 0 && PROGRESS_STAGES.has(selProg.stage)
                               ? tf(`files.progress.${selProg.stage}`, { cur: selProg.cur, total: selProg.total })
@@ -1739,7 +1740,7 @@ export default function FilesPage() {
                               setMode(v as 'manual' | 'auto')
                             }}
                           >
-                            <SelectTrigger className="h-8 w-[150px]"><SelectValue /></SelectTrigger>
+                            <SelectTrigger className="h-8 w-[150px] text-xs"><SelectValue /></SelectTrigger>
                             <SelectContent>
                               <SelectItem value="manual">{t('files.scanManual')}</SelectItem>
                               <SelectItem value="auto">{t('files.scanAuto')}</SelectItem>
@@ -1775,7 +1776,7 @@ export default function FilesPage() {
                       </Button>
                     </div>
                     {showApplyOptions ? (
-                      <div className="flex flex-wrap items-center gap-4 rounded-lg bg-muted/40 px-3 py-2 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-4 rounded-lg bg-muted/40 px-3 py-2 text-xs">
                         {selected.carrier === 'pdf' ? (
                           <label className="flex items-center gap-2">
                             <Switch checked={!!options.clear_docinfo}
@@ -1814,12 +1815,12 @@ export default function FilesPage() {
                       </div>
                     ) : null}
                     {coverageLines.length ? (
-                      <p className="text-[11px] text-muted-foreground">
+                      <p className="text-2xs text-muted-foreground">
                         {t('files.coverage')}: {coverageLines.join(' · ')}
                       </p>
                     ) : null}
                     {warningLines.length ? (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      <p className="text-2xs text-warning-ink">
                         {t('files.warnings')}: {warningLines.join(' · ')}
                       </p>
                     ) : null}
@@ -1857,7 +1858,7 @@ export default function FilesPage() {
                       ) : previewError ? (
                         <div className="flex h-48 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
                           <span>{t('files.previewFailed')}</span>
-                          <span className="text-[11px]">{previewError}</span>
+                          <span className="text-2xs">{previewError}</span>
                           <Button variant="outline" size="sm" onClick={() => setPreviewTick((n) => n + 1)}>
                             <RefreshCw className="mr-1 h-3.5 w-3.5" /> {t('files.retry')}
                           </Button>
@@ -1865,7 +1866,7 @@ export default function FilesPage() {
                       ) : preview ? (
                         <>
                           {visibleAutoBoxes.length > 0 ? (
-                            <p className="text-[11px] text-muted-foreground">
+                            <p className="text-2xs text-muted-foreground">
                               {tf('files.autoBoxesCount', { n: visibleAutoBoxes.length })}
                             </p>
                           ) : null}
@@ -1935,7 +1936,7 @@ export default function FilesPage() {
                         </div>
                       )}
                       {selected.page_count ? (
-                        <div className="flex items-center justify-between text-[12px]">
+                        <div className="flex items-center justify-between text-xs">
                           <Button variant="ghost" size="sm" disabled={page <= 1}
                             onClick={() => setPage((p) => Math.max(1, p - 1))}>
                             <ChevronLeft className="mr-1 h-3.5 w-3.5" /> {t('files.prevPage')}
@@ -1969,7 +1970,7 @@ export default function FilesPage() {
                           <Loader2 className="h-4 w-4 animate-spin" /> {t('files.loading')}
                         </div>
                       ) : hitsError ? (
-                        <div className="text-[12px] text-destructive">{hitsError}</div>
+                        <div className="text-xs text-destructive-ink">{hitsError}</div>
                       ) : hits.length === 0 ? (
                         <div className="text-[13px] text-muted-foreground">
                           {embeddedHandled ? t('files.noTextHitsEmbeddedMasked') : t('files.noHits')}
@@ -1978,7 +1979,7 @@ export default function FilesPage() {
                         <>
                           {renderHitFilterBar()}
                           {filteredSingleHits.length === 0 ? (
-                            <div className="rounded-lg border border-border/60 p-6 text-center text-[12px] text-muted-foreground">
+                            <div className="rounded-lg border border-border/60 p-6 text-center text-xs text-muted-foreground">
                               {t('files.noFilteredHits')}
                             </div>
                           ) : (
@@ -2009,19 +2010,19 @@ export default function FilesPage() {
                                           {hit.editable ? (hit.original || '') : (hit.preview || '')}
                                         </span>
                                         <span
-                                          className="hidden max-w-[140px] shrink-0 truncate text-[11px] text-muted-foreground sm:inline"
+                                          className="hidden max-w-[140px] shrink-0 truncate text-2xs text-muted-foreground sm:inline"
                                           title={(hit.locations || []).join(' / ')}
                                         >
                                           {(hit.locations || []).join(' / ') || '—'}
                                         </span>
-                                        <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
+                                        <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
                                           ×{hit.count}
                                         </span>
                                       </div>
                                       {hit.editable ? (
                                         <div className="flex shrink-0 items-center gap-2">
                                           <Input
-                                            className="h-7 w-[180px] text-[12px]"
+                                            className="h-7 w-[180px] text-xs"
                                             placeholder={t('files.replacement')}
                                             value={getSingleReplace(hit)}
                                             disabled={getSingleKeep(hit)}
@@ -2039,7 +2040,7 @@ export default function FilesPage() {
                                           ) : null}
                                         </div>
                                       ) : (
-                                        <span className="shrink-0 text-[11px] text-muted-foreground">
+                                        <span className="shrink-0 text-2xs text-muted-foreground">
                                           {tf('files.credential', { digest: hit.digest || '' })}
                                         </span>
                                       )}
@@ -2074,12 +2075,12 @@ export default function FilesPage() {
         {historyOpen ? (
           <CardContent className="space-y-1.5 pt-1">
             {history.length === 0 ? (
-              <p className="text-[12px] text-muted-foreground">{t('files.historyEmpty')}</p>
+              <p className="text-xs text-muted-foreground">{t('files.historyEmpty')}</p>
             ) : (
               history.slice().reverse().slice(0, 30).map((item) => (
                 <div
                   key={`${item.id}-${item.ts}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 px-3 py-1.5 text-[12px]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 px-3 py-1.5 text-xs"
                 >
                   <div className="flex items-center gap-2">
                     <span className="font-mono font-medium">{item.name_preview}</span>
@@ -2087,7 +2088,7 @@ export default function FilesPage() {
                     <span className="text-muted-foreground">{tf('files.size', { n: (item.size / 1024).toFixed(0) })}</span>
                     {item.hit_count ? <span className="text-muted-foreground">{tf('files.hitCount', { n: item.hit_count })}</span> : null}
                   </div>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-2xs text-muted-foreground">
                     {new Date(item.ts * 1000).toLocaleString()}
                   </span>
                 </div>

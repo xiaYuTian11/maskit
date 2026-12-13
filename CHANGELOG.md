@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [0.23.6] - 2026-12-13
+
+### 更新摘要 / Summary
+
+- 修复添加或编辑客户端时「客户端类型」等下拉菜单被弹窗遮挡、选项看不见点不到的问题，并放宽输入栏布局让完整选项一目了然。
+- 全面优化浅色与深色模式下的输入框、开关、下拉菜单与弹窗的对比度、圆角和滚动体验。
+- Fixed dropdown menus and help hints inside dialogs (such as Client Type when adding or editing a client) being hidden behind the dialog, and widened the layout so full option labels stay readable.
+- Refined light and dark theme contrast, field surfaces, switch visibility, and dialog scrolling across the desktop and web interface.
+
+### 修复与优化 / Fixed and Improved
+
+- 修正全局浮层叠放层级，弹窗内的下拉列表与问号提示气泡不再被弹窗本体遮盖；客户端配置弹窗改为「名称 / 端口」两列搭配整行「客户端类型」，并为高表单弹窗补齐视口边距与纵向滚动。
+- Fixed overlay stacking so dropdown menus and help tooltips always appear above dialogs; reorganized the client editor with a full-width Client Type row and added viewport-safe sizing and scrolling to dialogs.
+- 优化浅色与深色双主题视觉细节：表单输入框改为清晰表面色与克制圆角，开关滑块统一为高对比白色，下拉项悬浮与选中层次更明显，错误提示与兜底状态徽标对比度达标，并补齐弹窗与浮层的轻量进场过渡。
+- Polished light and dark theme visuals: cleaner form field surfaces and corner radii, high-contrast white switch thumbs, clearer dropdown hover and selection states, accessible error/badge contrast, and lightweight overlay transitions.
+- 统一连接策略折叠区箭头、内置规则动作下拉选择器与文件脱敏页字号/状态色，消除顶栏与页面主标题重复的标题层级，并补齐静态主题守卫测试防止回归。
+- Unified collapsible section indicators, built-in rule action selectors, and file workbench typography/status colors, removed duplicate top-bar headings, and added static theme regression tests.
+
 ## [0.23.5] - 2026-12-12
 
 ### 更新摘要 / Summary

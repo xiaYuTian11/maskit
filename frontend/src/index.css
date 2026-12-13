@@ -14,6 +14,7 @@
     --foreground: 240 5% 11%;
     --card: 0 0% 100%;
     --card-foreground: 240 5% 11%;
+    --field: 0 0% 100%;
     --popover: 0 0% 100%;
     --popover-foreground: 240 5% 11%;
     --primary: 211 100% 50%;
@@ -25,7 +26,7 @@
     --secondary-foreground: 240 5% 11%;
     --muted: 240 5% 96%;
     --muted-foreground: 240 3% 42%;
-    --accent: 240 5% 96%;
+    --accent: 240 5% 92%;
     --accent-foreground: 240 5% 11%;
     --destructive: 3 100% 59%;
     --destructive-foreground: 0 0% 100%;
@@ -37,7 +38,7 @@
     --warning-ink: 32 95% 37%;
     --warning: 35 100% 45%;
     --border: 240 5% 85%;
-    --input: 240 5% 82%;
+    --input: 240 5% 80%;
     --ring: 211 100% 50%;
     /* 12px：与 Tailwind 原生 xl 对齐。原来的 14px 让 `rounded-lg` 比 `rounded-xl` 更圆，
        大分组比卡片还圆 —— 圆角阶梯是倒挂的。 */
@@ -73,17 +74,18 @@
        17% 拉到 1.25:1，同层级（hover/tooltip）跟着上抬，层级不能倒挂。 */
     --card: 240 4% 17%;
     --card-foreground: 240 6% 96%;
+    --field: 240 4% 12%;
     --popover: 240 4% 19%;
     --popover-foreground: 240 6% 96%;
     --primary: 211 100% 52%;
     --primary-foreground: 0 0% 100%;
-    --primary-ink: 211 100% 62%;
+    --primary-ink: 211 100% 68%;
     /* 列表 hover / 选中态必须比卡片本身更亮一点，否则控件「消失」在卡面里 */
     --secondary: 240 4% 23%;
     --secondary-foreground: 240 6% 96%;
     --muted: 240 4% 19%;
     --muted-foreground: 240 3% 64%;
-    --accent: 240 4% 26%;
+    --accent: 240 4% 28%;
     --accent-foreground: 240 6% 96%;
     --destructive: 4 100% 62%;
     --destructive-foreground: 0 0% 100%;
@@ -268,6 +270,26 @@ html.is-page-hidden *::after {
     transform: translateY(0);
   }
 }
+
+/* 全局浮层 z-index 阶梯约定：
+   z-10（粘性表头/图内浮层） < z-40（SponsorNudge） < z-50（DialogOverlay / WhatsNew 浮条）
+   < z-[55]（无边框拖拽拦截条） < z-[58]（DialogContent） < z-[60]（WindowControls / ErrorBoundary 顶栏）
+   < z-[65]（SelectContent） < z-[68]（TooltipContent） < z-[70]（窗口外框细线） < z-[200]（Toast） */
+@keyframes overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes dialog-in {
+  from { opacity: 0; transform: translate(-50%, -48%) scale(0.97); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes popover-in {
+  from { opacity: 0; transform: scale(0.97) translateY(-2px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.anim-overlay-in { animation: overlay-in 140ms ease-out; }
+.anim-dialog-in { animation: dialog-in 160ms cubic-bezier(0.16, 1, 0.3, 1); }
+.anim-popover-in { animation: popover-in 130ms cubic-bezier(0.16, 1, 0.3, 1); }
 
 /* ===== 自定义背景图：主动开启时内容区透出壁纸，卡片跟随 --card-opacity 半透磨砂 =====
    默认不启用壁纸（无 .has-custom-bg）时，整站为干净的纯色实底；

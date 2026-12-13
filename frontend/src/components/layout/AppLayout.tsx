@@ -657,9 +657,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
               isCustomChrome && !winState.focused && 'opacity-75',
             )}
           >
-            <h1 className={cn('truncate text-[15px] font-bold tracking-tight', isCustomChrome && 'pointer-events-none')}>
+            <span className={cn('truncate text-[15px] font-bold tracking-tight', isCustomChrome && 'pointer-events-none')}>
               {pageTitle}
-            </h1>
+            </span>
           </div>
 
           {/* fallback 徽章 */}

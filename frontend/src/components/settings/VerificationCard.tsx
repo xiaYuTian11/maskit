@@ -44,7 +44,7 @@ export function VerificationCard({ upstreams }: { upstreams: { name: string }[] 
     <CardContent className="space-y-3">
       <p className="text-sm text-muted-foreground">{t('p6.verify.steps')}</p>
       <Select value={effectiveSelection} onValueChange={setSelection}>
-        <SelectTrigger aria-label={t('p6.verify.entry')}><SelectValue /></SelectTrigger>
+        <SelectTrigger aria-label={t('p6.verify.entry')} className="h-8 text-xs"><SelectValue /></SelectTrigger>
         <SelectContent>
           <SelectItem value="proxy">{t('p6.verify.proxy')}</SelectItem>
           <SelectItem value="ext">{t('p6.verify.ext')}</SelectItem>

@@ -317,7 +317,7 @@ export function EventDetailDialog({
       default:
         return {
           label: meta.labelKey ? t(meta.labelKey) : (meta.label || event.type),
-          className: 'bg-muted-foreground text-white hover:bg-muted-foreground',
+          className: 'bg-muted text-foreground hover:bg-muted',
           desc: t('detail.stageOtherDesc'),
         }
     }
@@ -382,7 +382,7 @@ export function EventDetailDialog({
                   [t('p6.journey.inspect'), event.decision ? t(DECISION_LABELS[event.decision] ?? event.decision) : t('p6.journey.missing')],
                   [t('p6.journey.forward'), typeof event.upstream_ms === 'number' ? formatDuration(event.upstream_ms) : t('p6.journey.missing')],
                   [t('p6.journey.restore'), typeof event.restored === 'number' ? String(event.restored) : t('p6.journey.missing')],
-                ].map(([label, value], index) => <li key={label} className="rounded-lg border border-border/40 bg-card/60 p-2.5 shadow-2xs">
+                ].map(([label, value], index) => <li key={label} className="rounded-lg border border-border/40 bg-card/60 p-2.5 shadow-sm">
                   <p className="text-2xs font-medium text-muted-foreground">{index + 1}. {label}</p>
                   <p className="mt-1 break-words font-semibold text-foreground">{value}</p>
                 </li>)}
@@ -678,7 +678,7 @@ export function EventDetailDialog({
 
             {/* 顶栏链路全景图：直观告知用户本条请求是 脱敏请求(出站) 还是 还原回复(入站) 或 异常/直连 */}
             {stageInfo && (
-              <div className="rounded-xl border border-border/70 bg-muted/20 p-3 shadow-2xs">
+              <div className="rounded-xl border border-border/70 bg-muted/20 p-3 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground">{t('detail.pipelineStage')}</span>

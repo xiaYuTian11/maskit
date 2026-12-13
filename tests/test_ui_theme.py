@@ -93,5 +93,44 @@ class UIThemeEnhancementTests(unittest.TestCase):
         self.assertIn("webview.show()", lib_rs)
         self.assertGreaterEqual(lib_rs.count("hide_to_tray("), 3)
 
+    def test_dialog_select_tooltip_zindex_and_ui_tokens(self):
+        """弹窗内下拉菜单与 Tooltip 必须高于 DialogContent，并保持基础原语无死类与实底/对比度修复。"""
+        import re
+
+        dialog_src = (FRONTEND_SRC / "components" / "ui" / "dialog.tsx").read_text(encoding="utf-8")
+        select_src = (FRONTEND_SRC / "components" / "ui" / "select.tsx").read_text(encoding="utf-8")
+        tooltip_src = (FRONTEND_SRC / "components" / "ui" / "tooltip.tsx").read_text(encoding="utf-8")
+        input_src = (FRONTEND_SRC / "components" / "ui" / "input.tsx").read_text(encoding="utf-8")
+        textarea_src = (FRONTEND_SRC / "components" / "ui" / "textarea.tsx").read_text(encoding="utf-8")
+        switch_src = (FRONTEND_SRC / "components" / "ui" / "switch.tsx").read_text(encoding="utf-8")
+        event_dlg_src = (FRONTEND_SRC / "components" / "events" / "EventDetailDialog.tsx").read_text(encoding="utf-8")
+
+        def extract_z(src: str, anchor: str) -> int:
+            idx = src.index(anchor)
+            snippet = src[idx:idx + 600]
+            m = re.search(r"\bz-(?:\[(\d+)\]|(\d+))(?![\w-])", snippet)
+            self.assertIsNotNone(m, f"未在 {anchor} 中找到 z-index")
+            return int(m.group(1) or m.group(2))
+
+        dialog_z = extract_z(dialog_src, "<DialogPrimitive.Content")
+        select_z = extract_z(select_src, "<SelectPrimitive.Content")
+        tooltip_z = extract_z(tooltip_src, "<TooltipPrimitive.Content")
+
+        self.assertGreater(select_z, dialog_z, f"SelectContent z={select_z} 必须大于 DialogContent z={dialog_z}")
+        self.assertGreater(tooltip_z, dialog_z, f"TooltipContent z={tooltip_z} 必须大于 DialogContent z={dialog_z}")
+
+        self.assertIn("bg-popover", select_src)
+        self.assertNotIn("bg-popover/95", select_src)
+        for name, src in (("select.tsx", select_src), ("input.tsx", input_src), ("textarea.tsx", textarea_src)):
+            self.assertNotIn("backdrop-blur-sm", src, f"{name} 不应常驻 backdrop-blur-sm")
+
+        self.assertIn("bg-white", switch_src)
+        thumb_section = switch_src[switch_src.index("SwitchPrimitives.Thumb"):]
+        self.assertNotIn("bg-background", thumb_section)
+
+        for name, src in (("dialog.tsx", dialog_src), ("select.tsx", select_src), ("tooltip.tsx", tooltip_src)):
+            self.assertNotIn("animate-in", src, f"{name} 不应残留未生效的 animate-in 类")
+        self.assertNotIn("shadow-2xs", event_dlg_src)
+
 if __name__ == "__main__":
     unittest.main()

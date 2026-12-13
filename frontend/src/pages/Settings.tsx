@@ -302,32 +302,32 @@ function UpstreamForm({
 
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{initial.name ? t('settings.upstream.titleEdit') : t('settings.upstream.titleAdd')}</DialogTitle>
         </DialogHeader>
         <div className="grid gap-3">
           {/* 基础信息 */}
-          <div className="grid grid-cols-3 gap-3">
-            <div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="min-w-0">
               <Label className="text-xs">{t('settings.upstream.name')}</Label>
               <Input className="mt-1 h-8 text-xs" value={form.name} onChange={(e) => set('name', e.target.value)} placeholder={t('settings.upstream.namePh')} />
             </div>
-            <div>
+            <div className="min-w-0">
               <Label className="text-xs">{t('settings.upstream.port')}</Label>
               <Input className="mt-1 h-8 text-xs" type="number" value={form.port || ''} onChange={(e) => set('port', Number(e.target.value))} placeholder={t('settings.upstream.portAuto')} />
             </div>
-            <div>
-              <Label className="text-xs">{t('settings.upstream.clientType')}</Label>
-              <Select value={clientType} onValueChange={applyType}>
-                <SelectTrigger className="mt-1 h-8 text-xs"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {Object.entries(CLIENT_TYPE_PRESETS).map(([k, v]) => (
-                    <SelectItem key={k} value={k}>{t(v.labelKey)}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+          </div>
+          <div className="min-w-0">
+            <Label className="text-xs">{t('settings.upstream.clientType')}</Label>
+            <Select value={clientType} onValueChange={applyType}>
+              <SelectTrigger className="mt-1 h-8 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {Object.entries(CLIENT_TYPE_PRESETS).map(([k, v]) => (
+                  <SelectItem key={k} value={k}>{t(v.labelKey)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
           <div>
             <Label className="text-xs">{t('settings.upstream.targetBaseUrl')}</Label>
@@ -418,9 +418,12 @@ function UpstreamForm({
             </div>
           </details>
 
-          <details className="rounded-lg border border-border bg-muted/20 p-2.5">
-            <summary className="cursor-pointer text-xs">{t('connection.policy')}</summary>
-            <div className="mt-2 space-y-2 text-xs">
+          <details className="group rounded-lg border border-border bg-muted/20">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-2 text-xs text-muted-foreground hover:text-foreground">
+              <ChevronRight className="h-3 w-3 shrink-0 transition-transform group-open:rotate-90" />
+              {t('connection.policy')}
+            </summary>
+            <div className="space-y-2 px-2.5 pb-2.5 text-xs">
               <p className="text-muted-foreground">{t('connection.policyHint')}</p>
               {!deadlinesAvailable && <p role="status" className="text-muted-foreground">{t('connection.unavailable')}</p>}
               {http2 && <p className="text-muted-foreground">{t('connection.h1Only')}</p>}
@@ -435,16 +438,16 @@ function UpstreamForm({
                   <SelectItem value="never">{t('connection.neverReuse')}</SelectItem>
                 </SelectContent>
               </Select>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="min-w-0">
                     <Label htmlFor="connection-idle" className="flex items-center gap-1">{t('connection.idleTtl')}<Hint text={t('connection.idleTtlTooltip')} /></Label>
                   <Input id="connection-idle" className="mt-1 h-8 text-xs" type="number" min="0.001" step="any" disabled={!reuseAvailable} value={policy.idle_ttl_s ?? ''} placeholder={t('connection.unchanged')} onChange={(e) => setPolicy({ idle_ttl_s: e.target.value === '' ? null : Number(e.target.value) })} />
                 </div>
-                <div>
+                <div className="min-w-0">
                     <Label htmlFor="connection-connect" className="flex items-center gap-1">{t('connection.connectBudget')}<Hint text={t('connection.connectBudgetTooltip')} /></Label>
                   <Input id="connection-connect" className="mt-1 h-8 text-xs" type="number" min="1" max="120" disabled={!deadlinesAvailable} value={form.connection_policy?.connect_timeout_s ?? ''} placeholder={t('connection.unenforced')} onChange={(e) => setPolicy({ connect_timeout_s: Number(e.target.value) })} />
                 </div>
-                <div>
+                <div className="min-w-0">
                     <Label htmlFor="connection-tls" className="flex items-center gap-1">{t('connection.tlsBudget')}<Hint text={t('connection.tlsBudgetTooltip')} /></Label>
                   <Input id="connection-tls" className="mt-1 h-8 text-xs" type="number" min="1" max="120" disabled={!deadlinesAvailable} value={form.connection_policy?.tls_handshake_timeout_s ?? ''} placeholder={t('connection.unenforced')} onChange={(e) => setPolicy({ tls_handshake_timeout_s: Number(e.target.value) })} />
                 </div>
@@ -483,7 +486,7 @@ function UpstreamForm({
                         type="button"
                         variant="outline"
                         size="2xs"
-                        className="mt-1 border-warning/30 bg-background px-2 text-warning-ink hover:bg-warning/10 dark:text-amber-300"
+                        className="mt-1 border-warning/30 bg-background px-2 text-warning-ink hover:bg-warning/10"
                         onClick={onGoToEgress}
                       >
                         {t('settings.upstream.goToEgressSettings')}
@@ -610,7 +613,7 @@ function ConfigBackupCard() {
                   {' · '}{t('settings.backup.summaryDomains')} <b className="font-mono text-foreground">{b.domains}</b>
                 </span>
                 {richer && (
-                  <Badge className="bg-warning/15 text-2xs text-warning-ink hover:bg-warning/15 dark:text-amber-400">
+                  <Badge className="bg-warning/15 text-2xs text-warning-ink hover:bg-warning/15">
                     {t('settings.backup.richer')}
                   </Badge>
                 )}
@@ -1386,7 +1389,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               <Button
                 size="sm"
                 variant="outline"
-                className="h-7 border-warning/30 bg-background text-warning-ink hover:bg-warning/10 dark:text-amber-300"
+                className="h-7 border-warning/30 bg-background text-warning-ink hover:bg-warning/10"
                 onClick={handleGoToEgress}
               >
                 {t('settings.clients.goToEgressSetting')}
@@ -1422,7 +1425,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     {u.use_proxy && (
                       egressActive ? (
                         <Badge
-                          className="bg-warning/10 px-1.5 text-2xs font-medium text-warning-ink hover:bg-warning/10 dark:text-amber-400"
+                          className="bg-warning/10 px-1.5 text-2xs font-medium text-warning-ink hover:bg-warning/10"
                           title={tf('settings.clients.egressActiveTip', { url: cfg?.egress_proxy?.url ?? '' })}
                         >
                           {t('settings.clients.egress')}
@@ -1554,7 +1557,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               {tf('settings.words.count', { a: Object.keys(words).length, b: Object.values(words).reduce((a, b) => a + b.length, 0) })}
             </p>
             <div className="flex gap-1.5">
-              <Button size="sm" variant="outline" className="h-7" onClick={() => {
+              <Button size="xs" variant="outline" className="text-xs" onClick={() => {
                 // 并集：保留已有禁用 + 新增 ≤2 字短词，不覆盖用户手动禁用的长词。
                 // 按分类下发 list_add 增量（服务端也是并集），避免整表覆盖。
                 const steps: ConfigPatch[] = []
@@ -1581,17 +1584,17 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     autoFocus
                   />
                 )}
-                <Button size="sm" variant="outline" className="h-7" onClick={() => newCatName === '' ? setNewCatName(' ') : addCategory(newCatName)}>
+                <Button size="xs" variant="outline" className="text-xs" onClick={() => newCatName === '' ? setNewCatName(' ') : addCategory(newCatName)}>
                   <Plus className="mr-1 h-3 w-3" /> {t('settings.words.newCat')}
                 </Button>
               </div>
-              <Button size="sm" variant="outline" className="h-7" onClick={() => setEnvImportOpen(true)}>
+              <Button size="xs" variant="outline" className="text-xs" onClick={() => setEnvImportOpen(true)}>
                 <FileText className="mr-1 h-3 w-3" /> {t('settings.words.envImport')}
               </Button>
-              <Button size="sm" variant="outline" className="h-7" onClick={() => setWordsImportOpen(true)}>
+              <Button size="xs" variant="outline" className="text-xs" onClick={() => setWordsImportOpen(true)}>
                 <Upload className="mr-1 h-3 w-3" /> {t('settings.words.import')}
               </Button>
-              <Button size="sm" variant="outline" className="h-7" onClick={exportWords}>
+              <Button size="xs" variant="outline" className="text-xs" onClick={exportWords}>
                 <Download className="mr-1 h-3 w-3" /> {t('settings.words.export')}
               </Button>
             </div>
@@ -1924,53 +1927,61 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   <div key={group.key} className="space-y-2">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-foreground/80">{t(group.labelKey)}</span>
-                      <span className="rounded-full bg-muted px-1.5 py-0.2 font-mono text-2xs text-muted-foreground">
+                      <span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
                         {onCount}/{groupRules.length}
                       </span>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
                       {groupRules.map((rule) => {
                         const on = Boolean(builtinRules[rule])
+                        const switchId = `builtin-rule-${rule}`
                         return (
-                          <label
+                          <div
                             key={rule}
                             title={ruleMeta[rule] || rule}
                             className={cn(
-                              'flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 transition-colors',
+                              'flex items-center justify-between rounded-lg border px-3 py-2 transition-colors',
                               on
                                 ? 'border-primary/25 bg-primary/5 hover:border-primary/40'
                                 : 'border-border bg-muted/30 opacity-70 hover:opacity-100',
                             )}
                           >
-                            <div className="min-w-0 pr-2">
+                            <label htmlFor={switchId} className="min-w-0 flex-1 cursor-pointer pr-2">
                               <span className={cn('font-mono text-xs', on && 'font-medium text-primary-ink')}>{rule}</span>
                               {ruleMeta[rule] && (
                                 <div className="truncate text-2xs text-muted-foreground" title={ruleMeta[rule]}>{ruleMeta[rule]}</div>
                               )}
-                            </div>
+                            </label>
                             <div className="flex shrink-0 items-center gap-1">
                               {on && (
-                                <select
+                                <Select
                                   value={ruleActions[rule] ?? 'mask'}
-                                  onChange={(e) => setRuleAction(rule, e.target.value)}
-                                  title={t('settings.words.actionHint')}
-                                  className={cn(
-                                    'h-5 rounded border bg-background px-1 font-mono text-2xs',
-                                    (ruleActions[rule] ?? 'mask') === 'warn'
-                                      ? 'border-warning/50 text-warning-ink'
-                                      : (ruleActions[rule] ?? 'mask') === 'block'
-                                        ? 'border-destructive/50 text-destructive-ink'
-                                        : 'border-border text-muted-foreground',
-                                  )}
+                                  onValueChange={(v) => setRuleAction(rule, v)}
                                 >
-                                  <option value="mask">{t('settings.words.actionMask')}</option>
-                                  <option value="warn">{t('settings.words.actionWarn')}</option>
-                                  <option value="block">{t('settings.words.actionBlock')}</option>
-                                </select>
+                                  <SelectTrigger
+                                    aria-label={t('settings.words.actionHint')}
+                                    title={t('settings.words.actionHint')}
+                                    className={cn(
+                                      'h-6 w-auto min-w-[4.5rem] gap-1 px-1.5 py-0 font-mono text-2xs',
+                                      (ruleActions[rule] ?? 'mask') === 'warn'
+                                        ? 'border-warning/50 text-warning-ink'
+                                        : (ruleActions[rule] ?? 'mask') === 'block'
+                                          ? 'border-destructive/50 text-destructive-ink'
+                                          : 'border-border text-muted-foreground',
+                                    )}
+                                  >
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="mask">{t('settings.words.actionMask')}</SelectItem>
+                                    <SelectItem value="warn">{t('settings.words.actionWarn')}</SelectItem>
+                                    <SelectItem value="block">{t('settings.words.actionBlock')}</SelectItem>
+                                  </SelectContent>
+                                </Select>
                               )}
-                              <Switch checked={on} onCheckedChange={(v) => setRule(rule, v)} className="scale-75 shrink-0" />
+                              <Switch id={switchId} checked={on} onCheckedChange={(v) => setRule(rule, v)} className="scale-75 shrink-0" />
                             </div>
-                          </label>
+                          </div>
                         )
                       })}
                     </div>

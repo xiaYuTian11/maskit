@@ -54,6 +54,7 @@ module.exports = {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        field: 'hsl(var(--field))',
       },
       boxShadow: {
         // ⚠️ 必须走主题项，不能用 `shadow-[var(--shadow-card)]`。
