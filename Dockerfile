@@ -57,8 +57,8 @@ COPY --from=frontend-builder /build/frontend/dist /app/web_dist
 VOLUME ["/data"]
 
 # 5801: Web 控制面板 API / UI
-# 18701-18710: 默认各模型反向代理端口（compose 里按需映射）
-EXPOSE 5801 18701 18702 18703 18704 18705 18706 18707 18708 18709 18710
+# 18701-18711: 默认各模型反向代理端口（compose 里按需映射）
+EXPOSE 5801 18701 18702 18703 18704 18705 18706 18707 18708 18709 18710 18711
 
 # /healthz 不需要 token，只回存活状态
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

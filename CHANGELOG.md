@@ -8,12 +8,12 @@
 
 ### 更新摘要 / Summary
 
+- 现在 Codex 等工具用长连接对话时也会逐条脱敏并还原，不再整条明文穿过本地代理；后台任务轮询结果同样能还原。
 - 发图片不再卡：同一张截图从十几秒降到一两秒，长截图只遮读不出来的那一条，整张处理不了时换成一张说明图。
-- 设置里的「语义检测必须完整」开关现在真正生效：打开后，没识别完的请求会被拒绝（此前开关不起作用）。
-- 日志不再把"仅记录"的提示显示成红色"阻断"；机构名漏遮后半段、把"我们公司"当机构名遮掉的问题已修。
-- Images no longer stall: a screenshot takes a second or two, long ones mask only the unreadable strip, and a broken image becomes a short notice.
-- The "masking must complete" switch now works: with it on, a request whose scan did not finish is rejected.
-- Logs no longer show note-only findings as blocked, organization names are no longer half-masked, and "our company" is no longer masked as a name.
+- 机构名不再只遮一半，也不再把「我们公司」当机构名遮掉；日志不再把仅记录的提示显示成红色阻断。
+- Long-lived coding-agent connections now get per-message masking and restoration, and background task polling is restored too.
+- Images no longer stall: a screenshot takes a second or two, and a broken image becomes a short notice.
+- Organization names are no longer half-masked, generic phrases are no longer masked as names, and note-only findings no longer show as blocked.
 
 ### 新增 / Added
 
@@ -21,6 +21,14 @@
 - Long screenshots now degrade tile by tile: only the unreadable strip is covered, and a whole-broken image is replaced by a short explanatory notice instead of failing the request.
 - 语义识别新增「姓名字段标签词」设置项：填上自己单据里的写法（承租人、被保人、持卡人…），其后 2~3 字的真名不再被当成普通词跳过。
 - Added a name-field-label setting: list the labels your own forms use and short real names right after them are no longer skipped as ordinary words.
+- 新增 Responses WebSocket 帧级脱敏与还原：支持 `response.create`、`response.steer`、`response.cancel`，非法/二进制帧丢弃并注入结构化错误；不支持路径在失败闭合模式下直接拒绝。
+- Added per-frame masking and restoration for Responses WebSocket, including `response.create`, `response.steer`, and `response.cancel`; invalid or binary frames are dropped with a structured error, and unsupported paths are rejected in fail-closed mode.
+- 补齐 OpenAI Responses 的 `reasoning_summary` / `refusal` 通道、DashScope / 讯飞星火 / 文心 ERNIE 原生流、Cohere 与 Assistants 文本通道，以及 GET 轮询资源到会话的映射。
+- Added OpenAI Responses summary/refusal channels, native streams for DashScope, Spark and ERNIE, Cohere and Assistants text channels, and GET-polling resource mapping back to the originating session.
+- 默认路由新增 Gemini 公开 API 与 Anthropic `count_tokens`；客户端管理新增 OpenAI、Anthropic、Gemini、DeepSeek、Qwen、Kimi、GLM、Ark、混元、千帆、硅基流动等供应商模板。
+- Added the Gemini public API and Anthropic `count_tokens` to default routes, plus provider presets for OpenAI, Anthropic, Gemini, DeepSeek, Qwen, Kimi, GLM, Ark, Hunyuan, Qianfan and SiliconFlow.
+- 新增真实 mitmdump + 本地 WebSocket 上游的端到端冒烟，并把 `websockets` 加入开发依赖。
+- Added an end-to-end smoke test using mitmdump and a local WebSocket upstream, with `websockets` added to development dependencies.
 
 ### 优化 / Improved
 

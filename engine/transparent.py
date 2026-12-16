@@ -43,6 +43,7 @@ from body_buffer import decode_body
 import inspection
 import onboarding
 import protocol_contracts as _contracts
+import ws_protocol as _wsproto
 from urllib.parse import urlparse, unquote
 from shield_defaults import (
     DEFAULT_DOMAINS,
@@ -680,6 +681,13 @@ def _c1_apply_takeover(flow, up, path):
     """
     if not is_true(up.get("takeover")) or _C1_SIDECAR is None or not _C1_SIDECAR.is_running:
         return None
+    # C1 sidecar 只实现了 HTTP 转发，101 Switching Protocols 会被它吃掉；
+    # WS 必须留在 mitmproxy 自己的上游连接里，才能拿到逐帧钩子。
+    try:
+        if _is_websocket_upgrade(flow):
+            return None
+    except Exception:
+        pass
     try:
         host, port, scheme, path_prefix, query_prefix = _parse_upstream_target(up["target"])
         if not host:
@@ -709,6 +717,11 @@ def _c1_apply_takeover(flow, up, path):
 def done():
     global _HEARTBEAT_TASK, _METRICS_POOL
     _c1_stop()
+    with _WS_LOCK:
+        ws_conns = list(_WS_CONNS.values())
+        _WS_CONNS.clear()
+    for conn in ws_conns:
+        _drop(conn.conn_sid)
     if _HEARTBEAT_TASK is not None:
         _HEARTBEAT_TASK.cancel()
         _HEARTBEAT_TASK = None
@@ -1131,6 +1144,11 @@ FAIL_CLOSED = True
 RESPONSE_SCAN = True
 # SSE 实时转发（默认开）：逐事件还原后立即下发，流末再做完整审计/扫描收尾。
 STREAM_RESPONSE = True
+# OpenAI Responses WebSocket（Codex `supports_websockets=true`）支持开关。
+# 默认开；显式设为 0 时，WS 握手按“不支持的协议”处理（fail-closed 下 403），
+# 不会出现“帧被静默明文转发”的第三种状态。
+WS_ENABLED = (os.environ.get("MASKIT_WS_ENABLED", "1").strip().lower()
+              not in ("0", "false", "off", "no"))
 # 字节级精确替换（默认开）：命中敏感词时只替换被脱敏的那个字符串字面量，
 # 不再整棵 `json.dumps` 重序列化，从而保住客户端 body 的原始排版 —— 上游按前缀
 # 做的 Prompt Cache 只会从真正的敏感值处失效，而不是从 body 开头附近就失效
@@ -5166,6 +5184,29 @@ def _target_miss_reason(host, path):
 
 # 无请求体的方法：直接转发（/v1/models 之类）
 _READONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+# ── WebSocket（OpenAI Responses）────────────────────────────────────────────
+# WS 的“请求”是逐帧的，不能复用 HTTP 的 request/response 生命周期。这里只保存
+# 连接级记账；真正的文本映射仍在 sessions[conn_sid] 里，所以 mask_body /
+# _restore_sse_data / NER / 出口复检全部走既有路径，没有第二套脱敏实现。
+_WS_CONNS: dict[str, _wsproto.WsConnection] = {}
+_WS_LOCK = threading.RLock()
+_WS_MAX_CONNECTIONS = max(1, min(512, _env_int("MASKIT_WS_MAX_CONNECTIONS", 64)))
+# 连接静默上限：正常长生成会持续有帧；12 小时是“连接已死但 TCP 未断”的硬回收线。
+_WS_MAX_IDLE_S = max(60, _env_int("MASKIT_WS_IDLE_S", 12 * 3600))
+_WS_MAX_TURNS = max(1, min(1024, _env_int("MASKIT_WS_MAX_TURNS", 256)))
+# _restore_sse_data 的 final_prefixes=None 表示“全部通道收尾”；空元组不会匹配
+# 任何通道。WS 里统一传一个永不匹配的前缀，语义更明确，也避免以后误改成 None。
+_WS_NO_FINAL_PREFIXES = ("\x00maskit-ws-no-final",)
+
+# GET 轮询（Responses background / Assistants / Batch / Files）资源 ID → 会话。
+# 只登记“可能被再次 GET”的资源，且只保存 ID 与 sid；不保存正文。
+_POLL_SESSIONS: "collections.OrderedDict[str, tuple[str, float]]" = collections.OrderedDict()
+_POLL_LOCK = threading.RLock()
+_POLL_MAX = max(32, min(4096, _env_int("MASKIT_POLL_MAX", 512)))
+_POLL_TTL = max(60, _env_int("MASKIT_POLL_TTL_S", 24 * 3600))
+_POLL_PATH_PREFIXES = ("/v1/responses", "/v1/batches", "/v1/files",
+                       "/v1/threads", "/v1/vector_stores")
 # LLM 请求体特征键（判断一个 POST 是否值得走脱敏管线）。
 # 前 6 个是 OpenAI/Anthropic/Gemini/Responses/Ollama 的标准键；后面几个来自实测漏检：
 # Cohere v1 chat 用 message（单数）、Bedrock Titan 用 inputText、讯飞星火用 payload、
@@ -10943,6 +10984,26 @@ def _sweep():
     # RuntimeError: dictionary changed size during iteration。
     for sid, s in list(sessions.items()):
         idle = now - s["ts"]
+        if s.get("ws_live"):
+            # 长连接不能按普通 HTTP 的 SESSION_TTL 回收：Codex 的 WS 在等待
+            # 用户输入时可能长时间没有帧，但映射必须保留。只保留一条硬上限，
+            # 防止死连接把会话永久钉在内存里。
+            created = float(s.get("ws_created") or s["ts"])
+            if idle > _WS_MAX_IDLE_S or (now - created) > _WS_MAX_IDLE_S:
+                dead.append(sid)
+                with _WS_LOCK:
+                    for key, conn in list(_WS_CONNS.items()):
+                        if conn.conn_sid == sid:
+                            conn.blocked = True
+                            _WS_CONNS.pop(key, None)
+            continue
+        if s.get("poll_live"):
+            # background / batch / file 的轮询可能隔几分钟才来一次；按普通
+            # SESSION_TTL 回收会让 GET 响应里的占位符无法还原。
+            created = float(s.get("poll_created") or s["ts"])
+            if idle > _POLL_TTL or (now - created) > _POLL_TTL:
+                dead.append(sid)
+            continue
         if s.get("inflight"):
             if idle > _INFLIGHT_MAX_IDLE:
                 dead.append(sid)
@@ -10950,6 +11011,7 @@ def _sweep():
             dead.append(sid)
     for sid in dead:
         _drop(sid)
+    _poll_cleanup(now)
     # 清理过期 canary nonce（按 TTL + 上限）。整段持锁：迭代与 pop 必须原子，
     # 否则会与 request 线程的注册撞出 dict changed size during iteration。
     with _AUDIT_CANARY_LOCK:
@@ -10987,6 +11049,9 @@ def error(flow):
     owned_session = token.session_ref if token is not None else None
     _aux_abandon(flow)
     sid = flow.metadata.get("session_id")
+    if flow.metadata.get("shield_ws"):
+        # 保留会话到 error 的收尾逻辑：这里只收连接，不提前 pop 映射。
+        _ws_cleanup(flow, "error", drop_session=False)
     try:
         if not bypassed:
             host = _upstream_host_of(flow)
@@ -11636,6 +11701,697 @@ async def _await_with_deadline(fut, timeout_s, cancel_signal=None):
             shielded.cancel()  # only the shield wrapper, never the running worker
         aborted.cancel()
         await asyncio.gather(aborted, return_exceptions=True)
+
+
+# ── WebSocket / Responses 适配层 ────────────────────────────────────────────
+# 这一层只做“搬运”：分类帧、调用既有 mask_body / _restore_sse_data、把结果写回
+# WebSocketMessage。脱敏规则、NER、占位符复用、出口复检全部复用 HTTP 链路，
+# 避免 WS 出现第二套口径。
+
+
+def _ws_flow_key(flow) -> str:
+    value = getattr(flow, "id", None)
+    return str(value) if value else str(id(flow))
+
+
+def _is_websocket_upgrade(flow) -> bool:
+    try:
+        headers = getattr(flow.request, "headers", None) or {}
+        upgrade = (headers.get("upgrade", "") or "").lower()
+        connection = (headers.get("connection", "") or "").lower()
+        if "websocket" in upgrade and ("upgrade" in connection or not connection):
+            return True
+        # HTTP/2 extended CONNECT（RFC 8441）：没有 Upgrade 头，用 :protocol。
+        return (headers.get(":protocol", "") or "").lower() == "websocket"
+    except Exception:
+        return False
+
+
+def _is_http2_websocket(flow) -> bool:
+    try:
+        headers = getattr(flow.request, "headers", None) or {}
+        return (headers.get(":protocol", "") or "").lower() == "websocket"
+    except Exception:
+        return False
+
+
+def _ws_mode_for_path(path: str) -> str:
+    """只认 Responses 的 WS 端点；Realtime/Live 等音视频协议不冒充支持。"""
+    clean = (path or "").split("?", 1)[0].rstrip("/")
+    if clean.endswith("/v1/responses") or clean.endswith("/responses"):
+        return "responses"
+    return ""
+
+
+def _ws_conn(flow):
+    with _WS_LOCK:
+        return _WS_CONNS.get(_ws_flow_key(flow))
+
+
+def _ws_block_handshake(flow, host, path, up_name, source, reason, status=403):
+    payload = json.dumps({
+        "error": {
+            "type": "invalid_request_error",
+            "code": "shield_ws_blocked",
+            "reason": reason,
+            "message": "Maskit 未对该 WebSocket 协议建立脱敏通道，已阻断。",
+        }
+    }, ensure_ascii=False).encode("utf-8")
+    flow.response = http.Response.make(
+        status, payload,
+        {"content-type": "application/json", "x-should-retry": "false"},
+    )
+    _emit("BLOCK", host=host, method="GET", path=(path or "").split("?")[0],
+          reason=reason, block_source="engine", upstream=up_name, **source)
+    return True
+
+
+def _ws_handle_handshake(flow, host, path, orig_path, up_name, source):
+    """在 HTTP request 钩子里接住 WS 握手。
+
+    返回 True 表示已经处理（建立会话或明确阻断），调用方必须 return；
+    False 只用于“过滤关闭且不是目标”的透明转发。
+    """
+    if not FILTER_ENABLED:
+        flow.metadata["shield_filter_off"] = True
+        flow.metadata["shield_ws_passthrough"] = True
+        _emit_skip(host, "GET", path, "filter_disabled", source=source, upstream=up_name)
+        return True
+    if not WS_ENABLED:
+        if FAIL_CLOSED:
+            return _ws_block_handshake(flow, host, path, up_name, source,
+                                       "ws_disabled")
+        flow.metadata["shield_ws_passthrough"] = True
+        _emit_skip(host, "GET", path, "ws_disabled_passthrough",
+                   source=source, upstream=up_name)
+        return True
+    if _is_http2_websocket(flow):
+        # RFC 8441 extended CONNECT 在 mitmproxy 12 没有与 HTTP/1.1 Upgrade
+        # 相同的 101/帧钩子；宁可明确拒绝，也不能让帧绕过逐帧脱敏。
+        if FAIL_CLOSED:
+            return _ws_block_handshake(flow, host, path, up_name, source,
+                                       "ws_http2_unsupported")
+        flow.metadata["shield_ws_passthrough"] = True
+        _emit_skip(host, "CONNECT", path, "ws_http2_unsupported_passthrough",
+                   source=source, upstream=up_name)
+        return True
+    mode = _ws_mode_for_path(path) or _ws_mode_for_path(orig_path)
+    if not mode:
+        # Realtime / Gemini Live / 任意自建 WS：没有逐帧协议实现就不能假装支持。
+        # FAIL_CLOSED 下必须 403，否则帧会以明文穿过代理（这正是 issue #57 的现状）。
+        if FAIL_CLOSED:
+            return _ws_block_handshake(flow, host, path, up_name, source,
+                                       "ws_unsupported_protocol")
+        flow.metadata["shield_ws_passthrough"] = True
+        _emit_skip(host, "GET", path, "ws_unsupported_protocol_passthrough",
+                   source=source, upstream=up_name)
+        return True
+    conn_sid = "ws-" + uuid.uuid4().hex
+    key = _ws_flow_key(flow)
+    conn = _wsproto.WsConnection(
+        flow_id=key, conn_sid=conn_sid, mode=mode, path=path,
+        host=host, upstream=up_name or "", source=dict(source or {}),
+    )
+    # 检查与占位必须在同一临界区：否则两个并发握手会同时看到 len < 上限，
+    # 双双插入后把 64 条硬上限突破。
+    too_many = False
+    with _WS_LOCK:
+        if len(_WS_CONNS) >= _WS_MAX_CONNECTIONS:
+            too_many = True
+        else:
+            _WS_CONNS[key] = conn
+    if too_many:
+        return _ws_block_handshake(flow, host, path, up_name, source,
+                                   "ws_connection_limit", status=503)
+    _new_session(conn_sid, source)
+    s = _session_get(conn_sid)
+    if s is not None:
+        s["ws_live"] = True
+        s["ws_created"] = time.time()
+        s["ws_flow_id"] = key
+        s["ws_mode"] = mode
+    flow.metadata["session_id"] = conn_sid
+    flow.metadata["shield_ws"] = True
+    flow.metadata["shield_ws_conn"] = conn_sid
+    flow.metadata["shield_ws_mode"] = mode
+    flow.metadata["shield_ws_path"] = path
+    flow.metadata["shield_orig_path"] = orig_path
+    flow.metadata["shield_upstream"] = up_name or ""
+    flow.metadata["shield_ws_live"] = True
+    return True
+
+
+def _ws_ensure_conn(flow):
+    """websocket_start 兜底：正常握手已建；单测/异常路径按 metadata 懒建。"""
+    conn = _ws_conn(flow)
+    if conn is not None:
+        return conn
+    sid = (getattr(flow, "metadata", None) or {}).get("session_id")
+    if not sid:
+        return None
+    # 会话已经被 `_sweep` 的 12h 硬回收或错误路径摘掉时，绝不能再凭
+    # metadata 里的旧 sid 懒建一个新连接：那会让后续帧以“没有映射”的
+    # 状态继续走，表现就是占位符不再还原（甚至把后续帧当透传）。
+    if _session_get(sid) is None:
+        return None
+    mode = (getattr(flow, "metadata", None) or {}).get("shield_ws_mode") or "responses"
+    conn = _wsproto.WsConnection(
+        flow_id=_ws_flow_key(flow), conn_sid=sid, mode=mode,
+        path=(getattr(flow.request, "path", "") or ""),
+        host=_upstream_host_of(flow),
+        upstream=(flow.metadata.get("shield_upstream") or ""),
+        source=dict((_session_get(sid) or {}).get("source") or {}),
+    )
+    with _WS_LOCK:
+        _WS_CONNS[_ws_flow_key(flow)] = conn
+    return conn
+
+
+def _ws_items(sid, origs, role_texts=None):
+    """构造 MASK/RESTORE 的 items，字段口径与 HTTP 链路一致（凭据只给摘要）。"""
+    s = _session_get(sid) or {}
+    fwd = s.get("fwd") or {}
+    labels = s.get("labels") or {}
+    items = []
+    for orig in list(origs or ())[:30]:
+        tok = fwd.get(orig, "")
+        if not tok:
+            continue
+        m = _PLACEHOLDER_PARTS_RX.match(tok)
+        label = labels.get(orig, "")
+        item = {
+            "tok": tok,
+            "label": label,
+            "hash": m.group(2) if m else "",
+            "length": len(orig),
+            "preview": _preview(orig, label),
+        }
+        if is_credential(label):
+            item["cred"] = True
+            item["digest"] = _cred_digest(orig)
+        else:
+            item["original"] = orig
+        roles = _hit_roles_for(orig, role_texts or {})
+        if roles:
+            item["roles"] = roles[:6]
+        if len(orig) <= 2:
+            item["short"] = True
+        items.append(item)
+    return items
+
+
+def _ws_mask_worker(raw: bytes, sid: str, deadline, cancel_event):
+    """在 _MASK_POOL 线程里执行一帧 response.create 的脱敏。"""
+    write_runtime_metrics()
+    _mask_dequeued(len(raw))
+    old_control = getattr(_MASK_WORK_CONTEXT, "control", None)
+    _MASK_WORK_CONTEXT.control = (deadline, cancel_event)
+    _recent_in_use_clear()
+    try:
+        _check_mask_work(deadline, cancel_event)
+        text = raw.decode("utf-8")
+        obj = json.loads(text)
+        if not isinstance(obj, dict):
+            raise ValueError("ws request must be a JSON object")
+        s = _session_get(sid) or {}
+        before_fwd = set((s.get("fwd") or {}).keys())
+        before_hits = set(s.get("last_hits") or ())
+        before_restored = int(s.get("restored", 0) or 0)
+        before_tokens = len(s.get("restored_tokens") or ())
+        before_unresolved = int(s.get("unresolved", 0) or 0)
+        budget = _ner_req_budget(len(raw))
+        with _ner_doc_budget(budget, deadline=deadline, cancel_event=cancel_event):
+            scan_scope = _request_scope(obj)
+            role_texts = _collect_role_texts(obj)
+            _ner_prefetch_newest_first(obj, budget)
+            masked = mask_body(text, sid)
+            ner_skips = _ner_skips_of_this_round()
+            ner_metrics = _ner_metric_fields()
+        _check_mask_work(deadline, cancel_event)
+        if not isinstance(masked, str):
+            raise ValueError("mask_body did not return text")
+        s = _session_get(sid) or {}
+        new_origs = set((s.get("fwd") or {}).keys()) - before_fwd
+        # `last_hits` 跨 mask() 调用累积；与上一帧的快照求差才是本帧命中。
+        # 复用历史占位符（fwd 里已有）也算命中，因此不能只看 new_origs。
+        new_hits = set(s.get("last_hits") or ()) - before_hits
+        hit_origs = (new_origs | new_hits) & set((s.get("fwd") or {}).keys())
+        return {
+            "masked": masked.encode("utf-8"),
+            "changed": masked != text,
+            "new_origs": new_origs,
+            "hit_origs": hit_origs,
+            "count": len(hit_origs),
+            "new_count": len(new_origs),
+            "scan_scope": scan_scope,
+            "role_texts": role_texts,
+            "ner_skips": ner_skips,
+            "ner_metrics": ner_metrics,
+            "before_restored": before_restored,
+            "before_tokens": before_tokens,
+            "before_unresolved": before_unresolved,
+        }
+    finally:
+        _MASK_WORK_CONTEXT.control = old_control
+        _recent_in_use_clear()
+        _mask_release(len(raw))
+
+
+async def _ws_mask_payload(raw: bytes, sid: str):
+    """异步等待一帧脱敏；返回 (结果, 错误码)。"""
+    if len(raw) > _MAX_REQUEST_BODY:
+        return None, "ws_frame_too_large"
+    if not _mask_admit(len(raw)):
+        return None, "ws_mask_busy"
+    deadline = time.monotonic() + _ENGINE_DEADLINE_S
+    try:
+        fut = _MASK_POOL.submit(_ws_mask_worker, raw, sid, deadline, None)
+    except Exception:
+        _mask_abandon(len(raw))
+        return None, "ws_mask_submit_failed"
+    try:
+        result = await _await_with_deadline(asyncio.wrap_future(fut), _ENGINE_DEADLINE_S)
+        return result, ""
+    except asyncio.TimeoutError:
+        # 不取消 worker：它自己会 finally 归还名额；这里只拒绝把未完成结果上行。
+        return None, "ws_mask_timeout"
+    except Exception:
+        return None, "ws_mask_failed"
+
+
+def _ws_inject_error(flow, conn, reason: str, code: str = "shield_ws_blocked"):
+    payload = json.dumps({
+        "type": "error",
+        "status": 503,
+        "error": {
+            "type": "server_error",
+            "code": code,
+            "message": "Maskit blocked this WebSocket frame (%s)" % reason,
+        },
+    }, ensure_ascii=False).encode("utf-8")
+    try:
+        ctx.master.commands.call("inject.websocket", flow, True, payload, True)
+    except Exception as exc:
+        _log("[ws] inject error failed: %s: %s" % (type(exc).__name__, exc))
+
+
+def _ws_block_frame(flow, conn, message, reason: str):
+    """丢帧 + 注入一次结构化 error，并让连接进入 blocked（后续帧全部丢弃）。"""
+    if message is not None:
+        try:
+            message.drop()
+        except Exception:
+            pass
+    if conn is not None and not conn.blocked:
+        conn.blocked = True
+        _ws_inject_error(flow, conn, reason)
+    _emit("BLOCK", host=(conn.host if conn else _upstream_host_of(flow)),
+          method="WS", path=((conn.path if conn else flow.request.path) or "").split("?")[0],
+          sid=(conn.conn_sid if conn else flow.metadata.get("session_id")),
+          reason=reason, block_source="engine",
+          upstream=(conn.upstream if conn else flow.metadata.get("shield_upstream") or ""),
+          **((conn.source if conn else {}) or {}))
+
+
+def _ws_clear_channels(sid: str) -> int:
+    s = _session_get(sid) or {}
+    pending = s.get("pending") or {}
+    dropped = len(pending)
+    pending.clear()
+    (s.get("flush_tmpl") or {}).clear()
+    if dropped:
+        s["ws_dropped_fragments"] = int(s.get("ws_dropped_fragments", 0) or 0) + dropped
+    return dropped
+
+
+def _ws_emit_restore(flow, conn, turn):
+    s = _session_get(conn.conn_sid) or {}
+    fwd = s.get("fwd") or {}
+    items = _ws_items(conn.conn_sid, set(fwd.keys()), s.get("role_texts") or {})
+    restored = int(s.get("restored", 0) or 0) - int(turn.base_restored or 0)
+    tokens = len(s.get("restored_tokens") or ()) - int(turn.base_restored_tokens or 0)
+    unresolved = int(s.get("unresolved", 0) or 0) - int(turn.base_unresolved or 0)
+    text = turn.text(4000)
+    dialog = _redact_credentials(_redact_session_credentials(text, s))
+    _emit("RESTORE", host=conn.host, method="WS", path=(conn.path or "").split("?")[0],
+          sid=conn.conn_sid, count=len(fwd), new_count=turn.new_count,
+          restored=max(0, restored), restored_tokens=max(0, tokens),
+          unresolved=max(0, unresolved), masked_total=len(fwd), items=items,
+          upstream=conn.upstream, model=turn.model, dialog=dialog,
+          stream_mode="ws", ws_turn=turn.index, ws_status=turn.status,
+          dropped_fragments=int(s.get("ws_dropped_fragments", 0) or 0),
+          mask_ms=round((time.time() - turn.started_at) * 1000, 1),
+          **({"usage": turn.usage} if turn.usage else {}),
+          **(conn.source or {}))
+
+
+async def _ws_on_client_message(flow, conn, message):
+    raw = bytes(getattr(message, "content", b"") or b"")
+    conn.note_client(len(raw))
+    if conn.blocked:
+        message.drop()
+        return
+    if len(raw) > _MAX_REQUEST_BODY:
+        _ws_block_frame(flow, conn, message, "ws_frame_too_large")
+        return
+    kind, payload, err = _wsproto.classify_client_frame(raw, getattr(message, "is_text", True))
+    if kind in (_wsproto.CLIENT_BINARY, _wsproto.CLIENT_INVALID):
+        _ws_block_frame(flow, conn, message, "ws_bad_client_frame")
+        return
+    if kind == _wsproto.CLIENT_CANCEL:
+        if conn.active is not None:
+            conn.active.status = "cancelled"
+        _touch(conn.conn_sid)
+        return
+    if kind == _wsproto.CLIENT_OTHER and payload is None:
+        _ws_block_frame(flow, conn, message, "ws_unsupported_client_frame")
+        return
+
+    turn = None
+    if kind == _wsproto.CLIENT_CREATE:
+        model = payload.get("model") if isinstance(payload.get("model"), str) else ""
+        # 同一连接上客户端直接发下一条 response.create（上一轮没有 completed）：
+        # begin_turn 内部只会把旧 turn 标 superseded，不会发 RESTORE；补一条，
+        # 否则上一轮已还原的内容只存在于内存并被静默丢掉。
+        old_turn = conn.active
+        if old_turn is not None and not old_turn.done:
+            conn.finish_turn("superseded")
+            _ws_emit_restore(flow, conn, old_turn)
+        # 新轮开始前必须清掉上一轮残留的半截占位符；否则旧轮的 pending
+        # 会和新轮的增量拼到同一个通道里，导致文本错位/错还原。
+        if old_turn is not None:
+            _ws_clear_channels(conn.conn_sid)
+        turn = conn.begin_turn(model)
+        # 单连接长会话不能因为轮次多就整条断掉：只淘汰最旧的已结束轮次，
+        # 当前轮与仍在进行的轮次保留（同时保留映射由 session TTL/连接生命周期管）。
+        while len(conn.turns) > _WS_MAX_TURNS:
+            old_idx = next((i for i, t in enumerate(conn.turns) if t.done), None)
+            if old_idx is None:
+                # 理论上只有当前轮在进行；不要为了满足上限把当前轮也从
+                # 记账里挤掉（那会让 RESTORE 丢失）。
+                break
+            conn.turns.pop(old_idx)
+    elif conn.active is not None:
+        turn = conn.active
+
+    s = _session_get(conn.conn_sid) or {}
+    if turn is not None and kind == _wsproto.CLIENT_CREATE:
+        turn.base_fwd = len(s.get("fwd") or {})
+        turn.base_restored = int(s.get("restored", 0) or 0)
+        turn.base_restored_tokens = len(s.get("restored_tokens") or ())
+        turn.base_unresolved = int(s.get("unresolved", 0) or 0)
+    result, error = await _ws_mask_payload(raw, conn.conn_sid)
+    if error or not result or "masked" not in result:
+        _ws_clear_channels(conn.conn_sid)
+        _ws_block_frame(flow, conn, message, error or "ws_mask_failed")
+        return
+    message.content = result["masked"]
+    s = _session_get(conn.conn_sid) or {}
+    if turn is not None:
+        turn.mask_count = int(result["count"] or 0)
+        turn.new_count = int(result["new_count"] or 0)
+        turn.new_origs = result["new_origs"]
+        s["role_texts"] = result.get("role_texts") or {}
+    _touch(conn.conn_sid)
+    _emit(
+        "MASK", host=conn.host, method="WS", path=(conn.path or "").split("?")[0],
+        sid=conn.conn_sid, count=int(result["count"] or 0),
+        new_count=int(result["new_count"] or 0), masked_total=len(s.get("fwd") or {}),
+        items=_ws_items(conn.conn_sid, result["hit_origs"], result.get("role_texts") or {}),
+        upstream=conn.upstream, model=(turn.model if turn else ""),
+        dialog=_redact_credentials(_extract_chat_dialog(raw, 4000)),
+        req_preview=_redact_credentials(_body_preview(raw, 800)),
+        scan_scope=result.get("scan_scope") or {},
+        stream_mode="ws", ws_turn=(turn.index if turn else 0),
+        mask_ms=round((time.time() - (turn.started_at if turn else time.time())) * 1000, 1),
+        **({"ner_truncated": True, "ner_skip_reasons": result.get("ner_skips")}
+           if inspection.degraded_reasons(result.get("ner_skips") or {}) else {}),
+        **(result.get("ner_metrics") or {}),
+        **(conn.source or {}),
+    )
+
+
+def _ws_on_server_message(flow, conn, message):
+    raw = bytes(getattr(message, "content", b"") or b"")
+    conn.note_server(len(raw))
+    if conn.blocked:
+        message.drop()
+        return
+    if len(raw) > _MAX_REQUEST_BODY:
+        _ws_block_frame(flow, conn, message, "ws_frame_too_large")
+        return
+    kind, payload, err = _wsproto.classify_server_frame(raw, getattr(message, "is_text", True))
+    if kind in (_wsproto.SERVER_BINARY, _wsproto.SERVER_INVALID):
+        _ws_block_frame(flow, conn, message, "ws_bad_server_frame")
+        return
+    if payload is None:
+        return
+    etype = _wsproto.event_type(payload)
+    with _WS_LOCK:
+        turn = conn.active
+    if turn is None and etype in _wsproto.RESPONSES_TEXT_EVENTS:
+        # 服务端主动开始一条 response（或客户端帧未被观测到）时也要有轮次记账，
+        # 否则 RESTORE 会丢，用户只看到 MASK 没有还原。
+        turn = conn.begin_turn("")
+        _ws_clear_channels(conn.conn_sid)
+    if turn is not None:
+        turn.frames += 1
+
+    if _wsproto.should_reset_channels(payload):
+        _ws_clear_channels(conn.conn_sid)
+
+    before_snapshot = ""
+    if etype in _wsproto.RESPONSES_TEXT_EVENTS:
+        try:
+            before_snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":"))
+        except Exception:
+            before_snapshot = ""
+    s = _session_get(conn.conn_sid) or {}
+    before = (int(s.get("restored", 0) or 0),
+              len(s.get("restored_tokens") or ()),
+              int(s.get("degraded", 0) or 0),
+              int(s.get("unresolved", 0) or 0))
+    try:
+        _restore_sse_data(payload, conn.conn_sid, final=False,
+                          final_prefixes=_WS_NO_FINAL_PREFIXES)
+    except Exception as exc:
+        _log("[ws] restore failed: %s: %s" % (type(exc).__name__, exc))
+        _ws_block_frame(flow, conn, message, "ws_restore_failed")
+        return
+    s = _session_get(conn.conn_sid) or {}
+    after = (int(s.get("restored", 0) or 0),
+             len(s.get("restored_tokens") or ()),
+             int(s.get("degraded", 0) or 0),
+             int(s.get("unresolved", 0) or 0))
+    changed = before != after
+    if etype in _wsproto.RESPONSES_TEXT_EVENTS:
+        try:
+            after_snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                        separators=(",", ":"))
+        except Exception:
+            after_snapshot = before_snapshot
+        changed = changed or (before_snapshot != after_snapshot)
+    if changed:
+        try:
+            message.content = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            _ws_block_frame(flow, conn, message, "ws_reserialize_failed")
+            return
+
+    if turn is not None and etype == "response.output_text.delta":
+        delta = payload.get("delta")
+        if isinstance(delta, str):
+            turn.add_restored_text(delta)
+    if turn is not None and etype == "response.created":
+        rid = payload.get("response_id") or (payload.get("response") or {}).get("id")
+        if isinstance(rid, str):
+            turn.response_id = rid
+    if _wsproto.is_terminal_event(payload):
+        status = {"response.completed": "completed",
+                  "response.failed": "failed",
+                  "response.incomplete": "incomplete"}.get(etype, etype)
+        usage = _wsproto._usage_of(payload)
+        if turn is not None:
+            conn.finish_turn(status, usage)
+            _ws_emit_restore(flow, conn, turn)
+        _ws_clear_channels(conn.conn_sid)
+    _touch(conn.conn_sid)
+
+
+def websocket_start(flow):
+    conn = _ws_ensure_conn(flow)
+    if conn is None:
+        return
+    conn.started = True
+    _touch(conn.conn_sid)
+
+
+async def websocket_message(flow):
+    conn = _ws_ensure_conn(flow)
+    ws = getattr(flow, "websocket", None)
+    messages = getattr(ws, "messages", None) if ws is not None else None
+    if not messages:
+        return
+    message = messages[-1]
+    if conn is None:
+        # 连接登记已被回收、但 TCP 仍活着：这是 fail-closed 的边界。
+        # 不能因为“没有 conn”就把帧原样放过去（那等于明文出网）。
+        if getattr(flow, "metadata", None) and flow.metadata.get("shield_ws"):
+            try:
+                message.drop()
+            except Exception:
+                pass
+        return
+    if getattr(message, "injected", False):
+        return
+    if getattr(message, "from_client", False):
+        await _ws_on_client_message(flow, conn, message)
+    else:
+        _ws_on_server_message(flow, conn, message)
+
+
+def websocket_end(flow):
+    key = _ws_flow_key(flow)
+    with _WS_LOCK:
+        conn = _WS_CONNS.pop(key, None)
+    if conn is None:
+        return
+    turn = conn.finish("client_closed")
+    if turn is not None:
+        _ws_emit_restore(flow, conn, turn)
+    _drop(conn.conn_sid)
+
+
+def _ws_cleanup(flow, reason="error", drop_session=True):
+    key = _ws_flow_key(flow)
+    with _WS_LOCK:
+        conn = _WS_CONNS.pop(key, None)
+    if conn is None:
+        return
+    turn = conn.finish(reason)
+    if turn is not None:
+        _ws_emit_restore(flow, conn, turn)
+    if drop_session:
+        _drop(conn.conn_sid)
+
+
+# ── GET 轮询资源映射 ────────────────────────────────────────────────────────
+# Codex / OpenAI SDK 的 background 模式是 POST 创建 + GET /v1/responses/{id}
+# 轮询。GET 没有请求体，原先被 _READONLY_METHODS 直接放行，响应没有被还原；
+# 这里把创建响应里的资源 ID 记到同一 sid，GET 命中时复用映射。
+
+def _is_pollable_path(path: str) -> bool:
+    clean = (path or "").split("?", 1)[0].rstrip("/")
+    return any(clean == p or clean.startswith(p + "/") for p in _POLL_PATH_PREFIXES)
+
+
+def _poll_ids_of(body) -> set[str]:
+    ids: set[str] = set()
+
+    def add(value):
+        if not isinstance(value, str):
+            return
+        value = value.strip()
+        if not (4 <= len(value) <= 256):
+            return
+        # 资源 ID 是上游生成的不透明句柄；限定字符集，避免把正文/URL 误登记。
+        if re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$", value):
+            ids.add(value)
+
+    if not isinstance(body, dict):
+        return ids
+    add(body.get("id"))
+    for key in ("response_id", "thread_id", "run_id", "batch_id",
+                "file_id", "conversation_id", "vector_store_id"):
+        add(body.get(key))
+    for key in ("response", "batch", "file", "thread", "run",
+                "conversation", "vector_store"):
+        value = body.get(key)
+        if isinstance(value, dict):
+            add(value.get("id"))
+    return ids
+
+
+def _register_poll_ids(body, sid: str, path: str) -> None:
+    if not sid or not _is_pollable_path(path):
+        return
+    ids = _poll_ids_of(body)
+    if not ids:
+        return
+    now = time.time()
+    s = _session_get(sid)
+    status = body.get("status") if isinstance(body, dict) else None
+    live_status = {"queued", "in_progress", "validating", "finalizing",
+                   "cancelling", "requires_action"}
+    live = bool(status in live_status
+                or (isinstance(body, dict) and body.get("background") is True)
+                or path.split("?", 1)[0].startswith(("/v1/batches", "/v1/files",
+                                            "/v1/threads")))
+    # 已 completed 的同步响应没有“还会变”的资源，不登记映射：否则 GET 会把
+    # 一个已按 SESSION_TTL 回收的会话重新标成 poll_live，白留 24 小时 PII 映射。
+    if not live and not (s and s.get("poll_live")):
+        return
+    with _POLL_LOCK:
+        for rid in ids:
+            _POLL_SESSIONS[rid] = (sid, now)
+            if hasattr(_POLL_SESSIONS, "move_to_end"):
+                _POLL_SESSIONS.move_to_end(rid)
+        while len(_POLL_SESSIONS) > _POLL_MAX:
+            if hasattr(_POLL_SESSIONS, "popitem"):
+                try:
+                    _POLL_SESSIONS.popitem(last=False)
+                except TypeError:
+                    _POLL_SESSIONS.popitem()
+            else:
+                _POLL_SESSIONS.pop(next(iter(_POLL_SESSIONS)))
+    # 只有“还会变”的资源才需要把会话留到轮询结束；已 completed 的普通响应
+    # 仍按 SESSION_TTL 回收，避免把所有对话的 PII 映射无条件留 24 小时。
+    if live and s is not None:
+        s["poll_live"] = True
+        s.setdefault("poll_created", now)
+
+
+def _poll_sid_for_path(path: str):
+    if not _is_pollable_path(path):
+        return None
+    clean = (path or "").split("?", 1)[0].rstrip("/")
+    segments = [unquote(x) for x in clean.split("/") if x]
+    candidates = []
+    for seg in segments:
+        candidates.append(seg)
+        if ":" in seg:
+            candidates.append(seg.split(":", 1)[0])
+    now = time.time()
+    with _POLL_LOCK:
+        for rid in candidates:
+            hit = _POLL_SESSIONS.get(rid)
+            if not hit:
+                continue
+            sid, ts = hit
+            if now - ts > _POLL_TTL:
+                _POLL_SESSIONS.pop(rid, None)
+                continue
+            s = _session_get(sid)
+            if s is None:
+                _POLL_SESSIONS.pop(rid, None)
+                continue
+            s["poll_live"] = True
+            s.setdefault("poll_created", now)
+            if hasattr(_POLL_SESSIONS, "move_to_end"):
+                _POLL_SESSIONS.move_to_end(rid)
+            return sid
+    return None
+
+
+def _poll_cleanup(now=None):
+    now = time.time() if now is None else now
+    with _POLL_LOCK:
+        expired = [rid for rid, (_sid, ts) in _POLL_SESSIONS.items()
+                   if now - ts > _POLL_TTL]
+        for rid in expired:
+            _POLL_SESSIONS.pop(rid, None)
 
 
 _RUNTIME_METRICS_FILE = "engine-runtime.json"
@@ -12541,6 +13297,12 @@ async def _request_impl(flow: http.HTTPFlow):
                   reason="unsupported_connection_policy", block_source="engine", **source)
             return
         if not _upstream_path_ok(matched_up, path):
+            # WS 握手是 GET，必须在只读放行**之前**判掉：路径没配进该上游时
+            # 不能以“无请求体”为由把整条 WS 明文送出去。
+            if _is_websocket_upgrade(flow) and FILTER_ENABLED and FAIL_CLOSED:
+                _ws_block_handshake(flow, host, path, up_name, source,
+                                    "ws_path_not_configured")
+                return
             if method in _READONLY_METHODS:
                 _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
                 return
@@ -12591,6 +13353,20 @@ async def _request_impl(flow: http.HTTPFlow):
             return
 
     up_name = (matched_up or {}).get("name") or flow.metadata.get("shield_upstream") or ""
+
+    # WebSocket 握手是 GET，绝不能被下面的只读分支当“无请求体”直接放行；
+    # Responses 的每一帧都要走脱敏/还原，否则 Codex 开启 supports_websockets
+    # 后就是整条明文通道（issue #57）。
+    if _is_websocket_upgrade(flow):
+        # 过滤关闭必须是完整语义：不能握手时放行、开帧后又偷偷脱敏/还原。
+        if not FILTER_ENABLED:
+            flow.metadata["shield_filter_off"] = True
+            _emit("BYPASS", host=host, method="WS",
+                  path=(orig_path or path).split("?")[0],
+                  reason="filter_disabled", upstream=up_name, **source)
+            return
+        _ws_handle_handshake(flow, host, path, orig_path, up_name, source)
+        return
 
     # 只读方法没有请求体，无需脱敏，直接转发 —— 仍记 PASS（过网关必有日志）
     if method in _READONLY_METHODS:
@@ -13452,12 +14228,37 @@ async def response(flow: http.HTTPFlow):
     """
     if flow.metadata.get("shield_local_response"):
         return
+    # 101 是 WS 升级，不是“无 body 的错误响应”：这里若按空 body 丢弃会话，
+    # websocket_start 之后的所有帧都会失去映射。WS 生命周期由
+    # websocket_start / websocket_message / websocket_end 负责。
+    if (flow.metadata.get("shield_ws")
+            and getattr(getattr(flow, "response", None), "status_code", None) == 101):
+        return
+    if flow.metadata.get("shield_ws"):
+        # 上游拒绝升级（401/403/404…）：没有 websocket_start，也就不会有
+        # websocket_end 来收尾；这里必须主动摘掉连接与会话，否则会一直占着
+        # `MASKIT_WS_MAX_CONNECTIONS` 名额直到 12 小时硬上限。拒绝响应本身
+        # 没有可还原的 WS 帧，直接原样放行，不再按普通 LLM 响应处理。
+        _ws_cleanup(flow, "handshake_rejected", drop_session=True)
+        flow.metadata["shield_ws"] = False
+        flow.metadata["shield_ws_rejected"] = True
+        return
     if _cancel_signal(flow).is_set():
         _aux_abandon(flow)
         _record_client_cancel(flow, "local_response")
         return
     _transport_complete(flow)
     sid = flow.metadata.get("session_id")
+    if not sid:
+        # GET 轮询没有请求体，但创建响应登记过资源 ID；命中后沿用同一个会话，
+        # 这样 /v1/responses/{id} 这类轮询结果里的占位符也能还原。
+        method0 = getattr(flow.request, "method", "") or ""
+        if method0 == "GET" and _is_flow_intercepted(
+                flow, _upstream_host_of(flow), flow.request.path):
+            sid = _poll_sid_for_path(flow.request.path)
+            if sid:
+                flow.metadata["session_id"] = sid
+                flow.metadata["shield_poll_response"] = True
     if not sid:
         return
     # 流式响应已在 stream 回调里逐块还原并收尾，这里不再重复处理
@@ -13574,7 +14375,8 @@ async def response(flow: http.HTTPFlow):
     # 只丢“自己那条”会话：上面那次 await 期间，同一 sid 可能已经建了新会话
     # （同一会话的连续两轮请求），无条件 pop 会把新会话连同 rev 表一起抹掉 ——
     # 表现为“占位符还原不回来”。流式侧已按 expect 加固，整包路径原先漏了。
-    if s_cur is not None:
+    if (s_cur is not None and not flow.metadata.get("shield_poll_response")
+            and not s_cur.get("poll_live")):
         _drop(sid, expect=s_cur)
 
 
@@ -13785,7 +14587,22 @@ def _choices_of(data):
     上游发这种畸形负载本身不合协议，我们的责任是「不被它带崩」，不是纠正它。
     """
     v = data.get("choices")
-    return v if isinstance(v, list) else []
+    if isinstance(v, list):
+        return v
+    # 阿里云 DashScope 原生流：{"output":{"choices":[...]}}
+    output = data.get("output")
+    if isinstance(output, dict):
+        v = output.get("choices")
+        if isinstance(v, list):
+            return v
+    # 少数中转把 choices 包在 payload 里；Spark 的 payload.choices 是 dict，
+    # 这里只认 list，Spark 在 _sse_text_slots 里单独按 text[] 处理。
+    payload = data.get("payload")
+    if isinstance(payload, dict):
+        v = payload.get("choices")
+        if isinstance(v, list):
+            return v
+    return []
 
 
 def _sse_text_slots(data):
@@ -13864,6 +14681,54 @@ def _sse_text_slots(data):
         slots.append((_sse_response_channel(data, "reason"), data["delta"], _setter(data, "delta"), False))
     elif etype == "response.function_call_arguments.delta" and isinstance(data.get("delta"), str):
         slots.append((_sse_response_channel(data, "args"), data["delta"], _setter(data, "delta"), True))
+    # Responses 的推理摘要 / 拒答也是**增量文本**，与正文一样可能跨 chunk 切开
+    # 占位符。此前没有槽位，半截 {{... 会原样透传；.done 快照还会把全量文本
+    # 走整树兜底，变成“前面漏、最后一次性出现”的错位。
+    elif etype == "response.reasoning_summary_text.delta" and isinstance(data.get("delta"), str):
+        slots.append((_sse_response_channel(data, "summary"), data["delta"], _setter(data, "delta"), False))
+    elif etype == "response.refusal.delta" and isinstance(data.get("delta"), str):
+        slots.append((_sse_response_channel(data, "refusal"), data["delta"], _setter(data, "delta"), False))
+    # 阿里云 DashScope 原生流：顶层 output.choices[].delta，_choices_of 已经把它
+    # 归一成 choices 列表；这里不需要额外分支（slot 名 c{idx}.content 与 OpenAI 同形）。
+    # 讯飞星火：payload.choices.text[].content（choices 是 dict，不是 list）
+    spark = data.get("payload")
+    if isinstance(spark, dict):
+        choices = spark.get("choices")
+        texts = choices.get("text") if isinstance(choices, dict) else None
+        if isinstance(texts, list):
+            for i, item in enumerate(texts):
+                if isinstance(item, dict) and isinstance(item.get("content"), str):
+                    slots.append((f"spark.{i}.text", item["content"],
+                                  _setter(item, "content"), False))
+    # 百度 ERNIE 原生流：顶层 result + is_end。只用 result 会误伤普通 JSON
+    # 响应里的业务字段，所以必须同时看到 is_end / is_truncated 才建槽位。
+    if isinstance(data.get("result"), str) and ("is_end" in data or "is_truncated" in data):
+        slots.append(("ernie.result", data["result"], _setter(data, "result"), False))
+    # Cohere v2：content-delta.delta.message.content.text
+    if etype == "content-delta":
+        delta = data.get("delta")
+        msg = delta.get("message") if isinstance(delta, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, dict) and isinstance(content.get("text"), str):
+            slots.append(("cohere.text", content["text"], _setter(content, "text"), False))
+    # OpenAI Assistants：thread.message.delta.data.delta.content[].text.value
+    # 真实 SSE 的 `event:` 行不在 JSON body 里；data 对象只带 object 字段，
+    # 所以 object / event / type 三种形态都要认，否则半截占位符不会进缓冲。
+    assistant_delta = (
+        (isinstance(data.get("object"), str) and data["object"].startswith("thread.message.delta"))
+        or (isinstance(data.get("type"), str) and data["type"].startswith("thread.message.delta"))
+        or (isinstance(data.get("event"), str) and data["event"].startswith("thread.message.delta"))
+    )
+    if assistant_delta:
+        outer = data.get("data") if isinstance(data.get("data"), dict) else data
+        delta = outer.get("delta") if isinstance(outer, dict) else None
+        content = delta.get("content") if isinstance(delta, dict) else None
+        if isinstance(content, list):
+            for i, part in enumerate(content):
+                text = part.get("text") if isinstance(part, dict) else None
+                if isinstance(text, dict) and isinstance(text.get("value"), str):
+                    slots.append((f"asst.{i}.text", text["value"],
+                                  _setter(text, "value"), False))
     # Ollama NDJSON 增量。用 "done" 做判别（Ollama 每条记录都带它），避免把
     # OpenAI 非流式响应里的 choices[].message 误当增量槽位。
     if "done" in data:
@@ -13911,8 +14776,26 @@ def _sse_terminal_prefixes(data):
         return (_sse_response_channel(data, "text"),)
     if data.get("type") == "response.reasoning_text.done":
         return (_sse_response_channel(data, "reason"),)
+    if data.get("type") == "response.reasoning_summary_text.done":
+        return (_sse_response_channel(data, "summary"),)
+    if data.get("type") == "response.refusal.done":
+        return (_sse_response_channel(data, "refusal"),)
     if data.get("type") == "response.function_call_arguments.done":
         return (_sse_response_channel(data, "args"),)
+    # 国内原生流没有统一的 type 字段，用各自的结构判终点。
+    spark = data.get("payload")
+    if isinstance(spark, dict):
+        choices = spark.get("choices")
+        if isinstance(choices, dict) and (choices.get("status") in (2, "2")
+                                          or choices.get("finish_reason")
+                                          or choices.get("finishReason")):
+            return ("spark.",)
+    if "is_end" in data and data.get("is_end") in (True, 1, "true", "True"):
+        return ("ernie.",)
+    if (data.get("event") == "thread.message.completed"
+            or data.get("object") == "thread.message.completed"
+            or data.get("type") == "thread.message.completed"):
+        return ("asst.",)
     prefixes = [
         f"c{_sse_choice_index(c, position)}."
         for position, c in enumerate(_choices_of(data))
@@ -14244,6 +15127,8 @@ def _restore_sse_data(data, sid, final=False, final_prefixes=(), stream_key=""):
     snapshot = {
         "response.output_text.done": ("text", "text"),
         "response.reasoning_text.done": ("text", "reason"),
+        "response.reasoning_summary_text.done": ("text", "summary"),
+        "response.refusal.done": ("refusal", "refusal"),
         "response.function_call_arguments.done": ("arguments", "args"),
     }.get(event_type) if isinstance(event_type, str) else None
     if snapshot is not None and isinstance(data.get(snapshot[0]), str):
@@ -15611,6 +16496,12 @@ def responseheaders(flow: http.HTTPFlow):
     if not STREAM_RESPONSE:
         return
     sid = flow.metadata.get("session_id")
+    if not sid and (getattr(flow.request, "method", "") or "") == "GET" \
+            and _is_flow_intercepted(flow, _upstream_host_of(flow), flow.request.path):
+        sid = _poll_sid_for_path(flow.request.path)
+        if sid:
+            flow.metadata["session_id"] = sid
+            flow.metadata["shield_poll_response"] = True
     if not sid:
         # 过滤关闭的流量没有 session_id，但流式接管同样应该生效（纯透传）。
         # 前提是请求侧已声明 identity（见 request() 的 filter_off 分支），
@@ -15720,6 +16611,7 @@ def _restore_json_body(raw, sid, host, method, path, content_type=""):
         )
         return None
     body = json.loads(raw)
+    _register_poll_ids(body, sid, path)
     body = _restore_tree(body, sid)
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 

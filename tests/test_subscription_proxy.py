@@ -1738,12 +1738,13 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
         if os.environ.get("MASKIT_BASH"):
             self.assertTrue(bash_ok, "MASKIT_BASH 指向的 bash 不可执行")
         if bash_ok:
-            # 必须**通过 bash 执行**这段片段（它的消费场景就是 bash）。
-            # 2026-12-14：旧写法把 `env VAR=... ` 直接当 Win32 argv 交给
-            # CreateProcess，Windows 上 `env` 不是可执行文件 → FileNotFoundError。
-            # 以前只在「PATH 里没有 bash」时跳过才没暴露；装上 Git Bash 就红。
-            cmdline = bash.replace("__MASKIT_CLI__", "echo") + " ok"
-            proc = subprocess.run([bash_exe, "-c", cmdline], capture_output=True, text=True, timeout=20)
+            argv_prefix = shlex.split(bash.split("__MASKIT_CLI__")[0])
+            # 片段里的 `env VAR=...` 是 POSIX 语义；Windows 上没有独立 env.exe，
+            # 必须交给探活过的 bash 执行。用 -c + shlex.quote 还原“整段 shell 命令”，
+            # 不能把 `env` 当成 bash 的脚本路径传进去（WSL 会报 cannot execute binary）。
+            script = " ".join(shlex.quote(part) for part in (argv_prefix + ["echo", "ok"]))
+            proc = subprocess.run([bash_exe, "-c", script],
+                                  capture_output=True, text=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("ok", proc.stdout)
             self.assertNotIn("pwned", proc.stdout)

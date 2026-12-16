@@ -3,15 +3,22 @@
   "target_domains": [
     "api.openai.com",
     "api.deepseek.com",
-    "api.anthropic.com"
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com"
   ],
   "domains_disabled": [],
   "api_paths": [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/threads",
+    "/v1/assistants",
     "/chat/completions",
-    "/v1/responses"
+    "/v1/responses",
+    "/v1beta/models",
+    "/v1beta/openai",
+    "/v1/models"
   ],
   "sensitive": {
     "人名": [
@@ -76,7 +83,9 @@
       "paths": [
         "/v1/chat/completions",
         "/v1/completions",
-        "/v1/responses"
+        "/v1/responses",
+        "/v1/threads",
+        "/v1/assistants"
       ],
       "use_proxy": false,
       "extra_headers": {},
@@ -101,7 +110,22 @@
       "port": 18703,
       "target": "https://api.anthropic.com",
       "paths": [
-        "/v1/messages"
+        "/v1/messages",
+        "/v1/messages/count_tokens"
+      ],
+      "use_proxy": false,
+      "extra_headers": {},
+      "takeover": false
+    },
+    {
+      "name": "gemini",
+      "base_path": "/gemini",
+      "port": 18704,
+      "target": "https://generativelanguage.googleapis.com",
+      "paths": [
+        "/v1beta/models",
+        "/v1beta/openai",
+        "/v1/models"
       ],
       "use_proxy": false,
       "extra_headers": {},

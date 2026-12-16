@@ -343,13 +343,9 @@ class BudgetWaitTests(unittest.TestCase):
         self.assertNotIn("global_throttled", ner._SKIP_STATS)
 
     def test_zero_wait_falls_back_to_old_skip_behaviour(self):
-        """`MASKIT_NER_WAIT_MS=0`：退回“立即跳过”的旧行为（可回退开关）。
-
-        速率压到 1 CPU-ms/s 再排空：否则多核机器上桶按 `并发 × 线程 × 750`
-        回血（16 核 = 12000 ms/s，0.5ms 就够一次 8 字推理），`_bucket_take`
-        会直接拿到额度，用例变成「看机器核数决定是否通过」。
-        """
-        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 1.0), \
+        """`MASKIT_NER_WAIT_MS=0`：退回“立即跳过”的旧行为（可回退开关）。"""
+        self._drain_bucket()
+        with mock.patch.object(ner, "_bucket_take", return_value=False), \
              mock.patch.object(ner, "_NER_BUDGET_WAIT_MS", 0), \
              mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
@@ -385,9 +381,8 @@ class BudgetWaitTests(unittest.TestCase):
         否则净效果是：先白等 2 秒、再因槽位窗口只剩 50ms 而 sem_timeout 跳过——
         多花时间、仍不做识别，还占住一个脱敏 worker。
         """
-        # 速率压到 1 CPU-ms/s 再排空：多核机器上桶回血很快（16 核 = 12000 ms/s），
-        # 不在同一个 patch 里排空就等于「看机器核数决定是否通过」。
-        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 1.0), \
+        self._drain_bucket()
+        with mock.patch.object(ner, "_bucket_take", return_value=False), \
              mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
                                lambda: time.monotonic() + 1.0), \

@@ -89,6 +89,7 @@ Beta 适合愿意反馈问题的测试用户，不建议直接替换团队稳定
 docker run -d --name maskit --restart unless-stopped \
   -p 127.0.0.1:5801:5801 -p 127.0.0.1:18701:18701 \
   -p 127.0.0.1:18702:18702 -p 127.0.0.1:18703:18703 \
+  -p 127.0.0.1:18704-18711:18704-18711 \
   -v maskit_data:/data ghcr.io/xiayutian11/maskit:latest
 ```
 浏览器打开 `http://127.0.0.1:5801` 进入管理控制台。
@@ -168,7 +169,7 @@ python engine/panel.py     # 默认端口 5801
 ## 🛠️ 1 分钟极速接入
 
 只需将你工具中的 **API Base URL** 指向 Maskit 对应的本地端口即可！
-> 默认端口映射：OpenAI 协议 `http://127.0.0.1:18701/v1` ｜ DeepSeek 协议 `http://127.0.0.1:18702/v1` ｜ Anthropic 协议 `http://127.0.0.1:18703`
+> 默认端口映射：OpenAI 协议 `http://127.0.0.1:18701/v1` ｜ DeepSeek 协议 `http://127.0.0.1:18702/v1` ｜ Anthropic 协议 `http://127.0.0.1:18703` ｜ Gemini 公开 API `http://127.0.0.1:18704`
 
 ### 1. Cursor
 打开 Cursor → `Settings` → `Models`：
