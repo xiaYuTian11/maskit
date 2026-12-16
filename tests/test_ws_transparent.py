@@ -171,6 +171,155 @@ class WebSocketTransparentTests(unittest.TestCase):
         self.assertNotIn("session_id", flow.metadata)
         self.assertTrue(any(t == "BLOCK" for t, _ in self.events))
 
+    # ── 2026-12-16 审计必修：WS 双向出口复检 / 响应扫描 ────────────────────
+
+    def _leaky_mask(self, raw, sid):
+        """模拟「脱敏漏了一个值」：映射登记了原文，但上行字节里原文还在。"""
+        s = tr._session_get(sid) or {}
+        s.setdefault("fwd", {})[ORIGINAL] = TOKEN
+        s.setdefault("rev", {})[TOKEN] = ORIGINAL
+        s.setdefault("labels", {})[ORIGINAL] = "NAME"
+        return ({
+            "masked": raw,            # 原文原样上行 = 漏遮
+            "changed": False,
+            "new_origs": {ORIGINAL}, "hit_origs": {ORIGINAL},
+            "count": 1, "new_count": 1, "scan_scope": {"roles": {}},
+            "role_texts": {}, "ner_skips": {}, "ner_metrics": {},
+            "before_restored": 0, "before_tokens": 0, "before_unresolved": 0,
+        }, "")
+
+    def _handshake(self, path="/v1/responses"):
+        flow = make_flow(path)
+        flow.response = SimpleNamespace(status_code=101, headers={}, content=b"")
+        self.assertTrue(tr._ws_handle_handshake(
+            flow, "api.openai.com", path, path, "openai", {"client_ip": "127.0.0.1"}))
+        tr.websocket_start(flow)
+        tr._egress_flagged_reset()
+        return flow
+
+    def test_client_egress_verify_notes_leak_without_blocking(self):
+        flow = self._handshake()
+        create = FakeMessage({"type": "response.create", "model": "gpt-5",
+                              "input": ORIGINAL})
+        flow.websocket.messages.append(create)
+        with mock.patch.object(tr, "_ws_mask_payload", side_effect=self._leaky_mask):
+            asyncio.run(tr.websocket_message(flow))
+        notes = [kw for t, kw in self.events if t == "EGRESS_NOTE"]
+        self.assertTrue(notes, "WS 出口复检命中必须留痕（默认只记录）")
+        self.assertEqual(notes[-1]["reason"], "egress_verify")
+        self.assertEqual(notes[-1]["decision"], "flagged")
+        self.assertFalse(create.dropped, "默认不阻断：帧照常上行")
+        self.assertFalse(tr._WS_CONNS[flow.id].blocked)
+
+    def test_client_egress_verify_blocks_when_enabled(self):
+        flow = self._handshake()
+        create = FakeMessage({"type": "response.create", "model": "gpt-5",
+                              "input": ORIGINAL})
+        flow.websocket.messages.append(create)
+        with mock.patch.object(tr, "_ws_mask_payload", side_effect=self._leaky_mask), \
+             mock.patch.object(tr, "_MASK_EGRESS_BLOCK", True):
+            asyncio.run(tr.websocket_message(flow))
+        self.assertTrue(create.dropped, "真拦必须丢帧")
+        self.assertTrue(tr._WS_CONNS[flow.id].blocked)
+        blocks = [kw for t, kw in self.events if t == "BLOCK"]
+        self.assertEqual(len(blocks), 1, "同一帧只记一条 BLOCK（带 leaked 明细那条）")
+        self.assertEqual(blocks[0]["decision"], "blocked")
+        self.assertTrue(blocks[0].get("leaked"))
+
+    def test_server_frames_are_scanned_for_leaked_pii(self):
+        flow = self._handshake()
+        frame = FakeMessage({"type": "response.output_text.delta", "output_index": 0,
+                             "delta": "hello"}, from_client=False)
+        flow.websocket.messages.append(frame)
+        with mock.patch.object(tr, "_scan_response") as scan:
+            asyncio.run(tr.websocket_message(flow))
+        self.assertTrue(scan.called, "服务端帧必须过响应侧扫描")
+        self.assertIn("hello", scan.call_args.kwargs.get("streamed_text") or "")
+
+    def test_terminal_event_scans_text_split_across_frames(self):
+        """流式里手机号被切成两帧是常态：只扫单帧等于永远扫不到。"""
+        flow = self._handshake()
+        for delta in ("call 13800", "138000"):
+            frame = FakeMessage({"type": "response.output_text.delta",
+                                 "output_index": 0, "delta": delta}, from_client=False)
+            flow.websocket.messages.append(frame)
+            asyncio.run(tr.websocket_message(flow))
+        done = FakeMessage({"type": "response.completed",
+                            "response": {"id": "resp_1", "status": "completed"}},
+                           from_client=False)
+        flow.websocket.messages.append(done)
+        with mock.patch.object(tr, "_scan_response") as scan:
+            asyncio.run(tr.websocket_message(flow))
+        texts = [c.kwargs.get("streamed_text") or "" for c in scan.call_args_list]
+        self.assertTrue(any("13800138000" in t for t in texts),
+                        "终止事件必须扫累积文本（跨帧拼出来的值）：%r" % texts)
+
+    # ── 建议项：服务端坏帧不再永久断连 ────────────────────────────────────
+
+    def test_bad_server_frame_drops_frame_but_keeps_connection(self):
+        flow = self._handshake()
+        bad = FakeMessage(b"\x00\x01\x02", from_client=False, is_text=False)
+        flow.websocket.messages.append(bad)
+        asyncio.run(tr.websocket_message(flow))
+        conn = tr._WS_CONNS[flow.id]
+        self.assertTrue(bad.dropped)
+        self.assertFalse(conn.blocked, "服务端坏帧没有明文出网风险，不该整条连接报废")
+        self.assertEqual(conn.dropped_server, 1)
+        blocks = [kw for t, kw in self.events if t == "BLOCK"]
+        self.assertEqual(blocks[-1]["ws_scope"], "frame")
+
+        good = FakeMessage({"type": "response.output_text.delta", "output_index": 0,
+                            "delta": "still alive"}, from_client=False)
+        flow.websocket.messages.append(good)
+        asyncio.run(tr.websocket_message(flow))
+        self.assertFalse(good.dropped, "连接必须仍可用")
+
+        done = FakeMessage({"type": "response.completed",
+                            "response": {"id": "resp_1", "status": "completed"}},
+                           from_client=False)
+        flow.websocket.messages.append(done)
+        asyncio.run(tr.websocket_message(flow))
+        restore = [kw for t, kw in self.events if t == "RESTORE"][-1]
+        self.assertEqual(restore["ws_dropped_frames"], 1)
+
+    # ── 建议项：脱敏超时必须通知 worker 停手 ──────────────────────────────
+
+    def test_mask_timeout_cancels_worker_and_releases_slot(self):
+        import concurrent.futures as cf
+        captured = {}
+        pending = cf.Future()          # 永不完成
+
+        class _FakePool:
+            def submit(self, fn, *args):
+                captured["cancel"] = args[3]
+                return pending
+
+        with mock.patch.object(tr, "_MASK_POOL", _FakePool()), \
+             mock.patch.object(tr, "_ENGINE_DEADLINE_S", 0.05), \
+             mock.patch.object(tr, "_mask_admit", return_value=True), \
+             mock.patch.object(tr, "_mask_abandon") as abandon:
+            result, err = asyncio.run(tr._ws_mask_payload(
+                b'{"type":"response.create"}', "sid-timeout"))
+        self.assertIsNone(result)
+        self.assertEqual(err, "ws_mask_timeout")
+        self.assertTrue(captured["cancel"].is_set(),
+                        "超时必须置位 cancel_event，否则 worker 继续跑完并写会话")
+        self.assertTrue(abandon.called, "排队中撤销必须归还准入名额")
+
+    # ── 建议项：端点判定收紧 ──────────────────────────────────────────────
+
+    def test_ws_mode_for_path_only_accepts_responses_endpoints(self):
+        self.assertEqual(tr._ws_mode_for_path("/v1/responses"), "responses")
+        self.assertEqual(tr._ws_mode_for_path("/responses"), "responses")
+        self.assertEqual(tr._ws_mode_for_path("/openai/v1/responses"), "responses")
+        self.assertEqual(tr._ws_mode_for_path("/v1/responses?x=1"), "responses")
+        # 收紧：任意 `/x/responses` 自建端点不再被当成 Responses 协议。
+        self.assertEqual(tr._ws_mode_for_path("/foo/responses"), "")
+        self.assertEqual(tr._ws_mode_for_path("/v1/realtime"), "")
+        self.assertEqual(tr._ws_mode_for_path(""), "")
+        with mock.patch.object(tr, "_WS_EXTRA_PATHS", ("/foo/responses",)):
+            self.assertEqual(tr._ws_mode_for_path("/foo/responses"), "responses")
+
 
 if __name__ == "__main__":
     unittest.main()

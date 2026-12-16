@@ -475,6 +475,24 @@ async function isBlockOnDown() {
 }
 
 /**
+ * 「要不要阻断」的**快速**判定：只读缓存/回读，**不等**一次新 ping。
+ *
+ * 为什么超时路径必须用它：`safeCall` 走到超时分支时已经花掉了整个引擎预算
+ * （文本 15s），而页桥只多留了 3s 余量（bridge-main.js 的 `SW_MARGIN_MS`）。
+ * 此时再 `await refreshPing()`（最多 5s）会让 SW 的应答**晚于页面超时** ——
+ * 页面按「没换成」处理，SW 这边的结果没人接，正是 @guard G711 要避免的形态。
+ * 阻断与否在该路径上由页面侧的 `engine_state` 探针兜底（它自己会再探一次），
+ * 所以这里用缓存值即可；过期就后台刷新，不阻塞本次应答。
+ */
+async function isBlockOnDownFast() {
+  await restoreBlockWhenDownOnce();
+  if (Date.now() - cache.at > PING_TTL_MS) {
+    refreshPing().catch(() => {});
+  }
+  return cache.blockWhenDown === true;
+}
+
+/**
  * 图片/文档 OCR 脱敏能力当前是否开（缓存 60s）。
  *
  * 未知时回落 **false**：关着时把整张图的 base64 发给引擎、再拿回一份“未处理”，
@@ -610,8 +628,11 @@ async function safeCall(path, body, timeoutMs = CALL_TIMEOUT_MS) {
     // 只有连接类错误（ECONNREFUSED / DNS 失败 / 端口没人监听）才进窗口——那才是「引擎不在」。
     const aborted = !!(e && (e.name === 'AbortError' || /abort/i.test(String((e && e.message) || ''))));
     if (aborted) {
+      // 快速判定：这里已经用满引擎预算，不能再等一次 ping（见 isBlockOnDownFast）。
+      // 「引擎活着只是这次慢」由页面侧 `engine_state` 探针升级成 fail-closed，
+      // 这里只需要如实把 `engine_timeout` 交回去。
       await setStatus('passthrough', 'engine_timeout');
-      return { ok: false, blocking: await isBlockOnDown(), passthrough: true, error: 'engine_timeout' };
+      return { ok: false, blocking: await isBlockOnDownFast(), passthrough: true, error: 'engine_timeout' };
     }
     // 连接拒绝 / DNS：全属 (B) 默认桶 → 进 60s 直通期
     downUntil = Date.now() + DOWN_WINDOW_MS;
@@ -861,6 +882,86 @@ async function handlePing() {
   }
 }
 
+/**
+ * 引擎可达性**三态**探针（只读：不碰退避窗口、不碰 status、不碰 cache）。
+ *
+ * 打码超时之后，页面侧用它决定「要不要放行明文」：
+ *   alive        → 引擎活着，只是这一次慢 → 必须阻断（fail-closed）
+ *   unreachable  → 连接被拒 / DNS → 引擎真的不在 → 交回 (B) 与 blockWhenDown
+ *   unauthorized → 401/403 → 用户配置错（token / 面板开关）→ 维持既有 (B) + 红标
+ *   unknown      → 探针自己也超时 → **无法证明引擎不在** → 按 fail-closed 阻断
+ *
+ * 为什么不能复用 `refreshPing()`：它把「连不上」和「超时」都压成 `alive:false`，
+ * 而这两者对「放不放行明文」的答案正好相反 —— 本机引擎关掉是**立刻**连接被拒，
+ * 探针超时说明有东西在监听却不应答，那不是「引擎不在」的证据。
+ */
+const ENGINE_STATE_TIMEOUT_MS = 5000;
+async function handleEngineState() {
+  let r;
+  try {
+    r = await callPanel('/api/ext/ping', null, 'GET', ENGINE_STATE_TIMEOUT_MS);
+  } catch (e) {
+    const aborted = !!(e && (e.name === 'AbortError' || /abort/i.test(String((e && e.message) || ''))));
+    return { ok: true, state: aborted ? 'unknown' : 'unreachable' };
+  }
+  if (r.http >= 200 && r.http < 300 && r.data && r.data.ok) return { ok: true, state: 'alive' };
+  if (r.http === 401 || r.http === 403) return { ok: true, state: 'unauthorized' };
+  return { ok: true, state: 'unknown' };
+}
+
+/**
+ * 页面侧上报「这次打码没成功」（只收元数据，**绝不收正文**）。
+ *
+ * 为什么需要：扩展链路是明文直通的，打码失败时此前既不阻断也不留痕 —— 用户以为
+ * 内容被保护了。现在每次失败（阻断或直通）都往引擎写一条事件，事件页可筛可查，
+ * 「偶发漏明文」终于有据可查（e2e 那次 134s 的失败原本什么痕迹都没留下）。
+ *
+ * `reason` 白名单在 SW 侧强制：payload 来自页面上下文（不可信），不在白名单的一律
+ * 归到 `unknown`，避免页面往事件库里注入任意字符串。
+ *
+ * 走 `callPanel` 而不是 `safeCall`：`safeCall` 成功时会把状态刷成 `ok`（绿标），
+ * 而此刻我们刚因为打码失败阻断了一次请求 —— 绿标 + 漏脱敏是最糟的组合。
+ * 洪水由这里的 10s 去重 + 引擎侧去重两道闸门挡住。
+ */
+const MASK_ANOMALY_REASONS = new Set([
+  'engine_timeout', 'engine_unreachable', 'engine_unauthorized', 'engine_down_window',
+  'http_error', 'unknown',
+]);
+const maskAnomalySeen = new Map();
+const MASK_ANOMALY_DEDUP_MS = 10000;
+async function handleMaskAnomaly(payload, tabId, host) {
+  const cfg = await getConfig();
+  if (cfg.enabled === false) return { ok: false };
+  if (!siteCovers(host, cfg.enabledSites)) return { ok: false };
+  const raw = String((payload && payload.reason) || '');
+  const reason = MASK_ANOMALY_REASONS.has(raw) ? raw : 'unknown';
+  const blocked = (payload && payload.decision) === 'blocked';
+  const action = String((payload && payload.action) || 'mask').slice(0, 24);
+  const key = `${host}|${action}|${reason}|${blocked ? 1 : 0}`;
+  const now = Date.now();
+  if (now - (maskAnomalySeen.get(key) || 0) < MASK_ANOMALY_DEDUP_MS) {
+    return { ok: true, deduped: true };
+  }
+  maskAnomalySeen.set(key, now);
+  if (maskAnomalySeen.size > 200) {
+    for (const [k, ts] of maskAnomalySeen) {
+      if (now - ts > 60000) maskAnomalySeen.delete(k);
+    }
+    if (maskAnomalySeen.size > 200) {
+      const oldest = [...maskAnomalySeen.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [k] of oldest.slice(0, maskAnomalySeen.size - 200)) maskAnomalySeen.delete(k);
+    }
+  }
+  await pushRecent({
+    host, path: `${action}:${reason}`, action: 'skip', count: 0,
+    status: blocked ? `blocked:${reason}` : `passthrough:${reason}`,
+  });
+  // fire-and-forget：留痕失败绝不能影响主链路。
+  callPanel('/api/ext/warn', { host, path: action, reason, blocked }, 'POST', 5000)
+    .catch(() => {});
+  return { ok: true };
+}
+
 /** popup / options 需要的汇总（只读元数据，绝不含正文）。 */
 async function handleAdmin(op) {
   if (op === 'snapshot') {
@@ -973,6 +1074,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'warn') {
     // 可观测性通道：只上报元数据，失败也不影响请求链路。
     handleWarn(msg.payload, tabId, host).then(sendResponse).catch((e) => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg.action === 'engine_state') {
+    // 打码超时后的**三态**可达性探针（只读）。异常一律回落 `unknown`：
+    // 「无法证明引擎不在」必须按 fail-closed 处理，绝不能回落成可放行的形态。
+    handleEngineState().then(sendResponse).catch(() => sendResponse({ ok: true, state: 'unknown' }));
+    return true;
+  }
+  if (msg.action === 'mask_anomaly') {
+    // 页面侧上报「这次打码没成功」（元数据），失败不影响请求链路。
+    handleMaskAnomaly(msg.payload, tabId, host).then(sendResponse).catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (msg.action === 'restore') {

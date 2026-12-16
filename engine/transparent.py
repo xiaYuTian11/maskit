@@ -5198,15 +5198,30 @@ _WS_MAX_TURNS = max(1, min(1024, _env_int("MASKIT_WS_MAX_TURNS", 256)))
 # _restore_sse_data 的 final_prefixes=None 表示“全部通道收尾”；空元组不会匹配
 # 任何通道。WS 里统一传一个永不匹配的前缀，语义更明确，也避免以后误改成 None。
 _WS_NO_FINAL_PREFIXES = ("\x00maskit-ws-no-final",)
+# 服务端方向坏帧「丢帧 + 注入 error + 记事件」的次数上限。超过后只丢帧不再注入：
+# 上游把整条流换成二进制时每帧都注入 error，会在客户端堆出几十条错误事件。
+_WS_MAX_DROP_EVENTS = max(1, min(32, _env_int("MASKIT_WS_MAX_DROP_EVENTS", 3)))
+# 额外的 WS 端点后缀（逗号分隔）。`_ws_mode_for_path` 收紧后只认 `/v1/responses`
+# 与裸 `/responses`；自建中转若用别的形态（如 `/openai/responses`）在这里补。
+_WS_EXTRA_PATHS = tuple(
+    p.strip().rstrip("/") for p in (os.environ.get("MASKIT_WS_EXTRA_PATHS", "") or "").split(",")
+    if p.strip()
+)
 
 # GET 轮询（Responses background / Assistants / Batch / Files）资源 ID → 会话。
 # 只登记“可能被再次 GET”的资源，且只保存 ID 与 sid；不保存正文。
-_POLL_SESSIONS: "collections.OrderedDict[str, tuple[str, float]]" = collections.OrderedDict()
+# 第三元是**来源指纹**（见 `_poll_client_fp`）：命中资源 ID 还不算，必须是同一个
+# 来源（IP + 上游凭据 + UA）才允许把占位符还原成明文。
+_POLL_SESSIONS: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
 _POLL_LOCK = threading.RLock()
 _POLL_MAX = max(32, min(4096, _env_int("MASKIT_POLL_MAX", 512)))
 _POLL_TTL = max(60, _env_int("MASKIT_POLL_TTL_S", 24 * 3600))
 _POLL_PATH_PREFIXES = ("/v1/responses", "/v1/batches", "/v1/files",
                        "/v1/threads", "/v1/vector_stores")
+# 轮询映射的来源校验开关：`strict`（默认，来源不一致就不还原）或 `loose`（旧行为，
+# 只按资源 ID 命中即还原）。loose 会让同机共用同一个上游 key 的另一个应用拿到别人
+# 会话的明文，只在确认「这台机器上只有一个应用用这把 key」时才设。
+_POLL_BIND = (os.environ.get("MASKIT_POLL_BIND", "strict") or "strict").strip().lower()
 # LLM 请求体特征键（判断一个 POST 是否值得走脱敏管线）。
 # 前 6 个是 OpenAI/Anthropic/Gemini/Responses/Ollama 的标准键；后面几个来自实测漏检：
 # Cohere v1 chat 用 message（单数）、Bedrock Titan 用 inputText、讯飞星火用 payload、
@@ -11736,10 +11751,22 @@ def _is_http2_websocket(flow) -> bool:
 
 
 def _ws_mode_for_path(path: str) -> str:
-    """只认 Responses 的 WS 端点；Realtime/Live 等音视频协议不冒充支持。"""
+    """只认 Responses 的 WS 端点；Realtime/Live 等音视频协议不冒充支持。
+
+    2026-12-16 收紧：原先 `endswith("/responses")` 把任意 `/x/responses` 自建端点
+    也当成 Responses 协议，帧会被按 Responses 解析——不是这个协议时表现为「整条
+    连接被误判/误改」，而不是干净地在握手阶段拒绝。现在只认 `/v1/responses`
+    （各家官方与中转的常见形态）与裸 `/responses`；其它形态走 `MASKIT_WS_EXTRA_PATHS`
+    显式放行，其余一律进「不支持协议」分支（FAIL_CLOSED 下握手 403）。
+    """
     clean = (path or "").split("?", 1)[0].rstrip("/")
-    if clean.endswith("/v1/responses") or clean.endswith("/responses"):
+    if not clean:
+        return ""
+    if clean.endswith("/v1/responses") or clean == "/responses":
         return "responses"
+    for extra in _WS_EXTRA_PATHS:
+        if clean == extra or clean.endswith(extra):
+            return "responses"
     return ""
 
 
@@ -11957,6 +11984,15 @@ def _ws_mask_worker(raw: bytes, sid: str, deadline, cancel_event):
         _mask_release(len(raw))
 
 
+def _swallow_future_exception(fut):
+    """取走已完成 Future 的异常，避免 asyncio 打印「exception was never retrieved」。"""
+    try:
+        if not fut.cancelled():
+            fut.exception()
+    except Exception:
+        pass
+
+
 async def _ws_mask_payload(raw: bytes, sid: str):
     """异步等待一帧脱敏；返回 (结果, 错误码)。"""
     if len(raw) > _MAX_REQUEST_BODY:
@@ -11964,8 +12000,9 @@ async def _ws_mask_payload(raw: bytes, sid: str):
     if not _mask_admit(len(raw)):
         return None, "ws_mask_busy"
     deadline = time.monotonic() + _ENGINE_DEADLINE_S
+    cancel = threading.Event()
     try:
-        fut = _MASK_POOL.submit(_ws_mask_worker, raw, sid, deadline, None)
+        fut = _MASK_POOL.submit(_ws_mask_worker, raw, sid, deadline, cancel)
     except Exception:
         _mask_abandon(len(raw))
         return None, "ws_mask_submit_failed"
@@ -11973,9 +12010,29 @@ async def _ws_mask_payload(raw: bytes, sid: str):
         result = await _await_with_deadline(asyncio.wrap_future(fut), _ENGINE_DEADLINE_S)
         return result, ""
     except asyncio.TimeoutError:
-        # 不取消 worker：它自己会 finally 归还名额；这里只拒绝把未完成结果上行。
+        # 超时后必须**通知 worker 停手**（2026-12-16）：`_await_with_deadline` 内部是
+        # `asyncio.shield`，超时只放弃等待、**不取消**底层任务 —— worker 会继续把
+        # 这一帧脱敏完并把映射写进会话，而这一帧已经被丢弃、永远不会上行。后果是
+        # 白占 GIL 与线程名额（把同池其它帧一起拖慢），且会话里多出一批「从未出网」
+        # 的映射。置位 cancel_event 后 `_check_mask_work` 会在下一个检查点抛错，
+        # worker 走 finally 归还名额。
+        cancel.set()
+        try:
+            # 还在排队（没开跑）就直接撤掉：撤掉后 worker 的 finally 不会执行，
+            # 必须自己归还准入名额（见 `_mask_abandon` 的注释）。
+            if fut.cancel():
+                _mask_abandon(len(raw))
+            else:
+                fut.add_done_callback(_swallow_future_exception)
+        except Exception:
+            pass
         return None, "ws_mask_timeout"
     except Exception:
+        cancel.set()
+        try:
+            fut.add_done_callback(_swallow_future_exception)
+        except Exception:
+            pass
         return None, "ws_mask_failed"
 
 
@@ -11995,8 +12052,12 @@ def _ws_inject_error(flow, conn, reason: str, code: str = "shield_ws_blocked"):
         _log("[ws] inject error failed: %s: %s" % (type(exc).__name__, exc))
 
 
-def _ws_block_frame(flow, conn, message, reason: str):
-    """丢帧 + 注入一次结构化 error，并让连接进入 blocked（后续帧全部丢弃）。"""
+def _ws_block_frame(flow, conn, message, reason: str, emit=True):
+    """丢帧 + 注入一次结构化 error，并让连接进入 blocked（后续帧全部丢弃）。
+
+    `emit=False` 用于调用方已经自己记过事件（如出口复检命中真拦时带 leaked 明细），
+    避免同一帧产生两条 BLOCK。
+    """
     if message is not None:
         try:
             message.drop()
@@ -12005,12 +12066,43 @@ def _ws_block_frame(flow, conn, message, reason: str):
     if conn is not None and not conn.blocked:
         conn.blocked = True
         _ws_inject_error(flow, conn, reason)
-    _emit("BLOCK", host=(conn.host if conn else _upstream_host_of(flow)),
-          method="WS", path=((conn.path if conn else flow.request.path) or "").split("?")[0],
-          sid=(conn.conn_sid if conn else flow.metadata.get("session_id")),
-          reason=reason, block_source="engine",
-          upstream=(conn.upstream if conn else flow.metadata.get("shield_upstream") or ""),
-          **((conn.source if conn else {}) or {}))
+    if emit:
+        _emit("BLOCK", host=(conn.host if conn else _upstream_host_of(flow)),
+              method="WS", path=((conn.path if conn else flow.request.path) or "").split("?")[0],
+              sid=(conn.conn_sid if conn else flow.metadata.get("session_id")),
+              reason=reason, block_source="engine",
+              upstream=(conn.upstream if conn else flow.metadata.get("shield_upstream") or ""),
+              **((conn.source if conn else {}) or {}))
+
+
+def _ws_drop_server_frame(flow, conn, message, reason: str):
+    """服务端方向坏帧：只丢这一帧，**不把连接置为 blocked**。
+
+    为什么与客户端方向不同（2026-12-16 定案）：客户端帧解析失败意味着「有一帧
+    未脱敏的明文可能上行」，必须整条连接 fail-closed；而服务端帧解析失败的代价
+    只是「这一帧没被还原」——占位符漏给客户端，**没有明文出网风险**。原先一律
+    走 `_ws_block_frame`，代价是长会话从此每帧都被丢（实测等价于整条 Codex
+    会话报废），而安全性收益是零。
+
+    只在头几条注入 error / 记事件：上游把整条流换成二进制时每帧都注入，会在
+    客户端堆出几十条错误事件。丢弃总数仍进 RESTORE 的 `ws_dropped_frames`。
+    """
+    if message is not None:
+        try:
+            message.drop()
+        except Exception:
+            pass
+    if conn is None:
+        return
+    conn.dropped_server = int(getattr(conn, "dropped_server", 0) or 0) + 1
+    if conn.dropped_server > _WS_MAX_DROP_EVENTS:
+        return
+    _ws_inject_error(flow, conn, reason)
+    _emit("BLOCK", host=conn.host, method="WS",
+          path=(conn.path or "").split("?")[0], sid=conn.conn_sid,
+          reason=reason, block_source="engine", ws_scope="frame",
+          ws_dropped_frames=conn.dropped_server,
+          upstream=conn.upstream, **((conn.source or {}) or {}))
 
 
 def _ws_clear_channels(sid: str) -> int:
@@ -12040,6 +12132,7 @@ def _ws_emit_restore(flow, conn, turn):
           upstream=conn.upstream, model=turn.model, dialog=dialog,
           stream_mode="ws", ws_turn=turn.index, ws_status=turn.status,
           dropped_fragments=int(s.get("ws_dropped_fragments", 0) or 0),
+          ws_dropped_frames=int(getattr(conn, "dropped_server", 0) or 0),
           mask_ms=round((time.time() - turn.started_at) * 1000, 1),
           **({"usage": turn.usage} if turn.usage else {}),
           **(conn.source or {}))
@@ -12105,6 +12198,48 @@ async def _ws_on_client_message(flow, conn, message):
         _ws_clear_channels(conn.conn_sid)
         _ws_block_frame(flow, conn, message, error or "ws_mask_failed")
         return
+    # ── 出口前复检（2026-12-16 补齐，与 HTTP 链路同口径）──────────────────
+    # HTTP 侧在 `_request_impl` 里有「脱敏后回头再扫一遍」的最后一道网，WS 侧原先
+    # **完全没有**：规则漏了 / 覆盖项算错了的值会在长连接上逐帧出网，而长连接正是
+    # 逐帧发送、没有整包二次确认的形态。
+    # 处置口径与 HTTP 完全一致：默认只记 EGRESS_NOTE（`decision=flagged`），
+    # `MASKIT_EGRESS_BLOCK=1` 才真拦 —— WS 没有 503 可回，真拦 = 丢这一帧 + 注入
+    # 结构化 error + 连接进入 blocked。
+    _masked_text = result["masked"].decode("utf-8", errors="replace")
+    _sess_egress = _session_get(conn.conn_sid) or {}
+    _needles = _mask_egress_needles(
+        _sess_egress.get("fwd") or {}, _sess_egress.get("labels") or {},
+        result.get("new_origs") or set(),
+    )
+    if _needles:
+        try:
+            _leaked = _mask_egress_verify(_masked_text, _needles, conn.conn_sid)
+        except Exception:
+            _leaked = False
+        if _leaked:
+            _blocking = bool(_MASK_EGRESS_BLOCK)
+            _leaked_items = _leaked_values(_masked_text, _needles,
+                                           _sess_egress.get("labels") or {})
+            _new, _suppressed = _egress_flagged_dedup(conn.host, _leaked_items) \
+                if not _blocking else (True, 0)
+            if _new:
+                _emit("BLOCK" if _blocking else "EGRESS_NOTE",
+                      host=conn.host, method="WS",
+                      path=(conn.path or "").split("?")[0], sid=conn.conn_sid,
+                      reason="egress_verify", block_source="egress",
+                      bytes=len(_masked_text),
+                      decision="blocked" if _blocking else "flagged",
+                      leaked=_leaked_items,
+                      **(({"suppressed": _suppressed}) if _suppressed else {}),
+                      msg=("脱敏后仍能匹配到本次登记的原文，该帧已丢弃（未上行）"
+                           if _blocking else
+                           "脱敏后仍能匹配到本次登记的原文（仅记录，帧照常上行）"),
+                      upstream=conn.upstream, **((conn.source or {}) or {}))
+            if _blocking:
+                _ws_clear_channels(conn.conn_sid)
+                # 事件已在上方带 leaked 明细记过，这里不再重复发一条 BLOCK。
+                _ws_block_frame(flow, conn, message, "egress_verify", emit=False)
+                return
     message.content = result["masked"]
     s = _session_get(conn.conn_sid) or {}
     if turn is not None:
@@ -12138,11 +12273,13 @@ def _ws_on_server_message(flow, conn, message):
         message.drop()
         return
     if len(raw) > _MAX_REQUEST_BODY:
-        _ws_block_frame(flow, conn, message, "ws_frame_too_large")
+        _ws_drop_server_frame(flow, conn, message, "ws_frame_too_large")
         return
     kind, payload, err = _wsproto.classify_server_frame(raw, getattr(message, "is_text", True))
     if kind in (_wsproto.SERVER_BINARY, _wsproto.SERVER_INVALID):
-        _ws_block_frame(flow, conn, message, "ws_bad_server_frame")
+        # 服务端方向没有明文出网风险（丢一帧 = 这一帧没还原，占位符漏给客户端），
+        # 所以只丢帧、不断连接 —— 见 `_ws_drop_server_frame` 的注释。
+        _ws_drop_server_frame(flow, conn, message, "ws_bad_server_frame")
         return
     if payload is None:
         return
@@ -12200,6 +12337,28 @@ def _ws_on_server_message(flow, conn, message):
             _ws_block_frame(flow, conn, message, "ws_reserialize_failed")
             return
 
+    # ── 响应侧扫描（2026-12-16 补齐，与 HTTP 链路同口径）──────────────────
+    # `_scan_response` 抓的是「还原后的内容里出现本会话没脱敏过的敏感值」——模型
+    # 自己吐出来的 / 训练数据泄漏。WS 侧原先**完全没有这一层**：长连接上模型每帧
+    # 吐一个手机号，日志里一条告警都没有。
+    # · 逐帧扫一遍：覆盖「值完整落在这一帧里」的情形，连接中途断掉（没有终止
+    #   事件）也能留下证据；
+    # · 终止事件再扫一次**还原后的 delta 拼接文本**（`turn.text()`）：流式里手机号
+    #   被切成两帧是常态，而逐帧 JSON 之间隔着帧壳，拼接后才连得起来。
+    #   （HTTP 流式侧累积的是带 `data:` 帧壳的原文，跨事件拆开的值同样扫不到；
+    #   WS 这里用还原后的 delta 拼接，是能拿到的更准口径。）
+    # 只读不改帧、异常静默（见 `_scan_response` 自身约定）；重复值由
+    # `_scan_warn_dedup` 降频，不会刷屏。
+    try:
+        _scan_frame_text = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                            if changed else raw.decode("utf-8", errors="replace"))
+    except Exception:
+        _scan_frame_text = ""
+    if _scan_frame_text:
+        _scan_response(flow, conn.conn_sid, conn.host, "WS",
+                       (conn.path or "").split("?")[0],
+                       dict((conn.source or {}) or {}), streamed_text=_scan_frame_text)
+
     if turn is not None and etype == "response.output_text.delta":
         delta = payload.get("delta")
         if isinstance(delta, str):
@@ -12214,6 +12373,11 @@ def _ws_on_server_message(flow, conn, message):
                   "response.incomplete": "incomplete"}.get(etype, etype)
         usage = _wsproto._usage_of(payload)
         if turn is not None:
+            _turn_text = turn.text()
+            if _turn_text:
+                _scan_response(flow, conn.conn_sid, conn.host, "WS",
+                               (conn.path or "").split("?")[0],
+                               dict((conn.source or {}) or {}), streamed_text=_turn_text)
             conn.finish_turn(status, usage)
             _ws_emit_restore(flow, conn, turn)
         _ws_clear_channels(conn.conn_sid)
@@ -12314,7 +12478,71 @@ def _poll_ids_of(body) -> set[str]:
     return ids
 
 
-def _register_poll_ids(body, sid: str, path: str) -> None:
+def _poll_client_fp(flow) -> str:
+    """轮询映射的「来源指纹」。
+
+    为什么需要（2026-12-16 审计必修）：`_POLL_SESSIONS` 原先**只按资源 ID** 找会话，
+    命中就把占位符还原成明文。同一台机器上共用同一把上游 key 的另一个应用只要
+    GET 到这个资源 ID（共享账号下列表接口、抄到 ID、日志泄漏都够），就能拿回别人
+    会话里的明文 —— 而它自己的请求根本没过脱敏。
+
+    指纹 = sha256(客户端 IP ‖ 上游凭据 ‖ User-Agent) 前 24 位十六进制。三者取自
+    连接与请求头，任一不同即判为不同来源，**不还原**（fail-safe：客户端拿到占位符
+    而不是别人的明文）。本机场景下 IP 与凭据往往相同，UA 是唯一能区分「另一个应用」
+    的维度，所以必须带上。
+    """
+    try:
+        ip = ""
+        cc = getattr(flow, "client_conn", None)
+        if cc is not None:
+            ip = str(getattr(cc, "ipaddress", "") or getattr(cc, "peername", "") or "")
+        headers = getattr(getattr(flow, "request", None), "headers", None) or {}
+
+        def _h(name):
+            try:
+                return (headers.get(name, "") or "").strip()
+            except Exception:
+                return ""
+
+        auth = _h("authorization") or _h("x-api-key") or _h("api-key")
+        ua = _h("user-agent")
+        raw = "\x00".join((ip, auth, ua))
+        if not raw.strip("\x00"):
+            return ""
+        return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:24]
+    except Exception:
+        return ""
+
+
+_POLL_DENY_SEEN: dict = {}
+_POLL_DENY_WINDOW_S = 10.0
+
+
+def _poll_fp_ok(reg_fp: str, client_fp: str, rid: str, path: str, host: str = "") -> bool:
+    """资源 ID 命中之后还要过来源校验。
+
+    任一侧指纹为空（拿不到来源）都按**不一致**处理：无法证明是同一个来源时，
+    还原明文就是不可接受的猜测。`MASKIT_POLL_BIND=loose` 退回旧行为。
+    """
+    if _POLL_BIND == "loose":
+        return True
+    if reg_fp and client_fp and reg_fp == client_fp:
+        return True
+    # 轮询循环可能每秒打一次，不去重会把日志刷满；同一资源 10s 内只记一条。
+    now = time.time()
+    key = (rid, (path or "").split("?", 1)[0])
+    if now - _POLL_DENY_SEEN.get(key, 0) >= _POLL_DENY_WINDOW_S:
+        _POLL_DENY_SEEN[key] = now
+        if len(_POLL_DENY_SEEN) > 512:
+            for k in [k for k, ts in _POLL_DENY_SEEN.items()
+                      if now - ts > _POLL_DENY_WINDOW_S * 6]:
+                _POLL_DENY_SEEN.pop(k, None)
+        _emit_skip(host=host, method="GET", path=path,
+                   reason="poll_principal_mismatch", force=True)
+    return False
+
+
+def _register_poll_ids(body, sid: str, path: str, client_fp: str = "") -> None:
     if not sid or not _is_pollable_path(path):
         return
     ids = _poll_ids_of(body)
@@ -12335,7 +12563,7 @@ def _register_poll_ids(body, sid: str, path: str) -> None:
         return
     with _POLL_LOCK:
         for rid in ids:
-            _POLL_SESSIONS[rid] = (sid, now)
+            _POLL_SESSIONS[rid] = (sid, now, client_fp or "")
             if hasattr(_POLL_SESSIONS, "move_to_end"):
                 _POLL_SESSIONS.move_to_end(rid)
         while len(_POLL_SESSIONS) > _POLL_MAX:
@@ -12353,7 +12581,7 @@ def _register_poll_ids(body, sid: str, path: str) -> None:
         s.setdefault("poll_created", now)
 
 
-def _poll_sid_for_path(path: str):
+def _poll_sid_for_path(path: str, client_fp: str = "", host: str = ""):
     if not _is_pollable_path(path):
         return None
     clean = (path or "").split("?", 1)[0].rstrip("/")
@@ -12369,13 +12597,17 @@ def _poll_sid_for_path(path: str):
             hit = _POLL_SESSIONS.get(rid)
             if not hit:
                 continue
-            sid, ts = hit
+            # 兼容旧二元组（单测里手工塞进来的）：第三元缺失按「无来源」处理。
+            sid, ts = hit[0], hit[1]
+            reg_fp = hit[2] if len(hit) > 2 else ""
             if now - ts > _POLL_TTL:
                 _POLL_SESSIONS.pop(rid, None)
                 continue
             s = _session_get(sid)
             if s is None:
                 _POLL_SESSIONS.pop(rid, None)
+                continue
+            if not _poll_fp_ok(reg_fp, client_fp, rid, path, host):
                 continue
             s["poll_live"] = True
             s.setdefault("poll_created", now)
@@ -12388,8 +12620,8 @@ def _poll_sid_for_path(path: str):
 def _poll_cleanup(now=None):
     now = time.time() if now is None else now
     with _POLL_LOCK:
-        expired = [rid for rid, (_sid, ts) in _POLL_SESSIONS.items()
-                   if now - ts > _POLL_TTL]
+        expired = [rid for rid, hit in _POLL_SESSIONS.items()
+                   if now - (hit[1] if len(hit) > 1 else 0) > _POLL_TTL]
         for rid in expired:
             _POLL_SESSIONS.pop(rid, None)
 
@@ -14154,13 +14386,17 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
     raw = flow.response.content or b""
     new_content = None
     err = None
+    # 登记轮询映射要带来源指纹（见 `_poll_client_fp`）：同一台机器上共用同一把
+    # 上游 key 的另一个应用，不能只凭资源 ID 命中就把别人的占位符还原成明文。
+    _poll_fp = _poll_client_fp(flow)
     try:
         if "text/event-stream" in ct:
             if raw.lstrip().startswith((b"{", b"[")):
                 try:
                     new_content = _restore_json_body(
                         raw, sid, host, method, emit_path,
-                        flow.response.headers.get("content-type", "") or "")
+                        flow.response.headers.get("content-type", "") or "",
+                        client_fp=_poll_fp)
                 except Exception:
                     new_content = _restore_sse_body(raw, sid)
             else:
@@ -14170,7 +14406,8 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
         elif "json" in ct:
             new_content = _restore_json_body(
                 raw, sid, host, method, emit_path,
-                flow.response.headers.get("content-type", "") or "")
+                flow.response.headers.get("content-type", "") or "",
+                client_fp=_poll_fp)
     except Exception as e:
         # ⚠️ 这里**不能 return**（0.6.0 修 A-3 重构引入的 fail-open 回归）：
         # 0.5.0 的等价分支只置 ok = False，紧接着的审计与响应扫描**无条件执行**；
@@ -14255,7 +14492,9 @@ async def response(flow: http.HTTPFlow):
         method0 = getattr(flow.request, "method", "") or ""
         if method0 == "GET" and _is_flow_intercepted(
                 flow, _upstream_host_of(flow), flow.request.path):
-            sid = _poll_sid_for_path(flow.request.path)
+            sid = _poll_sid_for_path(flow.request.path,
+                                     client_fp=_poll_client_fp(flow),
+                                     host=_upstream_host_of(flow))
             if sid:
                 flow.metadata["session_id"] = sid
                 flow.metadata["shield_poll_response"] = True
@@ -16498,7 +16737,9 @@ def responseheaders(flow: http.HTTPFlow):
     sid = flow.metadata.get("session_id")
     if not sid and (getattr(flow.request, "method", "") or "") == "GET" \
             and _is_flow_intercepted(flow, _upstream_host_of(flow), flow.request.path):
-        sid = _poll_sid_for_path(flow.request.path)
+        sid = _poll_sid_for_path(flow.request.path,
+                                 client_fp=_poll_client_fp(flow),
+                                 host=_upstream_host_of(flow))
         if sid:
             flow.metadata["session_id"] = sid
             flow.metadata["shield_poll_response"] = True
@@ -16595,10 +16836,11 @@ def _note_stream_degraded(flow, reason):
         pass
 
 
-def _restore_json_body(raw, sid, host, method, path, content_type=""):
+def _restore_json_body(raw, sid, host, method, path, content_type="", client_fp=""):
     """整包 JSON 还原（纯函数，A-3：由 aux 线程调用，返回新字节）。
 
     返回 None 表示"不还原"（体积超限等），调用方保持原文并已留痕。
+    `client_fp` 是登记轮询映射时的来源指纹（见 `_poll_client_fp`）。
     """
     # 体积闸（与请求侧 _MAX_REQUEST_BODY 对齐）：见该常量的注释。超限时**不还原**
     # 但必须留痕——否则用户看到裸占位符会以为是引擎坏了，而事件页毫无线索。
@@ -16611,7 +16853,7 @@ def _restore_json_body(raw, sid, host, method, path, content_type=""):
         )
         return None
     body = json.loads(raw)
-    _register_poll_ids(body, sid, path)
+    _register_poll_ids(body, sid, path, client_fp=client_fp)
     body = _restore_tree(body, sid)
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
@@ -16634,7 +16876,8 @@ def _handle_json(flow, sid):
     out = _restore_json_body(raw, sid, _upstream_host_of(flow),
                              getattr(flow.request, "method", "") or "",
                              flow.metadata.get("shield_orig_path") or flow.request.path,
-                             flow.response.headers.get("content-type", "") or "")
+                             flow.response.headers.get("content-type", "") or "",
+                             client_fp=_poll_client_fp(flow))
     if out is not None:
         flow.response.content = out
 

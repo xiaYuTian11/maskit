@@ -107,20 +107,111 @@
     // @guard G711 下发给 SW 的超时永远比页桥少 SW_MARGIN_MS，保证内层先出结果。
     return bridge.call('mask', { text, timeoutMs: pageMs - SW_MARGIN_MS }, pageMs);
   };
+  // @guard blocking：`maskOnce` 自己不判 blocking，结果一律交给 `callMask` →
+  //   `settleMaskFailure` 统一裁决（引擎 413/503 的 blocking 原样上抛，
+  //   扩展侧自拦的补留痕）。别把判断挪回这里 —— 文本/文件/图片必须同口径。
+
+  // ─── 打码失败后的统一裁决（文本 / 文件 / 图片同口径）─────────────────────
+  //
+  // 【为什么需要】打码是整条链路上**唯一**「失败 = 明文出网」的方向。此前任何
+  // 超时类失败（SW→引擎 15s 超时、页↔SW 桥无应答）都直接落到 (B) 直通，于是
+  // 「引擎活着、只是这一次慢」会变成**静默漏明文**：页面照常成功，用户毫无察觉。
+  // e2e 曾以「出网 body 未打码 + 劈半占位符未还原」偶发失败（首次全量 134s、
+  // 单独重跑 8s 通过），背后就是这条路径 —— 它不是测试不稳，是真漏。
+  //
+  // 【裁决口径】
+  //   · 成功 / 引擎明确阻断（blocking）      → 原样返回
+  //   · 用户的**显式**放行（扩展总开关、站点开关、面板桥开关）→ 维持 (B)，不升级
+  //   · 其它非超时失败（token 失效、HTTP 错误）→ 维持 (B)，只留痕
+  //   · **超时类**失败 → 先问 SW「引擎此刻可达吗」：
+  //       alive / unknown（探针自己也超时）→ **阻断**（fail-closed：宁可页面报错）
+  //       unreachable（连接被拒）→ 引擎真不在 → (B)，由 `ext_block_when_engine_down` 决定
+  //       unauthorized（401/403）→ 用户配置错 → 维持既有 (B) + 红标
+  //       bridge_down（SW 不应答）→ 扩展自身已失效，阻断等于整站瘫痪 → (B)
+  //   · 任何一次失败都**留痕**（mask_anomaly → 引擎事件），不再无声。
+  const DELIBERATE_PASSTHROUGH = new Set(['ext_disabled', 'site_disabled', 'ext_bridge_disabled']);
+  // 上报用的归因码：页面拿不到 HTTP 状态，只能把 SW 回的 error 归到白名单里的几类。
+  // 归不上的（引擎回了没见过的错误体）一律记 `http_error` —— 宁可归因粗一点，
+  // 也不能因为「不在白名单」就不留痕。
+  const ANOMALY_REASON_OF = {
+    engine_timeout: 'engine_timeout',
+    engine_unreachable: 'engine_unreachable',
+    engine_down_window: 'engine_down_window',
+    invalid_token: 'engine_unauthorized',
+  };
+  const anomalyReasonOf = (err) => ANOMALY_REASON_OF[err] || 'http_error';
+  // 扩展侧**自己**拦下的阻断（用户开了 `ext_block_when_engine_down`）：引擎对这次
+  // 请求一无所知，不补一条就等于「拦了但无痕」。引擎明确阻断的（413/503/400）不在
+  // 此列 —— 那些引擎自己已经写过 BLOCK 事件，重复上报只是噪声。
+  const EXT_SIDE_BLOCK_ERRORS = new Set(['engine_timeout', 'engine_down_window', 'engine_unreachable']);
+  const isTimeoutFailure = (r) => !r || String((r && r.error) || '') === 'engine_timeout';
+  // 必须大于 SW 侧探针自己的 5s（background.js 的 ENGINE_STATE_TIMEOUT_MS）。
+  const ENGINE_STATE_TIMEOUT_MS = 8000;
+  const probeEngineState = async () => {
+    const st = await bridge.call('engine_state', null, ENGINE_STATE_TIMEOUT_MS);
+    return st && typeof st.state === 'string' ? st.state : 'bridge_down';
+  };
+  const reportMaskAnomaly = (action, reason, decision) => {
+    try {
+      bridge.notify('mask_anomaly', { action, reason, decision });
+    } catch (e) { /* 留痕失败绝不能影响主链路 */ }
+  };
+  const settleMaskFailure = async (r, action) => {
+    if (r && r.ok) return r;                             // 成功
+    const err = String((r && r.error) || '');
+    if (r && r.blocking) {                               // 已被阻断
+      if (EXT_SIDE_BLOCK_ERRORS.has(err)) {
+        reportMaskAnomaly(action, anomalyReasonOf(err), 'blocked');
+      }
+      return r;
+    }
+    if (DELIBERATE_PASSTHROUGH.has(err)) return r;        // 用户自己关的，不是失败
+    if (!isTimeoutFailure(r)) {                          // 配置性拒绝 / HTTP 错误
+      reportMaskAnomaly(action, anomalyReasonOf(err), 'passthrough');
+      return r;
+    }
+    const state = await probeEngineState();
+    if (state === 'alive' || state === 'unknown') {
+      // 引擎可达（或无法证明它不在）却没在预算内返回：这是「我们慢了」，不是
+      // 「引擎不在」，没有任何理由放行明文。
+      reportMaskAnomaly(action, 'engine_timeout', 'blocked');
+      // 形状与 SW 侧阻断保持一致（`ok:false`），调用点无论判 `blocking` 还是判
+      // `ok` 都不会把它当成「打码成功」。
+      return { ok: false, blocking: true, error: 'engine_timeout' };  // (A) fail-closed
+    }
+    reportMaskAnomaly(
+      action,
+      state === 'unauthorized' ? 'engine_unauthorized'
+        : state === 'bridge_down' ? 'unknown' : 'engine_unreachable',
+      'passthrough');
+    return r;                                              // (B)
+  };
+  // 文件/图片链路同样收口：它们的超时更长（180s），但失败形态与文本完全一样
+  // ——「引擎还在扫、这边先放弃」同样是原文件/原图上行。
+  const callMaskFile = async (payload) =>
+    settleMaskFailure(await bridge.call('mask_file', payload, HEAVY_CALL_TIMEOUT_MS), 'mask_file');
+  const callMaskImage = async (payload) =>
+    settleMaskFailure(await bridge.call('mask_image', payload, HEAVY_CALL_TIMEOUT_MS), 'mask_image');
+  // @guard blocking：这两个封装同样不自己判 blocking —— `settleMaskFailure` 里
+  //   `if (r && r.blocking)` 原样上抛，调用点再各自 `throw`（fail-closed）。
+
   const callMask = async (text) => {
     // ⚠️ `blocking`（引擎 413 超限 / 503 管线失败 / 400 参数错）是**确定性拒绝**，
     // **绝不重试**：重试只会拿同一份负载再打一次，既慢又白烧。它必须原样上抛给
     // 调用点去 `throw new TypeError('Failed to fetch')`，走 fail-closed
     // —— 宁可页面报网络错误，也绝不放行未脱敏明文出网。
-    // @guard G714 本分支必须在重试判断之前，且直接 return。
+    // @guard G714 本分支必须在重试判断之前，且不再往下走任何「放行」分支。
+    // 交给 `settleMaskFailure` 只是为了给「扩展自己拦下的阻断」补一条留痕
+    // （引擎明确拒绝的那些它自己已经写过 BLOCK 事件，不会重复上报）。
     const first = await maskOnce(text);
-    if (first && first.blocking) return first;
-    if (first) return first;
-    // @guard G713 大文本**不重试**：第一次的 SW 调用此时很可能还在引擎里排队，
-    // 重试只是拿同一份负载再打一次，两个请求争抢同一把全局锁、两头都拖到超时，
-    // 最坏两次都走明文。只有没拿到桥响应的小文本才重试一次；明确失败已在上面返回。
-    if (isLargeText(text)) return null;
-    return await maskOnce(text);
+    if (first && first.blocking) return settleMaskFailure(first, 'mask');
+    if (first && first.ok) return first;
+    // @guard G713 只有「桥完全没应答」才重试一次，且大文本不重试：第一次的 SW 调用
+    // 此时很可能还在引擎里排队，重试只是拿同一份负载再打一次，两个请求争抢同一把
+    // 全局锁、两头都拖到超时。`engine_timeout`（SW 已经用满预算）同理不重试。
+    let r = first;
+    if (!first && !isLargeText(text)) r = await maskOnce(text);
+    return settleMaskFailure(r, 'mask');
   };
   window.addEventListener('message', (e) => {
     if (e.origin !== location.origin) return;
@@ -640,7 +731,7 @@
           const buf = await orig.arrayBuffer();
           const b64 = arrayBufferToBase64(buf);
           const fName = (orig && typeof orig.name === 'string' && orig.name) || 'attachment';
-          const r = await bridge.call('mask_file', { filename: fName, base64: b64, sid }, HEAVY_CALL_TIMEOUT_MS);
+          const r = await callMaskFile({ filename: fName, base64: b64, sid });
           if (r && r.blocking) return { blocking: true };  // (A) 必须立即阻断，严禁把未脱敏原文件漏传出网
           if (r && r.ok && r.base64) {
             sid = sid || r.sid;
@@ -767,7 +858,7 @@
   async function maskImageBlob(blob, sid) {
     if (!blob || typeof blob.arrayBuffer !== 'function') return null;
     const buf = await blob.arrayBuffer();
-    const r = await bridge.call('mask_image', { base64: arrayBufferToBase64(buf), sid }, HEAVY_CALL_TIMEOUT_MS);
+    const r = await callMaskImage({ base64: arrayBufferToBase64(buf), sid });
     if (r && r.blocking) return { blocking: true };
     // `hit_count > 0` 才算真改写：引擎在「判定干净」和「开关关着」时都会原样回传，
     // 把这两种报成“已脱敏”就是把未保护包装成已保护。
@@ -858,7 +949,7 @@
         else if (ext === 'pdf') defaultMime = 'application/pdf';
 
         const b64 = arrayBufferToBase64(buf);
-        const r = await bridge.call('mask_file', { filename, base64: b64 }, HEAVY_CALL_TIMEOUT_MS);
+        const r = await callMaskFile({ filename, base64: b64 });
         if (r && r.blocking) return { blocking: true };
         if (r && r.ok && r.base64) {
           // 引擎在「无敏感信息」或「体积无法对齐而放弃脱敏」时会**原样回传**字节。
@@ -1087,7 +1178,7 @@
           // 传无扩展名的通用名，让引擎按魔数/内部结构（%PDF- / xl/ / word/ / ppt/）嗅探真实格式。
           // 写死 'attachment.xlsx' 会让嗅探分支永不执行：docx/pptx 被按 xlsx 解析，
           // 一个条目都匹配不上 → hits=0 → 扩展判成「无敏感信息」而静默不脱敏。
-          r = await bridge.call('mask_file', { filename: 'attachment', base64: b64 }, HEAVY_CALL_TIMEOUT_MS);
+          r = await callMaskFile({ filename: 'attachment', base64: b64 });
         } catch (e) { r = null; /* 桥不可用 → (B) 原样放行 */ }
         if (r && r.blocking) throw new TypeError('Failed to fetch');   // (A) 必须阻断
         if (r && r.ok && r.base64) {
@@ -1329,7 +1420,7 @@
           if (isDoc && isFileUrlMaskable) {
             try {
               const b64 = arrayBufferToBase64(bytes.buffer);
-              const r = await bridge.call('mask_file', { filename: 'attachment', base64: b64 }, HEAVY_CALL_TIMEOUT_MS);
+              const r = await callMaskFile({ filename: 'attachment', base64: b64 });
               if (ctx.aborted) return;
               if (r && r.blocking) {
                 failXHR(xhr);

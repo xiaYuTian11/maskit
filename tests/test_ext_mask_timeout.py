@@ -129,15 +129,20 @@ class G713LargeTextNotRetriedTests(unittest.TestCase):
 
     def test_g713_large_text_returns_before_retry(self):
         body = _call_mask_body()
-        guard_at = body.find("if (isLargeText(text)) return null;")
-        self.assertGreaterEqual(guard_at, 0, "缺少「大文本不重试」分支（EXT_7103）")
+        # 重试守卫：只有「桥完全没应答」**且**不是大文本才打第二次。
+        # （2026-12-16 起 `callMask` 的失败统一交给 `settleMaskFailure` 裁决，
+        #   原先的 `if (isLargeText(text)) return null;` 提前返回改成了这条守卫。）
+        guard_at = body.find("if (!first && !isLargeText(text))")
+        self.assertGreaterEqual(guard_at, 0, "缺少「只有桥无应答的小文本才重试」分支（EXT_7103）")
+        self.assertIn("isLargeText(text)", body[guard_at:guard_at + 60],
+                      "重试守卫必须显式排除大文本（EXT_7103）")
 
         calls = [m.start() for m in re.finditer(r"maskOnce\(text\)", body)]
         self.assertEqual(len(calls), 2, "callMask 必须恰好两次调用 maskOnce（首次 + 小文本重试）（EXT_7103）")
         self.assertLess(
             guard_at,
             calls[1],
-            "大文本返回必须排在第二次 maskOnce 之前，否则重试已经发生（EXT_7103）",
+            "重试守卫必须排在第二次 maskOnce 之前，否则重试已经发生（EXT_7103）",
         )
 
 
@@ -151,8 +156,19 @@ class G714BlockingStaysFailClosedTests(unittest.TestCase):
         body = _call_mask_body()
         blocking_at = body.find("first && first.blocking")
         self.assertGreaterEqual(blocking_at, 0, "缺少 blocking 分支（EXT_7104）")
-        for later in ("if (first) return first;", "if (isLargeText(text)) return null;"):
-            self.assertLess(blocking_at, body.find(later), "blocking 分支必须排在 %s 之前（EXT_7104）" % later)
+        calls = [m.start() for m in re.finditer(r"maskOnce\(text\)", body)]
+        self.assertEqual(len(calls), 2, "callMask 必须恰好两次调用 maskOnce（EXT_7104）")
+        self.assertLess(blocking_at, calls[1],
+                        "blocking 分支必须排在重试之前（EXT_7104）")
+        # 成功分支同样必须排在重试之前：否则会拿同一份负载再打一次引擎。
+        ok_at = body.find("first && first.ok")
+        self.assertGreaterEqual(ok_at, 0, "缺少成功分支（EXT_7104）")
+        self.assertLess(blocking_at, ok_at, "blocking 判定必须先于成功判定（EXT_7104）")
+        self.assertLess(ok_at, calls[1], "成功分支必须排在重试之前（EXT_7104）")
+        # blocking 不得被丢进失败裁决：`settleMaskFailure` 只在**没被阻断**时才可能
+        # 升级成阻断，已阻断的必须原样上抛（否则会把引擎的确定性拒绝改写成别的东西）。
+        self.assertIn("if (r && r.blocking) {", _read(BRIDGE_MAIN),
+                      "settleMaskFailure 必须显式保留 blocking（EXT_7104）")
 
 
 if __name__ == "__main__":

@@ -156,30 +156,118 @@ class ProviderFamilyTests(unittest.TestCase):
         with mock.patch.object(tr, "_POLL_SESSIONS", {}):
             tr._register_poll_ids(
                 {"id": "resp_test123", "object": "response", "status": "in_progress"},
-                self.sid, "/v1/responses")
+                self.sid, "/v1/responses", client_fp="fp-app-a")
             self.assertEqual(
-                tr._poll_sid_for_path("/v1/responses/resp_test123"), self.sid)
+                tr._poll_sid_for_path("/v1/responses/resp_test123", client_fp="fp-app-a"),
+                self.sid)
             self.assertTrue(tr.sessions[self.sid].get("poll_live"))
-
 
     def test_poll_session_routes_background_response_by_resource_id(self):
         sid = "poll-http"
         tr._new_session(sid)
         tr._register_poll_ids(
-            {"id": "resp_123", "status": "in_progress"}, sid, "/v1/responses")
-        self.assertEqual(tr._poll_sid_for_path("/v1/responses/resp_123"), sid)
+            {"id": "resp_123", "status": "in_progress"}, sid, "/v1/responses",
+            client_fp="fp-app-a")
+        self.assertEqual(
+            tr._poll_sid_for_path("/v1/responses/resp_123", client_fp="fp-app-a"), sid)
         self.assertTrue(tr.sessions[sid].get("poll_live"))
 
         # 已完成的普通响应不进入 24h 保留池；后续 GET 仍按常规会话生命周期处理。
         sid2 = "poll-done"
         tr._new_session(sid2)
         tr._register_poll_ids(
-            {"id": "resp_done", "status": "completed"}, sid2, "/v1/responses")
-        self.assertNotEqual(tr._poll_sid_for_path("/v1/responses/resp_done"), sid2)
+            {"id": "resp_done", "status": "completed"}, sid2, "/v1/responses",
+            client_fp="fp-app-a")
+        self.assertNotEqual(
+            tr._poll_sid_for_path("/v1/responses/resp_done", client_fp="fp-app-a"), sid2)
 
     def test_poll_lookup_ignores_non_resource_paths(self):
         self.assertIsNone(tr._poll_sid_for_path("/v1/responses"))
         self.assertIsNone(tr._poll_sid_for_path("/v1/models"))
+
+    # ── 来源绑定（2026-12-16 审计必修）───────────────────────────────────
+    # 资源 ID 命中不再等于「可以还原」：同一台机器上共用同一把上游 key 的另一个
+    # 应用只要 GET 到这个 ID，原先就能拿回别人会话里的明文。
+
+    def test_poll_mapping_denies_other_principal(self):
+        sid = "poll-owner"
+        tr._new_session(sid)
+        with mock.patch.object(tr, "_POLL_SESSIONS", {}), \
+             mock.patch.object(tr, "_POLL_DENY_SEEN", {}), \
+             mock.patch.object(tr, "_emit_skip") as emit_skip:
+            tr._register_poll_ids({"id": "resp_x", "status": "in_progress"},
+                                  sid, "/v1/responses", client_fp="fp-app-a")
+            self.assertIsNone(
+                tr._poll_sid_for_path("/v1/responses/resp_x", client_fp="fp-app-b"))
+            # 拒绝必须留痕：否则用户只看到「占位符没还原」而没有任何线索。
+            self.assertTrue(emit_skip.called)
+            self.assertEqual(emit_skip.call_args.kwargs.get("reason"),
+                             "poll_principal_mismatch")
+            # 同一来源照常还原。
+            self.assertEqual(
+                tr._poll_sid_for_path("/v1/responses/resp_x", client_fp="fp-app-a"), sid)
+
+    def test_poll_mapping_requires_known_principal(self):
+        sid = "poll-unknown"
+        tr._new_session(sid)
+        with mock.patch.object(tr, "_POLL_SESSIONS", {}), \
+             mock.patch.object(tr, "_POLL_DENY_SEEN", {}), \
+             mock.patch.object(tr, "_emit_skip"):
+            # 登记时拿不到来源指纹 → 无法证明是同一个来源 → 一律不还原。
+            tr._register_poll_ids({"id": "resp_y", "status": "in_progress"},
+                                  sid, "/v1/responses")
+            self.assertIsNone(
+                tr._poll_sid_for_path("/v1/responses/resp_y", client_fp="fp-app-a"))
+            self.assertIsNone(tr._poll_sid_for_path("/v1/responses/resp_y"))
+
+    def test_poll_mapping_loose_mode_keeps_legacy_behaviour(self):
+        sid = "poll-loose"
+        tr._new_session(sid)
+        with mock.patch.object(tr, "_POLL_SESSIONS", {}), \
+             mock.patch.object(tr, "_POLL_BIND", "loose"):
+            tr._register_poll_ids({"id": "resp_z", "status": "in_progress"},
+                                  sid, "/v1/responses", client_fp="fp-app-a")
+            self.assertEqual(
+                tr._poll_sid_for_path("/v1/responses/resp_z", client_fp="fp-app-b"), sid)
+
+    def test_poll_client_fp_separates_apps_sharing_one_key(self):
+        base = {"authorization": "Bearer shared-key", "user-agent": "app-a/1.0"}
+        a = tr._poll_client_fp(_FakeFlow(headers=base))
+        b = tr._poll_client_fp(_FakeFlow(headers={**base, "user-agent": "app-b/1.0"}))
+        other_ip = tr._poll_client_fp(_FakeFlow(ip="10.0.0.9", headers=base))
+        again = tr._poll_client_fp(_FakeFlow(headers=dict(base)))
+        self.assertTrue(a)
+        self.assertNotEqual(a, b, "同机同 key 的另一个应用必须被判为不同来源")
+        self.assertNotEqual(a, other_ip)
+        self.assertEqual(a, again)
+        # 指纹是摘要，不能把凭据原文带进事件/日志。
+        self.assertNotIn("shared-key", a)
+        # 完全拿不到来源时返回空串（调用方按「无法证明」处理）。
+        self.assertEqual(tr._poll_client_fp(_FakeFlow(ip="", headers={})), "")
+
+
+class _FakeHeaders(dict):
+    def get(self, key, default=""):
+        for k, v in self.items():
+            if k.lower() == str(key).lower():
+                return v
+        return default
+
+
+class _FakeRequest:
+    def __init__(self, headers):
+        self.headers = headers
+
+
+class _FakeConn:
+    def __init__(self, ip):
+        self.ipaddress = ip
+
+
+class _FakeFlow:
+    def __init__(self, ip="127.0.0.1", headers=None):
+        self.client_conn = _FakeConn(ip)
+        self.request = _FakeRequest(_FakeHeaders(headers or {}))
 
 
 if __name__ == "__main__":

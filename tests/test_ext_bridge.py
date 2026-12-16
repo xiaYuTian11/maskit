@@ -1843,6 +1843,66 @@ class UnsupportedBodyWarnTests(ExtBridgeTestCase):
         r = self._ext("/api/ext/warn", {"host": "chatgpt.com"}, token="wrong-token")
         self.assertEqual(r.status_code, 403)
 
+    def test_warn_accepts_whitelisted_reason_and_records_block(self):
+        """扩展侧「打码失败」上报：白名单 reason + blocked=true 必须落成 BLOCK 事件。
+
+        修前：扩展打码失败（超时 / 引擎不在 / HTTP 错误）既不阻断也不留痕，用户以为
+        内容被保护着，事件页上一个字都没有 ——「偶发漏明文」根本无从归因。
+        现在扩展每次失败都上报；被扩展阻断的必须记 BLOCK（请求**没有上行**），
+        不能记成 PASS，否则用户以为明文已经发出去了。
+        """
+        r = self._ext("/api/ext/warn", {
+            "host": "chatgpt.com", "path": "mask",
+            "reason": "engine_timeout", "blocked": True,
+        })
+        self.assertEqual(r.status_code, 200)
+        self._flush_and_drain_events()
+        rows = self._events(
+            "SELECT type, payload FROM events WHERE type = 'BLOCK'"
+            " AND payload LIKE ?", ("%engine_timeout%",))
+        self.assertEqual(len(rows), 1, f"应恰好一条 BLOCK 事件，实际 {rows}")
+        rec = json.loads(rows[0][1])
+        self.assertEqual(rec.get("reason"), "engine_timeout")
+        self.assertEqual(rec.get("decision"), "blocked")
+
+    def test_warn_reason_outside_whitelist_is_normalized(self):
+        """白名单外的 reason 一律归 `unknown` —— 该端点对页面脚本可达，不能注入任意串。"""
+        evil = "'; DROP TABLE events; --"
+        r = self._ext("/api/ext/warn", {
+            "host": "chatgpt.com", "path": "mask", "reason": evil,
+        })
+        self.assertEqual(r.status_code, 200)
+        self._flush_and_drain_events()
+        rows = self._events(
+            "SELECT payload FROM events WHERE type IN ('PASS','SKIP') AND host = ?",
+            ("chatgpt.com",))
+        reasons = []
+        for (pl,) in rows:
+            try:
+                reasons.append(json.loads(pl).get("reason"))
+            except Exception:
+                pass
+        self.assertNotIn(evil, reasons, "白名单外的 reason 被原样写进了事件库")
+        self.assertIn("unknown", reasons, f"应归一成 unknown，实际 {reasons}")
+
+    def test_warn_dedup_key_separates_reason_and_blocked(self):
+        """去重键必须含 reason/blocked：同 host+path 的「阻断」不能把「直通」吞掉。
+
+        两者在事件页上是两件事（一个没上行、一个明文出网），共用一个键会让后到的
+        那条永远写不进去 —— 恰好是最该被看见的那条。
+        """
+        base = {"host": "chatgpt.com", "path": "mask"}
+        self._ext("/api/ext/warn", {**base, "reason": "engine_timeout", "blocked": True})
+        self._ext("/api/ext/warn", {**base, "reason": "engine_timeout", "blocked": False})
+        self._ext("/api/ext/warn", {**base, "reason": "http_error", "blocked": False})
+        self._flush_and_drain_events()
+        n = self._events(
+            "SELECT COUNT(*) FROM events WHERE payload LIKE ?", ("%engine_timeout%",))[0][0]
+        self.assertEqual(n, 2, f"阻断与直通应各记一条，实际 {n}")
+        m = self._events(
+            "SELECT COUNT(*) FROM events WHERE payload LIKE ?", ("%http_error%",))[0][0]
+        self.assertEqual(m, 1, f"不同 reason 应各记一条，实际 {m}")
+
 
 if __name__ == "__main__":
     unittest.main()

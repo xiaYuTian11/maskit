@@ -422,9 +422,29 @@ if (!maskSites.length) {
   fail("bridge-main.js 里找不到 bridge.call('mask'/'mask_file') 调用点 —— 写方向链路缺失")
 } else {
   for (const site of maskSites) {
-    if (!/\bblocking\b/.test(mainSrc.slice(site.index, site.index + 600))) {
+    const window = mainSrc.slice(site.index, site.index + 600)
+    // 2026-12-16 起打码失败统一交给 `settleMaskFailure` 裁决（超时 → 探针 → fail-closed）。
+    // 调用点可以「不自己判 blocking」，但必须把结果交进裁决器；两种写法都算数，
+    // 唯独「既不判 blocking、也不进裁决器」才是漏。
+    if (!/\bblocking\b/.test(window) && !/settleMaskFailure\(/.test(window)) {
       fail(`bridge-main.js 的 ${site[1]} 调用点没判 blocking —— 引擎 413/503 时会把` +
         '未脱敏原文（或原文档）直接放行出网，违背 fail-closed 红线')
+    }
+  }
+  if (!/const\s+settleMaskFailure\s*=/.test(mainSrc)) {
+    fail('bridge-main.js 找不到 settleMaskFailure —— 打码失败的统一裁决器被删了，' +
+      '文本/文件/图片会退回各自为政的「失败即直通」')
+  } else {
+    const at = mainSrc.indexOf('const settleMaskFailure')
+    const body = mainSrc.slice(at, at + 2000)
+    if (!/r\s*&&\s*r\.blocking/.test(body)) {
+      fail('settleMaskFailure 没有原样保留 blocking —— 引擎的确定性拒绝会被改写成放行')
+    }
+    if (!/probeEngineState\(/.test(body) || !/blocking:\s*true/.test(body)) {
+      fail('settleMaskFailure 少了「超时 → 探针 → 阻断」分支 —— 引擎可达却超时时会静默漏明文')
+    }
+    if (!/reportMaskAnomaly\(/.test(body)) {
+      fail('settleMaskFailure 没有留痕 —— 打码失败仍然无声，事件页无从归因')
     }
   }
 }
@@ -626,16 +646,25 @@ try {
     if (!match) throw new Error(`找不到函数 ${name}`)
     return match[0]
   }
-  const pageConstants = ['MASK_TIMEOUT_MS', 'MASK_TIMEOUT_MS_LARGE', 'MASK_LARGE_CHARS', 'SW_MARGIN_MS']
+  const pageConstants = ['MASK_TIMEOUT_MS', 'MASK_TIMEOUT_MS_LARGE', 'MASK_LARGE_CHARS', 'SW_MARGIN_MS',
+    'HEAVY_CALL_TIMEOUT_MS']
   const workerConstants = ['CALL_TIMEOUT_MS', 'CALL_TIMEOUT_MS_MAX', 'DOWN_WINDOW_MS', 'PING_TTL_MS',
     'SID_TTL_MS', 'PRUNE_INTERVAL_MS', 'BLOCK_ON_DOWN_KEY', 'AUTH_HOLD_MS', 'AUTH_PROBE_MS']
   const workerFunctions = ['safeCall', 'handleMask', 'isBlocking', 'isTypingProbe', 'isBlockOnDown',
-    'restoreBlockWhenDownOnce', 'findRecentSid', 'rememberSid', 'pruneSids']
+    'isBlockOnDownFast', 'restoreBlockWhenDownOnce', 'findRecentSid', 'rememberSid', 'pruneSids']
   const fixtureCode = [
     ...pageConstants.map((name) => constDecl(mainSrc, name)),
     ...workerConstants.map((name) => constDecl(bg, name)),
     ...workerFunctions.map((name) => functionDecl(bg, name)),
     constDecl(mainSrc, 'isLargeText'),
+    // 打码失败裁决整块（常量 + 探针 + 上报 + settleMaskFailure + 文件/图片封装）：
+    // 它们互相引用，逐个抽容易漏依赖，按源码区间整段注入。
+    (() => {
+      const a = mainSrc.indexOf('const DELIBERATE_PASSTHROUGH')
+      const b = mainSrc.indexOf('const callMask = async (text) =>')
+      if (a < 0 || b < 0 || b < a) throw new Error('bridge-main.js 找不到失败裁决块')
+      return mainSrc.slice(a, b)
+    })(),
     `const maskOnce = (text) => ${extractObjectLiteral(mainSrc, 'maskOnce')};`,
     `const callMask = async (text) => ${extractObjectLiteral(mainSrc, 'callMask')};`,
     `let downUntil = 0, authHoldUntil = 0, authProbeAt = 0, authHoldErr = '';
@@ -645,8 +674,8 @@ try {
        downUntil: () => downUntil, defaultMs: CALL_TIMEOUT_MS, maxMs: CALL_TIMEOUT_MS_MAX };`,
   ].join('\n')
 
-  function fixture({ delayMs = 0, bridgeResults, engineResult, blockWhenDown } = {}) {
-    const pageCalls = [], engineCalls = [], statuses = []
+  function fixture({ delayMs = 0, bridgeResults, engineResult, blockWhenDown, engineState = 'alive' } = {}) {
+    const pageCalls = [], engineCalls = [], statuses = [], probeCalls = [], notifies = []
     const epochMs = 1_800_000_000_000
     let elapsedMs = 0
     const storage = { 'maskit:pruneAt': epochMs }
@@ -673,18 +702,28 @@ try {
         }
         return engineResult || { http: 200, data: { ok: true, sid: 'ext:unit-test' } }
       },
-      bridge: { async call(action, payload, pageMs) {
-        pageCalls.push({ action, payload, pageMs })
-        if (bridgeResults) {
-          const index = pageCalls.length - 1
-          assert.ok(index < bridgeResults.length, '发生了超出约定次数的桥重试')
-          return bridgeResults[index]
-        }
-        return ctx.maskTiming.handleMask(payload, 1, 'chatgpt.com')
-      } },
+      bridge: {
+        async call(action, payload, pageMs) {
+          // 探针：失败裁决要问 SW「引擎此刻可达吗」。它不是 mask 调用序列的一部分，
+          // 单独记账 —— 混进 pageCalls 会把「重试了几次」的断言全部带偏。
+          if (action === 'engine_state') {
+            probeCalls.push({ action, pageMs })
+            return { ok: true, state: engineState }
+          }
+          pageCalls.push({ action, payload, pageMs })
+          if (bridgeResults) {
+            const index = pageCalls.length - 1
+            assert.ok(index < bridgeResults.length, '发生了超出约定次数的桥重试')
+            return bridgeResults[index]
+          }
+          return ctx.maskTiming.handleMask(payload, 1, 'chatgpt.com')
+        },
+        notify(action, payload) { notifies.push({ action, payload }) },
+      },
     }
     vm.runInNewContext(fixtureCode, ctx, { filename: 'mask-timeout-fixture', timeout: 1000 })
-    return { api: ctx.maskTiming, pageCalls, engineCalls, statuses, elapsedMs: () => elapsedMs }
+    return { api: ctx.maskTiming, pageCalls, engineCalls, statuses, probeCalls, notifies,
+      elapsedMs: () => elapsedMs }
   }
   let passed = 0, total = 0
   async function check(name, fn) {
@@ -720,24 +759,50 @@ try {
     const f = fixture({ bridgeResults: [null, success] })
     assert.equal(await f.api.callMask(shortText), success)
     assert.equal(f.pageCalls.length, 2)
+    assert.equal(f.probeCalls.length, 0, '重试成功不该触发探针')
   })
-  await check('小文本两次 null 后停止', async () => {
-    const f = fixture({ bridgeResults: [null, null] })
+  await check('小文本两次 null + 引擎可达 → 阻断（不再静默漏明文）', async () => {
+    const f = fixture({ bridgeResults: [null, null], engineState: 'alive' })
+    const result = await f.api.callMask(shortText)
+    assert.equal(result.blocking, true)
+    assert.equal(result.error, 'engine_timeout')
+    assert.equal(f.pageCalls.length, 2)
+    assert.equal(f.probeCalls.length, 1)
+    assert.ok(f.notifies.some((n) => n.action === 'mask_anomaly' &&
+      n.payload.reason === 'engine_timeout' && n.payload.decision === 'blocked'),
+      '阻断必须留痕，否则事件页无从归因')
+  })
+  await check('小文本两次 null + 引擎确实不在 → 维持直通并留痕', async () => {
+    const f = fixture({ bridgeResults: [null, null], engineState: 'unreachable' })
     assert.equal(await f.api.callMask(shortText), null)
     assert.equal(f.pageCalls.length, 2)
+    assert.equal(f.probeCalls.length, 1)
+    assert.ok(f.notifies.some((n) => n.action === 'mask_anomaly' &&
+      n.payload.reason === 'engine_unreachable' && n.payload.decision === 'passthrough'))
   })
-  for (const response of [success, { ok: false, passthrough: true, error: 'engine_timeout' },
-    { ok: false, blocking: true, error: 'synthetic_rejection' }]) {
+  for (const response of [success, { ok: false, blocking: true, error: 'synthetic_rejection' }]) {
     await check(`明确响应不重试 (${response.error || 'success'})`, async () => {
       const f = fixture({ bridgeResults: [response] })
       assert.equal(await f.api.callMask(shortText), response)
       assert.equal(f.pageCalls.length, 1)
+      assert.equal(f.probeCalls.length, 0, '确定性响应不该触发探针')
     })
   }
-  await check('大文本 null 不重试', async () => {
-    const f = fixture({ bridgeResults: [null] })
-    assert.equal(await f.api.callMask('x'.repeat(4097)), null)
+  await check('SW 回 engine_timeout + 引擎可达 → 阻断且不重试', async () => {
+    const f = fixture({ bridgeResults: [{ ok: false, passthrough: true, error: 'engine_timeout' }],
+      engineState: 'alive' })
+    const result = await f.api.callMask(shortText)
+    assert.equal(result.blocking, true)
+    assert.equal(result.error, 'engine_timeout')
+    assert.equal(f.pageCalls.length, 1, 'SW 已经用满预算，重试只会再打一次引擎')
+    assert.equal(f.probeCalls.length, 1)
+  })
+  await check('大文本 null 不重试（引擎可达即阻断）', async () => {
+    const f = fixture({ bridgeResults: [null], engineState: 'alive' })
+    const result = await f.api.callMask('x'.repeat(4097))
+    assert.equal(result.blocking, true)
     assert.equal(f.pageCalls.length, 1)
+    assert.equal(f.probeCalls.length, 1)
   })
   await check('引擎明确拒绝保持阻断，不重试', async () => {
     const f = fixture({ engineResult: { http: 503, data: { blocking: true, error: 'synthetic_rejection' } },
@@ -750,19 +815,40 @@ try {
     assert.equal(f.engineCalls.length, 1)
   })
   for (const choice of [false, true, undefined]) {
-    await check(`引擎超时保持用户选择 (${String(choice)}) 且不全局熔断`, async () => {
-      const f = fixture({ delayMs: 20000, blockWhenDown: choice })
+    await check(`引擎超时：可达即阻断 (${String(choice)})，不全局熔断`, async () => {
+      const f = fixture({ delayMs: 20000, blockWhenDown: choice, engineState: 'alive' })
       const result = await f.api.callMask(shortText)
       assert.equal(result.ok, false)
       assert.equal(result.error, 'engine_timeout')
-      if (choice === true) assert.equal(result.blocking, true)
-      else assert.equal(result.passthrough, true)
+      // 引擎活着却没在预算内返回 = 「我们慢了」，不是「引擎不在」：
+      // 放行就是静默漏明文，与用户有没有开「引擎不可用时阻断」无关。
+      assert.equal(result.blocking, true)
       assert.equal(f.api.downUntil(), 0)
       assert.equal(f.pageCalls.length, 1)
       assert.equal(f.engineCalls.length, 1)
       assert.ok(f.statuses.some((entry) => entry[1] === 'engine_timeout'))
     })
   }
+  await check('引擎超时且引擎确实不在 → 回到用户选择（直通）', async () => {
+    const f = fixture({ delayMs: 20000, blockWhenDown: false, engineState: 'unreachable' })
+    const result = await f.api.callMask(shortText)
+    assert.equal(result.passthrough, true)
+    assert.equal(result.blocking, undefined)
+    assert.equal(f.pageCalls.length, 1)
+    assert.equal(f.probeCalls.length, 1)
+  })
+  await check('探针无应答（SW 自身已失效）→ 维持直通，不整站瘫痪', async () => {
+    const f = fixture({ delayMs: 20000, blockWhenDown: false, engineState: 'bridge_down' })
+    const result = await f.api.callMask(shortText)
+    assert.equal(result.passthrough, true, 'SW 不应答时阻断等于整站瘫痪，维持直通')
+    assert.equal(f.probeCalls.length, 1)
+  })
+  await check('探针自己也超时（unknown）→ 无法证明引擎不在，按阻断处理', async () => {
+    const f = fixture({ delayMs: 20000, blockWhenDown: false, engineState: 'unknown' })
+    const result = await f.api.callMask(shortText)
+    assert.equal(result.blocking, true)
+    assert.equal(f.probeCalls.length, 1)
+  })
   await check('超上限预算仍钳到 60s', async () => {
     const f = fixture()
     assert.equal((await f.api.handleMask({ text: shortText, timeoutMs: f.api.maxMs + 1000 }, 1, 'chatgpt.com')).ok, true)

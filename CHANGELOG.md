@@ -65,6 +65,22 @@
 - Fixed the "semantic masking must complete" switch being ignored: the engine never read the setting, so it now takes effect (with it on, requests whose scan did not finish are rejected).
 - 修复文件脱敏里内嵌图的状态口径与图片链路不一致的问题：整张处理不了时同样报「说明图」，不再被算成「整图遮盖」。
 - Fixed embedded-image status in file masking diverging from the image path: a fully unprocessable image is now reported as "omitted" instead of counted as "fully covered".
+- 修复浏览器扩展在打码超时时把原文直接发出去的问题：引擎还在、只是这一次没来得及返回时，请求会被拦下并留下记录；引擎确实没启动时仍按原样直连。
+- Fixed the browser extension sending the original text when masking times out: if the engine is reachable but too slow this time, the request is now blocked and recorded; if the engine is really down it still passes through as before.
+- 修复扩展打码失败时什么记录都不留的问题：现在每次失败都会在事件页留下一条，可按原因筛选，被拦下的与放行的分开显示。
+- Fixed masking failures in the extension leaving no trace: every failure is now recorded on the events page, filterable by cause, with blocked and passed-through requests shown separately.
+- 修复长连接对话在发出与收到两个方向都缺少出口复检与响应扫描的问题：每一条都会再检查一遍，被拆到多条消息里的值也能被发现。
+- Fixed long-lived connections lacking egress re-check and response scanning in both directions: every message is checked again, and values split across several messages are now caught.
+- 修复后台任务轮询结果只按任务编号还原的问题：现在还会核对来源，同一台机器上共用同一个密钥的另一个应用拿不到别人的内容。
+- Fixed background-task polling restoring by task id alone: the origin is now verified, so another app on the same machine sharing the same key can no longer read someone else's content.
+- 修复长连接里一条坏消息会让整条连接永久失效的问题：现在只丢弃这一条并提示，连接继续可用。
+- Fixed a single malformed message permanently disabling a long-lived connection: it is now dropped with a notice and the connection stays usable.
+- 修复长连接接管范围过宽的问题：只认两种标准对话路径，其它长得像的路径需要显式放行。
+- Fixed long-lived connection takeover being too broad: only the two standard conversation paths are recognized, and look-alike paths must be allowed explicitly.
+- 修复打码超时后后台仍在继续处理并写入会话的问题：超时会取消这次处理并归还额度。
+- Fixed background work continuing and writing to the session after a masking timeout: the work is now cancelled and its budget returned.
+- 修复长连接链路新增的丢帧与作用域字段在面板日志和导出里都看不到的问题；仅供本机查看的轮次与状态字段仍不导出。
+- Fixed the dropped-frame and scope fields of long-lived connections being invisible in both the panel log and exports; the per-turn and status fields that are only meant for local viewing are still not exported.
 
 ## [0.23.6] - 2026-12-13
 

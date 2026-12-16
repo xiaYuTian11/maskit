@@ -595,6 +595,58 @@ class ExtBridgeE2E(unittest.TestCase):
             con.close()
         return sum(1 for (p,) in rows if needle in str(p or ""))
 
+    def _reset_block_when_down(self):
+        """把「引擎不可用即阻断」彻底复位（配置 + session storage + **SW 内存**）。
+
+        必须连 SW 一起回收：`test_19` 会把它打开，而 SW 内存里的 `cache.blockWhenDown`
+        只有下一次 ping 成功才会刷新（60s TTL）；`test_20` 在本环境被 skip（MaskitXHR
+        已收窄到 deepseek.com），所以排在它后面的用例会**继承「阻断」语义** ——
+        实测：单独跑本用例绿、整套跑红，两条新用例都被上一条的状态污染。
+
+        这不是测试洁癖：同一个污染会让「默认直通」的断言全部翻红，等于把
+        「用户没开这个开关」的场景测成了「用户开了」。
+        """
+        self.engine.set(ext_block_when_engine_down=False)
+        self._ext_eval("() => chrome.storage.session.set({ 'maskit:blockWhenDown': false })")
+        cdp = self.ctx.new_cdp_session(self.page)
+        try:
+            cdp.send("ServiceWorker.enable")
+            cdp.send("ServiceWorker.stopAllWorkers")
+        except Exception as e:
+            self.skipTest(f"CDP 不支持停 SW：{e}")
+        finally:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+        time.sleep(1.2)
+
+    def _count_events(self, needle: str, types=("PASS", "SKIP", "BLOCK")) -> int:
+        """按类型 + payload 子串数事件条数（BLOCK / PASS / SKIP 都可查）。
+
+        写线程是**批量**的，所以数之前必须 `flush_event_queue()` —— 否则「事件没落库」
+        与「我们没上报」在断言里完全无法区分（会写成假红）。
+        """
+        import sqlite3
+
+        try:
+            import event_store
+            event_store.flush_event_queue()
+            db = event_store.DB_PATH
+        except Exception:
+            return 0
+        if not db or not Path(db).exists():
+            return 0
+        con = sqlite3.connect(str(db), timeout=5)
+        try:
+            q = "SELECT payload FROM events WHERE type IN (%s)" % ",".join("?" * len(types))
+            rows = con.execute(q, tuple(types)).fetchall()
+        except sqlite3.Error:
+            return 0
+        finally:
+            con.close()
+        return sum(1 for (p,) in rows if needle in str(p or ""))
+
     def _post(self, path, body, headers=None):
         return self.page.evaluate(
             "([p, b, h]) => window.__mk.post(p, b, h)", [path, body, headers])
@@ -1213,6 +1265,83 @@ class ExtBridgeE2E(unittest.TestCase):
             self.assertTrue(res.get("len"), "响应体是空的 —— 直通没生效")
         finally:
             self.engine.start()
+
+    # ══ 21 ═════════════════════════════════════════════════════════════════
+    def test_21_slow_engine_blocks_instead_of_leaking(self):
+        """引擎**可达但慢**（打码超时）→ 必须 fail-closed 阻断，绝不能放行明文。
+
+        这就是「e2e 偶发失败」背后的真问题：首次全量跑第 9 项时出网 body 未打码、
+        劈半占位符未还原（耗时 134s），单独重跑 8s 通过 —— 看起来像测试不稳，
+        实际是旧实现把**任何**打码失败都归进 (B) 直通：引擎活着、只是这一次慢，
+        于是明文照常出网，页面成功、用户无感、事件页上一个字都没有。
+
+        现在的口径：超时 → 扩展问 SW「引擎此刻可达吗」→ 可达（或探针自己也超时，
+        无法证明引擎不在）→ **阻断** + 往引擎写一条 BLOCK 事件留痕。
+        """
+        self._reset_block_when_down()
+        panel = self.engine.panel
+        orig = panel.app.view_functions["api_ext_mask"]
+
+        def slow(*a, **kw):
+            # 睡过 SW→引擎的 15s 预算（页桥 18s，留 3s 余量）
+            time.sleep(17)
+            return orig(*a, **kw)
+
+        panel.app.view_functions["api_ext_mask"] = slow
+        try:
+            res = self._post("/v1/chat/completions", self._llm_body(f"客户 {PHONE}"))
+            self.assertFalse(res.get("ok"),
+                             f"引擎可达但打码超时，请求却放行了：{res}")
+            self.assertIsNone(self._last("/v1/chat/completions"),
+                              "明文仍然出网了 —— 慢引擎必须 fail-closed")
+        finally:
+            panel.app.view_functions["api_ext_mask"] = orig
+
+        # 留痕：阻断必须在事件页上看得见，否则「偶发漏明文」永远无从归因。
+        time.sleep(1.5)   # 上报是 fire-and-forget
+        self.assertGreaterEqual(
+            self._count_events("engine_timeout", types=("BLOCK",)), 1,
+            "超时阻断没有留下 BLOCK 事件")
+
+        # 自愈：引擎恢复后立刻能正常脱敏（一次超时不能把扩展打进退避窗口）
+        res = self._post("/v1/chat/completions", self._llm_body(f"恢复 {PHONE}"))
+        self.assertTrue(res["ok"], res)
+        self.assertRegex(self._last("/v1/chat/completions")["body"], r"\{\{PHONE_")
+
+    # ══ 22 ═════════════════════════════════════════════════════════════════
+    def test_22_mask_http_error_passthrough_is_reported(self):
+        """引擎回了**没有 blocking 的 500** → 仍按 (B) 直通，但**必须留痕**。
+
+        默认桶不能改（(B) 误归 (A) 是「网页 AI 全站不可用」的灾难），但「这次明文
+        出网了」不能无声：扩展要把归因码送到引擎，事件页上可筛可查 —— 否则用户以为
+        内容被保护着，实际什么都没拦，而系统里没有任何地方能证明发生过。
+        """
+        self._reset_block_when_down()
+        panel = self.engine.panel
+        orig = panel.app.view_functions["api_ext_mask"]
+
+        def broken(*a, **kw):
+            return panel.jsonify({"ok": False, "error": "boom"}), 500
+
+        panel.app.view_functions["api_ext_mask"] = broken
+        try:
+            res = self._post("/v1/chat/completions", self._llm_body(f"客户 {PHONE}"))
+            self.assertTrue(res["ok"], f"无 blocking 的 500 不该断网：{res}")
+            rec = self._last("/v1/chat/completions")
+            self.assertIsNotNone(rec, "mock 站点没收到请求")
+            self.assertIn(PHONE, rec["body"], "默认桶直通时正文应保持明文")
+        finally:
+            panel.app.view_functions["api_ext_mask"] = orig
+
+        time.sleep(1.5)   # 上报是 fire-and-forget
+        self.assertGreaterEqual(
+            self._count_events("http_error"), 1,
+            "打码失败（HTTP 错误）没有留下任何事件 —— 漏明文无迹可循")
+
+        # 恢复后立刻可用
+        res = self._post("/v1/chat/completions", self._llm_body(f"恢复 {PHONE}"))
+        self.assertTrue(res["ok"], res)
+        self.assertRegex(self._last("/v1/chat/completions")["body"], r"\{\{PHONE_")
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,

@@ -213,6 +213,8 @@ class WsConnection:
     frames_server: int = 0
     bytes_client: int = 0
     bytes_server: int = 0
+    # 服务端方向被丢弃的坏帧数（不置 blocked，见 `_ws_drop_server_frame`）。
+    dropped_server: int = 0
 
     def begin_turn(self, model: str = "", response_id: str = "") -> WsTurn:
         if self.active is not None and not self.active.done:

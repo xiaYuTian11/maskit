@@ -372,6 +372,21 @@ _ext_warn_seen: dict = {}
 # 去重表的硬上限（**严格有界**，不能只靠时间淘汰）：见 api_ext_warn 里的淘汰逻辑。
 # 该端点对已启用站点的任意页面脚本可达（path 由页面提供），不能假设调用方友善。
 _EXT_WARN_MAX = 200
+# `/api/ext/warn` 允许的 reason 白名单。
+#
+# 该端点对**已启用站点的任意页面脚本**可达（经 SW 转发，但 SW 只做站点与总开关校验），
+# 所以 reason 必须是枚举而不是自由文本：不在白名单的一律归 `unknown`，
+# 否则页面可以往事件库里注入任意字符串（污染筛选、伪造归因）。
+# 缺省（老调用方不带 reason）保持 `unsupported_content_type` —— 那是本端点的原用途。
+_EXT_WARN_REASONS = frozenset({
+    "unsupported_content_type",   # body 形态打不开（页面侧 reportUnsupportedBody）
+    "engine_timeout",             # 打码超时：引擎可达但没在预算内返回
+    "engine_unreachable",         # 连接被拒：引擎不在
+    "engine_down_window",         # 处在 (B) 直通窗口内
+    "engine_unauthorized",        # 401/403：token 失效或面板把扩展桥关了
+    "http_error",                 # 其它 HTTP 错误
+    "unknown",
+})
 # 扩展上下文能出现的 Origin scheme。**扩展 ID 无法枚举**（解压加载/商店/profile 各异），
 # 所以只能按 scheme 放行；详见 _origin_ok() 里的实测说明与安全影响。
 _EXT_ORIGIN_SCHEMES = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
@@ -992,6 +1007,10 @@ _TAIL_KEEP_FIELDS = {
     "failure_phase", "upstream_may_have_executed",
     "ner_init_ms", "ner_infer_ms", "ner_budget_wait_ms", "ner_calls", "ner_windows", "ner_cache_hits", "ner_cache_misses",
     "ner_global_throttled", "ner_sem_wait_ms", "ner_batch_fallback",
+    # WebSocket（Responses 逐帧链路）的轮次与丢帧记账：结构性计数，不含正文。
+    # 漏登记的后果与 client_app 同款 —— tail 里看得见「这条是 WS」却看不出
+    # 「第几轮 / 什么状态 / 丢了几个半截片段」，排查时只能猜。
+    "ws_turn", "ws_status", "dropped_fragments", "ws_dropped_frames", "ws_scope",
 }
 # tail 通道的双上限（P1，修面板 MemoryError）。
 # 为什么要限：`/api/logs` 是前端**轮询**接口（日志页与首页都调），而 tail 是
@@ -8599,6 +8618,16 @@ _EXPORT_KEEP_FIELDS = {
     # `audit_scan_truncated` 是审计结论本身（“没扫完整包”），与 NER 的 truncated 同理。
     "audit_ms", "audit_scan_bytes", "audit_scan_truncated",
     "body_shape", "client_app",
+    # WebSocket（Responses 逐帧链路）的丢帧记账（2026-12-16 补）：
+    # 引擎在 `_ws_emit_restore` / `_ws_drop_server_frame` 里发了这几个字段，
+    # 白名单没登记 → 导出后「这条是 WS 链路」只剩 stream_mode=ws，
+    # 「丢了几个服务端坏帧 / 作用域是什么」全部消失。全是计数与枚举，不含正文与原文。
+    #
+    # ⚠️ `ws_turn` / `ws_status` / `dropped_fragments` **故意不在这里**：
+    # 它们在 tests/test_attribution.py 的 NOT_EXPORTED 里声明为「仅本机事件列表 /
+    # 仅展示 / 仅自检诊断」，导出没有稳定消费者。它们已经登记进 `_TAIL_KEEP_FIELDS`
+    # （本机事件列表看得见），两头都登记会撞上「既声明不外传又在白名单里」的自检。
+    "ws_dropped_frames", "ws_scope",
 }
 
 
@@ -8927,10 +8956,14 @@ def api_ext_warn():
     `transparent._emit_skip` 的事件通道（reason=`unsupported_content_type`），
     让它在事件页可见、可筛选，而不是无声消失。
 
+    2026-12-16 扩了第二个用途：扩展侧**打码失败**（超时/引擎不在/token 失效）时也走
+    这里上报（reason 取白名单值，`blocked=true` 表示这次请求已被扩展阻断、未上行）。
+    此前打码失败既不阻断也不留痕 —— 「偶发漏明文」在事件页上完全无迹可循。
+
     只在**本端点内**做 10s 去重，不改 `transparent._emit_skip` 的去重集合：
     那条函数属于核心代理链路，本次改动不碰它。
 
-    只收元数据（host / 上游 path / content-type），**不收正文**：这个链路的意义恰恰是
+    只收元数据（host / 上游 path / content-type / reason），**不收正文**：这个链路的意义恰恰是
     「我们没能处理它」，把正文收进来等于把已经漏出去的明文再抄一份进 SQLite。
     """
     try:
@@ -8938,7 +8971,14 @@ def api_ext_warn():
         host = str(data.get("host") or "")[:120]
         path = str(data.get("path") or "")[:200]
         ct = str(data.get("content_type") or "")[:80]
-        key = (host, path, ct)
+        # `reason` / `blocked` 来自扩展侧 handleMaskAnomaly（打码失败上报）。
+        # 白名单强制：payload 源自页面上下文（不可信），不在白名单的一律归 `unknown`，
+        # 免得页面往事件库里注入任意字符串。缺省（老调用方）保持 unsupported_content_type。
+        reason = str(data.get("reason") or "")[:40]
+        if reason not in _EXT_WARN_REASONS:
+            reason = "unsupported_content_type" if not reason else "unknown"
+        blocked = bool(data.get("blocked"))
+        key = (host, path, ct, reason, blocked)
         now = time.time()
         if now - _ext_warn_seen.get(key, 0) < 10:
             return jsonify({"ok": True, "deduped": True})
@@ -8955,10 +8995,18 @@ def api_ext_warn():
                     _ext_warn_seen.pop(k, None)
         if _ext_cfg().get("ext_record_events", True):
             import transparent as tr
-            # force=True：与「已配置客户端」同一条可见性通道，保证这条不会被静默丢弃。
-            tr._emit_skip(host=host, method="POST", path=path or "/ext/warn",
-                          reason="unsupported_content_type", content_type=ct,
-                          force=True)
+            if blocked:
+                # 真拦了必须记 BLOCK：请求**没有上行**，与「原样直通」在事件页上是
+                # 两件事，写成 PASS 会让用户以为内容已经明文发出去了。
+                _emit_ext_block(reason, "", decision="blocked", block_source="ext_timeout",
+                                report_reason=reason,
+                                msg="扩展链路打码未在预算内完成（引擎可达但未返回），"
+                                    "已在浏览器侧阻断、未上行")
+            else:
+                # force=True：与「已配置客户端」同一条可见性通道，保证这条不会被静默丢弃。
+                tr._emit_skip(host=host, method="POST", path=path or "/ext/warn",
+                              reason=reason, content_type=ct,
+                              force=True)
         return jsonify({"ok": True})
     except Exception as e:
         # 可观测性失败绝不能反噬请求本身：只记异常类型名，不记 message（可能带正文片段）。
