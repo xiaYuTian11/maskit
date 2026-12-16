@@ -89,6 +89,7 @@ Beta is intended for testers, not a direct replacement for a team's stable gatew
 docker run -d --name maskit --restart unless-stopped \
   -p 127.0.0.1:5801:5801 -p 127.0.0.1:18701:18701 \
   -p 127.0.0.1:18702:18702 -p 127.0.0.1:18703:18703 \
+  -p 127.0.0.1:18704-18711:18704-18711 \
   -v maskit_data:/data ghcr.io/xiayutian11/maskit:latest
 ```
 Open `http://127.0.0.1:5801` to access the management dashboard.
@@ -168,7 +169,7 @@ python engine/panel.py     # default port 5801
 ## 🛠️ 1-Minute Quick Start
 
 Simply point your tool's **API Base URL** to Maskit's local port:
-> Default ports: OpenAI protocol `http://127.0.0.1:18701/v1` ｜ DeepSeek protocol `http://127.0.0.1:18702/v1` ｜ Anthropic protocol `http://127.0.0.1:18703`
+> Default ports: OpenAI protocol `http://127.0.0.1:18701/v1` ｜ DeepSeek protocol `http://127.0.0.1:18702/v1` ｜ Anthropic protocol `http://127.0.0.1:18703` ｜ Gemini public API `http://127.0.0.1:18704`
 
 ### 1. Cursor
 Open Cursor → `Settings` → `Models`:

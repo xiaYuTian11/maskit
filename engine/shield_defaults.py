@@ -113,7 +113,8 @@ DEFAULT_UPSTREAMS = [
         "port": 18701,
         "base_path": "/openai",
         "target": "https://api.openai.com",
-        "paths": ["/v1/chat/completions", "/v1/completions", "/v1/responses"],
+        "paths": ["/v1/chat/completions", "/v1/completions", "/v1/responses",
+                  "/v1/threads", "/v1/assistants"],
     },
     {
         "name": "deepseek",
@@ -127,7 +128,17 @@ DEFAULT_UPSTREAMS = [
         "port": 18703,
         "base_path": "/anthropic",
         "target": "https://api.anthropic.com",
-        "paths": ["/v1/messages"],
+        "paths": ["/v1/messages", "/v1/messages/count_tokens"],
+    },
+    {
+        # Gemini 公开 API（API Key / OAuth 均可）。路径前缀覆盖
+        # /v1beta/models/{model}:generateContent 与 :streamGenerateContent；
+        # 只预置公开 API，不把 Antigravity/CCPA 订阅通道混进来（那是 agy profile）。
+        "name": "gemini",
+        "port": 18704,
+        "base_path": "/gemini",
+        "target": "https://generativelanguage.googleapis.com",
+        "paths": ["/v1beta/models", "/v1beta/openai", "/v1/models"],
     },
 ]
 
@@ -138,10 +149,16 @@ DEFAULT_PATHS = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/threads",
+    "/v1/assistants",
     "/chat/completions",
     "/v1/responses",
     "/v1/rerank",
     "/rerank",
+    "/v1beta/models",
+    "/v1beta/openai",
+    "/v1/models",
 ]
 
 DEFAULT_TTL = 600

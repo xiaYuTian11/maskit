@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+### 更新摘要 / Summary
+
+- 现在 Codex 等工具用长连接方式对话时，也会逐条脱敏并还原，不再整条明文穿过本地代理。
+- 补齐 OpenAI、Claude、Gemini 三家及国内常见兼容服务的请求方式；后台任务轮询结果也能还原。
+- Long-lived coding-agent connections now get the same per-message masking as ordinary chat, and background task results are restored too.
+- Added fuller coverage for OpenAI, Claude, Gemini and common OpenAI-compatible providers.
+
+### 新增与修复 / Added and Fixed
+
+- 新增 Responses WebSocket 帧级脱敏与还原：支持 `response.create`、`response.steer`、`response.cancel`，非法/二进制帧丢弃并注入结构化错误；不支持路径在失败闭合模式下直接拒绝。
+- Added per-frame masking and restoration for Responses WebSocket, including `response.create`, `response.steer`, and `response.cancel`; invalid or binary frames are dropped with a structured error, and unsupported paths are rejected in fail-closed mode.
+- 补齐 OpenAI Responses 的 `reasoning_summary` / `refusal` 通道、DashScope / 讯飞星火 / 文心 ERNIE 原生流、Cohere 与 Assistants 文本通道，以及 GET 轮询资源到会话的映射。
+- Added OpenAI Responses summary/refusal channels, native streams for DashScope, Spark and ERNIE, Cohere and Assistants text channels, and GET-polling resource mapping back to the originating session.
+- 默认路由新增 Gemini 公开 API 与 Anthropic `count_tokens`；客户端管理新增 OpenAI、Anthropic、Gemini、DeepSeek、Qwen、Kimi、GLM、Ark、混元、千帆、硅基流动等供应商模板。
+- Added the Gemini public API and Anthropic `count_tokens` to default routes, plus provider presets for OpenAI, Anthropic, Gemini, DeepSeek, Qwen, Kimi, GLM, Ark, Hunyuan, Qianfan and SiliconFlow.
+- 新增真实 mitmdump + 本地 WebSocket 上游的端到端冒烟，并把 `websockets` 加入开发依赖。
+- Added an end-to-end smoke test using mitmdump and a local WebSocket upstream, with `websockets` added to development dependencies.
+
 ## [0.23.6] - 2026-12-13
 
 ### 更新摘要 / Summary

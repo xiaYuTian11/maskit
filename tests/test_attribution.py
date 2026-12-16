@@ -92,6 +92,9 @@ class BlockSourceStaticGuardTests(unittest.TestCase):
         calls = _emit_calls(self.tr_src, "RESTORE")
         self.assertTrue(calls, "RESTORE 发射点没找到")
         for kws in calls:
+            # WS 帧内还原不是 503，也没有 block_source 语义；用 ws_turn 区分。
+            if "ws_turn" in kws:
+                continue
             self.assertIn("block_source", kws)
 
     def test_fallback_placeholder_event_declares_fallback(self):
@@ -490,6 +493,11 @@ class EmittedFieldRegistrationTests(unittest.TestCase):
         # 它本来就不是本机的数据。
         "foreign": "外来/示例占位符数（非本机签发）：仅展示与自检",
         "restored_unique": "还原去重数：仅展示",
+        # Responses WS 的轮次元数据：只用于列表区分连接/轮次，导出没有稳定消费者。
+        "ws_turn": "WS 轮次序号：仅本机事件列表区分轮次",
+        "ws_status": "WS 轮次终态：仅本机展示（completed/failed/…）",
+        "dropped_fragments": "WS 连接结束时丢弃的半截占位符数：仅自检诊断",
+        "restored_tokens": "WS 本轮还原 token 数：仅展示（与 HTTP 的 restored 口径不同）",
         "masked_total": "本轮打码总数：仅展示",
         "new_count": "本轮新增映射数：仅展示",
         "suffix_reused": "后缀复用次数：仅诊断",

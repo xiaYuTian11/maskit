@@ -1739,7 +1739,12 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
             self.assertTrue(bash_ok, "MASKIT_BASH 指向的 bash 不可执行")
         if bash_ok:
             argv_prefix = shlex.split(bash.split("__MASKIT_CLI__")[0])
-            proc = subprocess.run(argv_prefix + ["echo", "ok"], capture_output=True, text=True, timeout=20)
+            # 片段里的 `env VAR=...` 是 POSIX 语义；Windows 上没有独立 env.exe，
+            # 必须交给探活过的 bash 执行。用 -c + shlex.quote 还原“整段 shell 命令”，
+            # 不能把 `env` 当成 bash 的脚本路径传进去（WSL 会报 cannot execute binary）。
+            script = " ".join(shlex.quote(part) for part in (argv_prefix + ["echo", "ok"]))
+            proc = subprocess.run([bash_exe, "-c", script],
+                                  capture_output=True, text=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("ok", proc.stdout)
             self.assertNotIn("pwned", proc.stdout)

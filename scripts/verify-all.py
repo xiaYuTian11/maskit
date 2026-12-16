@@ -37,6 +37,7 @@ GATES = [
     {"group": "python", "name": "Compile check", "cwd": ".", "argv": ["{python}", "-m", "py_compile", "@engine/*.py"]},
     {"group": "python", "name": "Unit tests", "cwd": ".", "argv": ["{python}", "-m", "unittest", "discover", "-s", "tests", "-t", "."]},
     {"group": "python", "name": "Smoke tests (stream)", "cwd": ".", "argv": ["{python}", "tests/smoke_stream.py"]},
+    {"group": "python", "name": "Smoke tests (websocket)", "cwd": ".", "argv": ["{python}", "tests/smoke_ws.py"]},
     {"group": "python", "name": "Smoke tests (egress)", "cwd": ".", "argv": ["{python}", "tests/smoke_egress.py"]},
     {"group": "python", "name": "Smoke tests (transport)", "cwd": ".", "argv": ["{python}", "tests/smoke_transport.py"]},
     # C1 接管的端到端验证：真实 mitmdump + takeover 上游，验「接管组上游连接数

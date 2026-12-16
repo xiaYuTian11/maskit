@@ -124,18 +124,46 @@ const CLIENT_TYPE_PRESETS: Record<string, { labelKey: string; paths: string[] }>
   },
   openai: {
     labelKey: 'settings.clientType.openai',
-    paths: ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/embeddings', '/v1/rerank', '/rerank', '/v1/models'],
+    paths: ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/threads', '/v1/assistants', '/v1/embeddings', '/v1/rerank', '/rerank', '/v1/models'],
   },
   anthropic: {
     labelKey: 'settings.clientType.anthropic',
-    paths: ['/v1/messages', '/v1/complete'],
+    paths: ['/v1/messages', '/v1/messages/count_tokens', '/v1/complete'],
   },
   gemini: {
     labelKey: 'settings.clientType.gemini',
-    paths: ['/v1/models', '/v1beta/models'],
+    paths: ['/v1/models', '/v1beta/models', '/v1beta/openai'],
   },
   custom: { labelKey: 'settings.clientType.custom', paths: [] },
 }
+
+// 供应商模板：只填官方 base URL / 常用路径 / 默认本地端口，用户仍可逐项改。
+// 目的不是替用户决定路由，而是把「国内 OpenAI 兼容厂商也要手填 host」这一步
+// 从猜端点变成点一下；不把它们的域名塞进默认上游，避免无谓地多开监听端口。
+type ProviderPreset = {
+  id: string
+  labelKey: string
+  name: string
+  target: string
+  port: number
+  basePath: string
+  paths: string[]
+  clientType: string
+}
+
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  { id: 'openai', labelKey: 'settings.provider.openai', name: 'OpenAI', target: 'https://api.openai.com', port: 18701, basePath: '/openai', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/threads', '/v1/assistants'] },
+  { id: 'anthropic', labelKey: 'settings.provider.anthropic', name: 'Anthropic', target: 'https://api.anthropic.com', port: 18703, basePath: '/anthropic', clientType: 'anthropic', paths: ['/v1/messages', '/v1/messages/count_tokens'] },
+  { id: 'gemini', labelKey: 'settings.provider.gemini', name: 'Google Gemini', target: 'https://generativelanguage.googleapis.com', port: 18704, basePath: '/gemini', clientType: 'gemini', paths: ['/v1beta/models', '/v1beta/openai', '/v1/models'] },
+  { id: 'deepseek', labelKey: 'settings.provider.deepseek', name: 'DeepSeek', target: 'https://api.deepseek.com', port: 18702, basePath: '/deepseek', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/completions'] },
+  { id: 'qwen', labelKey: 'settings.provider.qwen', name: '阿里云百炼', target: 'https://dashscope.aliyuncs.com/compatible-mode', port: 18705, basePath: '/qwen', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/models'] },
+  { id: 'kimi', labelKey: 'settings.provider.kimi', name: '月之暗面 Kimi', target: 'https://api.moonshot.cn', port: 18706, basePath: '/kimi', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/models'] },
+  { id: 'glm', labelKey: 'settings.provider.glm', name: '智谱 GLM', target: 'https://open.bigmodel.cn/api/paas', port: 18707, basePath: '/glm', clientType: 'openai', paths: ['/v4/chat/completions', '/v4/models'] },
+  { id: 'ark', labelKey: 'settings.provider.ark', name: '火山方舟', target: 'https://ark.cn-beijing.volces.com/api', port: 18708, basePath: '/ark', clientType: 'openai', paths: ['/v3/chat/completions', '/v3/models'] },
+  { id: 'hunyuan', labelKey: 'settings.provider.hunyuan', name: '腾讯混元', target: 'https://api.hunyuan.cloud.tencent.com', port: 18709, basePath: '/hunyuan', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/models'] },
+  { id: 'qianfan', labelKey: 'settings.provider.qianfan', name: '百度千帆', target: 'https://qianfan.baidubce.com', port: 18710, basePath: '/qianfan', clientType: 'openai', paths: ['/v2/chat/completions'] },
+  { id: 'siliconflow', labelKey: 'settings.provider.siliconflow', name: '硅基流动', target: 'https://api.siliconflow.cn', port: 18711, basePath: '/siliconflow', clientType: 'openai', paths: ['/v1/chat/completions', '/v1/models'] },
+]
 
 // 跨协议常用端点推荐池：确保用户无论选什么模板，都能随手一点自由组合，轻松支持多协议聚合网关
 const QUICK_SUGGESTED_PATHS = [
@@ -211,6 +239,7 @@ function UpstreamForm({
   const [form, setForm] = useState<UpstreamConfig>({ ...initial })
   const set = (k: keyof UpstreamConfig, v: unknown) => setForm((f) => ({ ...f, [k]: v }))
   const [clientType, setClientType] = useState<string>(detectClientType(initial))
+  const [presetId, setPresetId] = useState<string>('')
   const [newPath, setNewPath] = useState('')
   const [newHeaderKey, setNewHeaderKey] = useState('')
   const [newHeaderVal, setNewHeaderVal] = useState('')
@@ -239,6 +268,21 @@ function UpstreamForm({
     if (p && p.paths.length > 0) {
       set('paths', [...p.paths])
     }
+  }
+
+  const applyProviderPreset = (id: string) => {
+    setPresetId(id)
+    const p = PROVIDER_PRESETS.find((x) => x.id === id)
+    if (!p) return
+    setForm((f) => ({
+      ...f,
+      name: p.name,
+      target: p.target,
+      port: p.port,
+      base_path: p.basePath,
+      paths: [...p.paths],
+    }))
+    setClientType(p.clientType)
   }
 
   const togglePath = (p: string) => {
@@ -328,6 +372,18 @@ function UpstreamForm({
                 ))}
               </SelectContent>
             </Select>
+          </div>
+          <div className="min-w-0">
+            <Label className="text-xs">{t('settings.upstream.providerPreset')}</Label>
+            <Select value={presetId} onValueChange={applyProviderPreset}>
+              <SelectTrigger className="mt-1 h-8 text-xs"><SelectValue placeholder={t('settings.upstream.providerPresetPh')} /></SelectTrigger>
+              <SelectContent>
+                {PROVIDER_PRESETS.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>{t(p.labelKey)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="mt-1 text-2xs text-muted-foreground">{t('settings.upstream.providerPresetHint')}</p>
           </div>
           <div>
             <Label className="text-xs">{t('settings.upstream.targetBaseUrl')}</Label>
@@ -943,7 +999,9 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   }, [activeTab, embeddedTab])
   const nextPort = useMemo(() => {
     const used = new Set(upstreams.map((u) => u.port))
-    for (let p = 18704; p <= 18799; p++) {
+    // 18704 已被内置 Gemini 上游占用；从 18701 起找第一个空闲端口，
+    // 既兼容旧配置缺省项，也不会把新客户端默认值撞到 Gemini 上。
+    for (let p = 18701; p <= 18799; p++) {
       if (!used.has(p)) return p
     }
     return 18711

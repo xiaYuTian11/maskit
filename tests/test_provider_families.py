@@ -1,0 +1,186 @@
+"""Provider-family protocol coverage: Gemini, Responses extras, domestic SSE.
+
+这些用例只调用透明层的纯函数（_sse_text_slots / _restore_sse_body /
+_restore_sse_data），不启动 mitmproxy，也不访问网络。
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+import transparent as tr
+
+
+TOKEN = "{" + "{NAME_bcdfgh" + "}" + "}"
+ORIGINAL = "Alice Example"
+
+
+def sse(*events):
+    return ("\n\n".join("data: " + json.dumps(e, ensure_ascii=False) for e in events)
+            + "\n\n").encode("utf-8")
+
+
+class ProviderFamilyTests(unittest.TestCase):
+    def setUp(self):
+        patchers = [
+            mock.patch.object(tr, "sessions", {}),
+            mock.patch.object(tr, "_RECENT_FWD", {}),
+            mock.patch.object(tr, "_RECENT_REV", {}),
+        ]
+        for p in patchers:
+            p.start()
+            self.addCleanup(p.stop)
+        self.sid = "provider-family-test"
+        tr._new_session(self.sid)
+        tr.sessions[self.sid]["fwd"][ORIGINAL] = TOKEN
+        tr.sessions[self.sid]["rev"][TOKEN] = ORIGINAL
+
+    def restore_body(self, raw):
+        return tr._restore_sse_body(raw, self.sid).decode("utf-8")
+
+    def test_default_routes_include_gemini_public_api(self):
+        old = (tr.CAPTURE_MODE, tr.TARGET_DOMAINS, tr.API_PATHS)
+        tr.CAPTURE_MODE = "explicit"
+        tr.TARGET_DOMAINS = list(tr.DEFAULT_DOMAINS)
+        tr.API_PATHS = list(tr.DEFAULT_PATHS)
+        try:
+            self.assertTrue(tr.is_target(
+                "generativelanguage.googleapis.com",
+                "/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
+            self.assertTrue(tr.is_target(
+                "generativelanguage.googleapis.com",
+                "/v1beta/models/gemini-2.5-pro:generateContent"))
+            self.assertTrue(tr.is_target(
+                "generativelanguage.googleapis.com",
+                "/v1beta/openai/chat/completions"))
+            self.assertTrue(tr.is_target(
+                "api.anthropic.com", "/v1/messages/count_tokens"))
+            self.assertTrue(tr.is_target(
+                "api.openai.com", "/v1/threads/thread_123/runs"))
+            self.assertTrue(tr.is_target(
+                "api.openai.com", "/v1/assistants"))
+        finally:
+            tr.CAPTURE_MODE, tr.TARGET_DOMAINS, tr.API_PATHS = old
+
+    def test_gemini_candidates_split_across_chunks_restore(self):
+        raw = sse(
+            {"candidates": [{"content": {"parts": [{"text": TOKEN[:7]}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": TOKEN[7:]}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": " done"}]},
+                             "finishReason": "STOP"}]},
+        )
+        out = self.restore_body(raw)
+        self.assertIn(ORIGINAL, out)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_gemini_full_json_restore(self):
+        body = json.dumps({"candidates": [{"content": {"parts": [{"text": TOKEN}]}}]})
+        out = tr._restore_json_body(
+            body.encode("utf-8"), self.sid, "generativelanguage.googleapis.com",
+            "POST", "/v1beta/models/gemini-2.5-flash:generateContent",
+            "application/json")
+        self.assertIn(ORIGINAL, out.decode("utf-8"))
+        self.assertNotIn(TOKEN, out.decode("utf-8"))
+
+    def test_dashscope_nested_output_choices_restore(self):
+        raw = sse(
+            {"output": {"choices": [{"index": 0, "delta": {"content": TOKEN[:7]}}]}},
+            {"output": {"choices": [{"index": 0, "delta": {"content": TOKEN[7:]}}]}},
+            {"output": {"choices": [{"index": 0, "delta": {},
+                                     "finish_reason": "stop"}]}},
+        )
+        out = self.restore_body(raw)
+        self.assertIn(ORIGINAL, out)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_spark_text_array_restore(self):
+        raw = sse(
+            {"payload": {"choices": {"text": [{"content": TOKEN[:7]}]}}},
+            {"payload": {"choices": {"text": [{"content": TOKEN[7:]}]}}},
+            {"payload": {"choices": {"status": 2, "text": []}}},
+        )
+        out = self.restore_body(raw)
+        self.assertIn(ORIGINAL, out)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_ernie_result_restore(self):
+        raw = sse(
+            {"result": TOKEN[:7], "is_end": False},
+            {"result": TOKEN[7:], "is_end": True},
+        )
+        out = self.restore_body(raw)
+        self.assertIn(ORIGINAL, out)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_assistants_object_delta_restore(self):
+        # 真实 SSE 的 event: 行不在 JSON 里；只认 data.event 会漏掉这条通道。
+        raw = sse(
+            {"object": "thread.message.delta",
+             "delta": {"content": [{"index": 0, "type": "text",
+                                    "text": {"value": TOKEN[:7]}}]}},
+            {"object": "thread.message.delta",
+             "delta": {"content": [{"index": 0, "type": "text",
+                                    "text": {"value": TOKEN[7:]}}]}},
+            {"object": "thread.message.completed",
+             "data": {"object": "thread.message", "content": [
+                 {"type": "text", "text": {"value": TOKEN}}]}},
+        )
+        out = self.restore_body(raw)
+        self.assertIn(ORIGINAL, out)
+        self.assertNotIn(TOKEN[:7], out)
+
+    def test_responses_reasoning_summary_and_refusal_restore(self):
+        for kind, field in (("reasoning_summary_text", "delta"), ("refusal", "delta")):
+            with self.subTest(kind=kind):
+                raw = sse(
+                    {"type": f"response.{kind}.delta", "output_index": 0,
+                     field: TOKEN[:7]},
+                    {"type": f"response.{kind}.delta", "output_index": 0,
+                     field: TOKEN[7:]},
+                    {"type": f"response.{kind}.done", "output_index": 0,
+                     "text" if kind.startswith("reasoning") else "refusal": ORIGINAL},
+                )
+                out = self.restore_body(raw)
+                self.assertIn(ORIGINAL, out)
+                self.assertNotIn(TOKEN[:7], out)
+
+    def test_choices_of_tolerates_malformed_and_nested(self):
+        self.assertEqual(tr._choices_of({"choices": True}), [])
+        self.assertEqual(tr._choices_of({"choices": 1}), [])
+        nested = [{"index": 0}]
+        self.assertEqual(tr._choices_of({"output": {"choices": nested}}), nested)
+
+    def test_get_polling_mapping_round_trip(self):
+        with mock.patch.object(tr, "_POLL_SESSIONS", {}):
+            tr._register_poll_ids(
+                {"id": "resp_test123", "object": "response", "status": "in_progress"},
+                self.sid, "/v1/responses")
+            self.assertEqual(
+                tr._poll_sid_for_path("/v1/responses/resp_test123"), self.sid)
+            self.assertTrue(tr.sessions[self.sid].get("poll_live"))
+
+
+    def test_poll_session_routes_background_response_by_resource_id(self):
+        sid = "poll-http"
+        tr._new_session(sid)
+        tr._register_poll_ids(
+            {"id": "resp_123", "status": "in_progress"}, sid, "/v1/responses")
+        self.assertEqual(tr._poll_sid_for_path("/v1/responses/resp_123"), sid)
+        self.assertTrue(tr.sessions[sid].get("poll_live"))
+
+        # 已完成的普通响应不进入 24h 保留池；后续 GET 仍按常规会话生命周期处理。
+        sid2 = "poll-done"
+        tr._new_session(sid2)
+        tr._register_poll_ids(
+            {"id": "resp_done", "status": "completed"}, sid2, "/v1/responses")
+        self.assertNotEqual(tr._poll_sid_for_path("/v1/responses/resp_done"), sid2)
+
+    def test_poll_lookup_ignores_non_resource_paths(self):
+        self.assertIsNone(tr._poll_sid_for_path("/v1/responses"))
+        self.assertIsNone(tr._poll_sid_for_path("/v1/models"))
+
+
+if __name__ == "__main__":
+    unittest.main()

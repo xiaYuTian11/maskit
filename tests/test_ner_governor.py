@@ -326,7 +326,8 @@ class BudgetWaitTests(unittest.TestCase):
     def test_zero_wait_falls_back_to_old_skip_behaviour(self):
         """`MASKIT_NER_WAIT_MS=0`：退回“立即跳过”的旧行为（可回退开关）。"""
         self._drain_bucket()
-        with mock.patch.object(ner, "_NER_BUDGET_WAIT_MS", 0), \
+        with mock.patch.object(ner, "_bucket_take", return_value=False), \
+             mock.patch.object(ner, "_NER_BUDGET_WAIT_MS", 0), \
              mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
                                lambda: time.monotonic() + 30.0), \
@@ -361,7 +362,8 @@ class BudgetWaitTests(unittest.TestCase):
         多花时间、仍不做识别，还占住一个脱敏 worker。
         """
         self._drain_bucket()
-        with mock.patch.object(ner, "_init_ner", lambda: True), \
+        with mock.patch.object(ner, "_bucket_take", return_value=False), \
+             mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
                                lambda: time.monotonic() + 1.0), \
              mock.patch.object(ner, "_decode_chunks", lambda text, deadline: ([], True)):

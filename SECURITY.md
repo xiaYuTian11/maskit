@@ -207,6 +207,12 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 | `MASKIT_CONNECT_KILL` | `1` | 握手预算的**执行开关**：`0` = 退回纯观测（照常统计与归因，只是不落刀） | 只影响上一行的熔断动作，不能把预算设成 0 来关闸以外的行为；`MASKIT_CONNECT_STALL_S=0` 时本开关自动失效。取消动作要求候选 task **恰好一个**（按 mitmproxy 自己的 task 名 + 客户端 peername 匹配），匹配到 0 个或多个时一律不动手，只在 metrics 的 `connect.kills` 记 `no_task` / `ambiguous` |
 | `MASKIT_SSE_IDLE_S` | `120`（`0` = 关闸只观测） | 响应**首包之后**的连续静默预算（秒）：超预算就取消这条客户端连接，不再替客户端把一条已死的连接握到 mitmproxy 默认的 `tcp_timeout`（600 s） | 判据是**空闲间隔**而不是总时长（库里存在跑满 646 s 的合法长生成），首包之前的静默一律不管（推理模型几分钟不出首包是合法的）。建议值向 runtime metrics 的 `stream_idle.max_gap_s`（本机实测最大块间隔）要，不要拍 |
 | `MASKIT_SSE_IDLE_KILL` | `1` | 静默流熔断的**执行开关**：`0` = 退回纯观测（照常统计，只是不断连接） | 只影响上一行的动作。动手前要求候选 task **恰好一个**（按 mitmproxy 自己的 task 名 + 客户端 peername 匹配），0 个或多个一律不动手，只在 metrics 的 `stream_idle.kills` 记 `no_task` / `ambiguous` |
+| `MASKIT_WS_ENABLED` | `1` | Responses WebSocket 逐帧脱敏总开关。`0` 时在 `fail_closed=true` 下握手直接 403；只有在显式关闭 `fail_closed` 时才按透明直通处理 | 关闭它不会把 WS 变成“部分脱敏”：要么逐帧接管，要么明确拒绝/显式直通，不存在只处理握手不处理帧的中间态 |
+| `MASKIT_WS_MAX_CONNECTIONS` | `64` | 同时接管的 Responses WS 连接上限；满了新握手返回 503 `ws_connection_limit` | 每连接独立会话与 turn 记账，不设上限会把内存与长连接 fd 交给上游决定 |
+| `MASKIT_WS_MAX_TURNS` | `256` | 单条 WS 连接内保留的 turn 数上限，超出淘汰最旧 turn | 只淘汰历史记账，不影响当前 turn；用于防止超长连接内存无界增长 |
+| `MASKIT_WS_IDLE_S` | `43200`（12 小时） | WS 连接的寿命/空闲双重硬上限（秒） | 长时间没有任何活动帧会回收；即使一直有帧，单条连接超过 12 小时也会回收，避免长连接把会话与 fd 永久钉住 |
+| `MASKIT_POLL_MAX` | `512` | background / GET 轮询资源映射表的条数上限 | 只影响“资源 ID → 脱敏会话”的保留量，不影响请求本身是否被拦截 |
+| `MASKIT_POLL_TTL_S` | `86400`（24 小时） | GET 轮询映射的存活时间（秒） | 超过后轮询响应按普通 GET 处理（不还原）；需要更长后台任务的用户可调大，代价是会话表更久不释放 |
 | `MASKIT_UPSTREAM_RETRY` | `2` | TCP 建连失败后的**内部重试次数上限**（含首次，`2` = 最多重试 1 次）。在 `TunnelLayer._handle_command` 层拦截 `OpenConnection`：首次 TCP 握手被 C3 熔断或网络层拒绝时，重置连接状态后立即重试一次，客户端**看不到 502**。TLS 失败不重试（证书错误不可重试） | `1` = 完全关闭重试（退回 C3 的快速 502 行为）；与 C3 叠加后有效失败率从 2.4% 降到约 0.06%（2.4% × 2.4%）。每次重试都会经历完整的 C3 预算（最坏 15s + 15s = 30s），但重试在同一个客户端连接内完成，不新建客户端 TCP |
 | `MASKIT_NER_CONCURRENCY` | 按核数自适应 | NER 同时推理数上限（信号量） | 过高会把 CPU 吃满，导致规则扫描与事件循环饥饿 |
 | `MASKIT_NER_BUDGET` | 按**实际可用核数**自适应（`有效核数 × 750`，下限 50） | NER 每秒可用的 **CPU 毫秒**预算（令牌桶）。按「推理墙钟 × 推理线程数」计费，不是按墙钟——旧口径按墙钟计时，同样的预算实测实际吃了近两倍 CPU | 预算用尽时**降级但不断链**：先在短窗口内等（见下一行），等不到就跳过并记 `global_throttled`（自检 S22 可见）。单条估价仍会**夹到桶容量**（否则长文本永远进不了识别），但结算会**追缴**实际超支（允许余额为负）——所以这是真的 CPU 上限，不是纸面上的数字 |
@@ -284,6 +290,31 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 - **这是漏检面，如实上报**：命中豁免时计数进 MASK 事件的 `signed_blocks_skipped`（本版起覆盖全部载体），不静默跳过；事件页显示的该数字就是「按协议契约故意未扫」的块数，被豁免块内部不做任何扫描。
 - **响应侧共口径**：还原的"不还原块类型"集合由同一张契约表导出；整包 / 压缩回退还原、SSE 增量兜底、NDJSON 非槽位字段都走同一个 `_restore_tree` 判定，因此思考轨迹与签名型推理在客户端显示为占位符形态，而无签名约束的推理通道（OpenAI `reasoning_content`、`reasoning.summary`）照常还原。
 - **不声明的保证**：协议识别是**结构性**的（键名 + 父键 + 角色 + 真实数组），没有叠加 HTTP 路径与配置协议做联合识别；未知结构一律退回原来的保守扫描，不因"不认识"而放宽。
+
+### 请求方式覆盖边界（当前版本起）
+
+这张表是「哪些请求方式真的逐字节过脱敏/还原管线」的诚实清单；不在表内的形态不得按"应该兼容"理解。
+
+| 请求方式 | 覆盖 | 说明 |
+|---|---|---|
+| OpenAI Chat Completions / Responses HTTP JSON | ✅ | `POST /v1/chat/completions`、`/v1/completions`、`/v1/responses`；请求树全字符串扫描，响应整包还原。 |
+| OpenAI Responses WebSocket | ✅ | `wss://api.openai.com/v1/responses`；客户端 `response.create` / `response.steer` / `response.cancel` 逐帧脱敏，服务端事件逐帧还原。非法二进制帧、非 JSON 帧、未实现协议一律丢弃并注入结构化 error，连接进入 blocked；不把原文放行。 |
+| OpenAI background / GET 轮询 | ✅（文本） | `background:true` 的创建响应登记 response id；`GET /v1/responses/{id}`、`/v1/batches`、`/v1/files`、`/v1/threads`、`/v1/vector_stores` 等资源路径命中同一会话后还原 JSON。登记了轮询资源 ID 的会话受 24 小时硬上限与 512 条映射上限约束；未登记资源 ID 的普通同步响应仍按 `session_ttl` 回收。 |
+| Anthropic Messages HTTP/SSE | ✅ | `/v1/messages`、`/v1/messages/count_tokens`；`text` / `input_json_delta` 等增量槽位与整包路径共用既有管线；`thinking_delta` 与 `signature` 覆盖的思考块按协议契约整块只读，不建还原槽位。 |
+| Gemini 公开 API HTTP/SSE | ✅ | `/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（含 `?alt=sse`）、`/v1/models`；另覆盖 `/v1beta/openai/` 的 OpenAI 兼容入口（按 OpenAI Chat Completions 形状处理）。`candidates[].content.parts[].text` 跨 chunk 还原，`thoughtSignature` 按协议契约只读。 |
+| OpenAI Assistants HTTP/SSE | ✅（文本） | `/v1/threads`、`/v1/assistants` 及其子资源；`thread.message.delta`（JSON 里的 `object` 字段，不依赖 SSE 的 `event:` 行）按 `asst.{index}.text` 通道缓冲还原，`thread.message.completed` 收尾。文件上传/下载内容仍不在文本管线内。 |
+| OpenAI 兼容的国内厂商 | ✅（需路由） | Qwen/DashScope 兼容模式、Kimi、GLM、Ark/豆包、混元、千帆 v2、硅基流动等只要 base URL + path 被配置为上游，就与 OpenAI 走同一条 JSON/SSE 管线；面板「供应商模板」可一键填入官方地址。默认只预置 OpenAI / DeepSeek / Anthropic / Gemini 四个上游，未配置的 host 不会被自动拦截。 |
+| DashScope / 讯飞星火 / 文心 ERNIE 原生 SSE | ✅（文本） | 已补 `output.choices`、`payload.choices`、`result` 槽位与终点判据；未做真实厂商账号联调，属于"按公开协议实现、按单测锁定"的覆盖。 |
+| OpenAI Realtime / Gemini Live（WSS 音频） | ❌ | 不是 Responses 文本事件；`/v1/realtime`、Gemini Live 的音频/控制帧会被 fail-closed 拒绝（默认 403），不会以"支持 WS"名义放行明文。 |
+| Bedrock eventstream / SigV4 | ❌ | 二进制 eventstream 与 AWS 签名不在当前管线内；需要单独实现帧解析与签名保持。 |
+| Anthropic Batch 结果 JSONL / 下载文件内容 | ❌ | Batch 结果、Files 下载、音频/视频/PDF/Office 内联二进制不做内容还原；文本 JSON 响应仍会还原。 |
+| 多模态内联二进制（图片/音频/PDF/Office base64） | ❌ | 代理链路不解析这些载体的内部内容；需要文件脱敏工作台或扩展上传路径，不能把"请求整体过了代理"当成"文件内容已脱敏"。 |
+| HTTP/2 extended CONNECT 形态的 WebSocket | ❌（显式拒绝） | 只覆盖普通 HTTP/1.1 `Upgrade: websocket`；RFC 8441 的 `:protocol=websocket` 在 `fail_closed=true` 下返回 403 `ws_http2_unsupported`，不会把帧当普通请求放行；只有显式关闭 `fail_closed` 才直通。 |
+| 超过 32 MiB 的 WebSocket 单帧 | ❌（阻断） | 与 HTTP body 上限同一口径：`ws_frame_too_large`，丢帧 + 注入 error；不会"只扫前 N 字节"后放行。 |
+
+WebSocket 的失败闭合语义（默认 `fail_closed=true`）：不支持路径 → 握手 403；帧脱敏/还原异常 → `drop + inject error` 并 blocked；单连接上限 64、单连接寿命/空闲硬上限 12 小时；这些限制只影响可用性，不会把未脱敏帧送出去。显式关闭 `fail_closed` 时，未配置路径/未实现协议才允许退回透明直通（此时不再声称脱敏）。
+
+Codex 的覆盖口径：使用 API Key、把 `OPENAI_BASE_URL` 指到本机 `18701/v1` 的 Codex，走 `/v1/responses`（HTTP 或 WS）已覆盖；ChatGPT 订阅登录使用的 `chatgpt.com/backend-api/codex` 不属于默认上游，需要自行新增 host/path，且其 OAuth 流程不在本代理内。
 
 **不引入「永久不可发送」路径，也不做来源登记（§A3，2026-10-03）**：
 

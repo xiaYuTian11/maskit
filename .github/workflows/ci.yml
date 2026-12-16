@@ -53,9 +53,10 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -t .
 
-      - name: Smoke tests (stream, egress, transport & takeover)
+      - name: Smoke tests (stream, websocket, egress, transport & takeover)
         run: |
           python tests/smoke_stream.py
+          python tests/smoke_ws.py
           python tests/smoke_egress.py
           python tests/smoke_transport.py
           python tests/smoke_takeover.py
