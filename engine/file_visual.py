@@ -108,7 +108,10 @@ def _detect_boxes(image_bytes, img, sid, deadline=None):
     try:
         rects, stats = vr._locator.locate(
             blocks, lambda t: tr.mask_body(t, sid), img=img,
-            recognize=vr._recognize, deadline=eff_deadline)
+            recognize=vr._recognize, deadline=eff_deadline,
+            # 与图片链路同口径：快通道（只识别）不含实体时用完整 det+rec 复核一次，
+            # 否则"快通道读错一位"会被误判成 locate_failed（整页失败）
+            recognize_slow=vr._recognize_full)
     except Exception as e:
         raise PageOcrFailed(str(e))
     if stats.get("failed"):

@@ -314,6 +314,12 @@ export function EventDetailDialog({
           className: 'bg-warning/15 text-warning-ink',
           desc: t('detail.stageScanWarnDesc'),
         }
+      case 'EGRESS_NOTE':
+        return {
+          label: t('evt.egressNote'),
+          className: 'bg-warning/15 text-warning-ink',
+          desc: t('detail.stageEgressNoteDesc'),
+        }
       default:
         return {
           label: meta.labelKey ? t(meta.labelKey) : (meta.label || event.type),
@@ -460,6 +466,22 @@ export function EventDetailDialog({
                   n: String(event.vision_masked ?? 0),
                   cover: String(event.vision_covered ?? 0),
                   ms: formatDuration(event.vision_ms),
+                })}
+              </p>
+            )}
+            {/* 按片降级：有内容没经过 OCR（长图坏片）与整图被省略是两件不同的事，
+                分开提示。前者仍能看到大部分内容，后者这张图彻底看不到了。 */}
+            {(event.vision_degraded_tiles ?? 0) > 0 && (
+              <p className="text-xs text-warning-ink">
+                {tf('detail.visionDegradedTiles', {
+                  n: String(event.vision_degraded_tiles ?? 0),
+                })}
+              </p>
+            )}
+            {(event.vision_placeholder ?? 0) > 0 && (
+              <p className="text-xs text-warning-ink">
+                {tf('detail.visionPlaceholder', {
+                  n: String(event.vision_placeholder ?? 0),
                 })}
               </p>
             )}

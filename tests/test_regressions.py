@@ -4819,6 +4819,26 @@ class ConfigHotReloadFieldTests(unittest.TestCase):
         self._reload_with({"sensitive_word_whole": [" 重庆 ", "", "  ", "AI"]})
         self.assertEqual(tr.SENSITIVE_WORD_WHOLE, {"重庆", "AI"})
 
+    def test_ner_require_complete_reaches_the_engine(self):
+        """「语义检测必须完整」必须真到引擎，而不是只写进 config.json。
+
+        true → 引擎侧开；false/缺省 → 引擎侧关（严格模式命中 degraded 会 503，
+        缺省必须是关，不能因为「读不到键」把它意外打开）。
+
+        2026-12-14 真机复盘：面板开着、config.json 里也是 true，但
+        `_read_settings()` 没返回这个键 → `NER_REQUIRE_COMPLETE` 恒 False，
+        事件库里 336 条带 `budget_exhausted` / `deadline` 的降级请求一条都没被拦
+        （`semantic_incomplete` 事件 0 条）。与 `sensitive_word_whole`、`log_mode`
+        是同一类断链：开关写了，没人读。
+        """
+        self._reload_with({"ner_require_complete": True})
+        self.assertIs(tr.NER_REQUIRE_COMPLETE, True)
+        self._reload_with({"ner_require_complete": False})
+        self.assertIs(tr.NER_REQUIRE_COMPLETE, False)
+        self._reload_with({})
+        self.assertIs(tr.NER_REQUIRE_COMPLETE, False,
+                      "缺省必须是关：严格模式会直接把请求 503 掉")
+
 
 class DangerousActionSignalTests(unittest.TestCase):
     """S9 危险动作检测（2026-08-15 用户提出后新增）。

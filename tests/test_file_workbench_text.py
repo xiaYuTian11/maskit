@@ -370,7 +370,9 @@ class CarrierTests(unittest.TestCase):
             apply(mgr1, j2)
             self.assertEqual(out_bytes(mgr1, j2), src2)
 
-            # 3. 矢量格式(.emf)与损坏 PNG → 替换成中性灰占位图并带告警
+            # 3. 矢量格式(.emf)与损坏 PNG → 替换成"已省略"说明图并带告警
+            #    （2026-12-15 V2：不再涂成一片灰 —— 灰块什么信息都没有，说明图至少
+            #     能告诉用户这张图为什么被换掉；安全口径不变：原图一个字节都不上行）
             j3 = ready_docx(mgr1, filename="矢量损坏.docx",
                             entries=clean_entries,
                             extra={"word/media/image1.emf": b"FAKEEMF",
@@ -378,11 +380,24 @@ class CarrierTests(unittest.TestCase):
             scan(mgr1, j3)
             self.assertEqual(j3.coverage.get("covered_embedded_images"), 2)
             self.assertIn("embedded_images_covered", j3.warnings)
+            # 坏图的状态口径必须是「说明图」而不是「整图遮盖」（2026-12-16）：
+            # 两者对用户是不同的事（一个图还在、一个图没了），统计与日志要能分开。
+            old_mode = vr._COVER_MODE
+            vr._COVER_MODE = vr._COVER_MODE_TILE
+            try:
+                _blob, _hits, _status = fc._mask_embedded_image(
+                    b"CORRUPT", "word/media/image2.png", j3, {})
+            finally:
+                vr._COVER_MODE = old_mode
+            self.assertEqual(_status, vr.ST_PLACEHOLDER)
             apply(mgr1, j3)
             with zipfile.ZipFile(io.BytesIO(out_bytes(mgr1, j3))) as zout:
                 for mname in ("word/media/image1.emf", "word/media/image2.png"):
-                    with Image.open(io.BytesIO(zout.read(mname))) as pim:
-                        self.assertEqual(pim.getpixel((10, 10)), vr._FILL)
+                    blob = zout.read(mname)
+                    self.assertNotEqual(blob, b"FAKEEMF")
+                    self.assertNotEqual(blob, b"CORRUPT")
+                    with Image.open(io.BytesIO(blob)) as pim:
+                        self.assertGreater(pim.size[0], 0, "必须是一张能打开的位图")
 
             # 4. OCR 不可用 → 跳过内嵌图并告警，但正文照常脱敏
             fc._ocr_ready = lambda cfg=None: (False, "ocr_runtime_missing")

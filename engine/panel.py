@@ -291,6 +291,14 @@ try:
     _START_READY_TIMEOUT = int(os.environ.get("MASKIT_START_READY_TIMEOUT", "60").strip() or "60")
 except Exception:
     _START_READY_TIMEOUT = 60
+# 订阅通道失败日志的**连续失败阈值**（2026-12-14 降噪）。
+#
+# 出口代理抖动时 `_subscription_watchdog` 每 5~30s 重建一次 sidecar：旧实现每次
+# 失败记「不可用」、每次成功记「已恢复」，真机单日 812 行 —— 用户翻日志只能看到
+# 同一句话反复刷屏，反而看不见真正的失败。连续失败到这个次数才记一行
+# （配合 watchdog 的 5/10/20/30s 退避 ≈ 1 分钟内暴露），恢复只有在「曾记过失败」
+# 时才记，抖动不再产生成对的噪声。
+_SUB_LOG_AFTER_FAILURES = 3
 ENV_BACKUP_PATH = ROOT / "shield-env-backup.json"
 EVENT_LOG_PATH = LEGACY_JSONL_PATH
 # 面板监听地址：默认仅本机；设置页「局域网访问」开关（config.lan_access）打开后
@@ -637,6 +645,22 @@ def _origin_ok():
     return origin.lower() in {f"http://127.0.0.1:{PANEL_PORT}", f"http://localhost:{PANEL_PORT}"}
 
 
+# 控制面拒绝日志的降噪窗口（秒）。
+#
+# 真机背景（2026-12-14）：engine.log 单日 2158 行里 714 行是
+# `拒绝 GET /api/... invalid_token` —— Tauri 壳启动早于 `proxy_token` 就绪时，
+# 前端会带着空 token 轮询面板，每次都被 403 记一行。那不是攻击信号，是启动竞态；
+# 一行一条只会把真正的安全拒绝淹掉。
+#
+# 只对 `invalid_token` 降噪：`host_rejected` / `origin_rejected` 是可疑来源的
+# 直接证据，出现频率本就极低，全量保留。窗口内被抑制的条数累加到下一条日志，
+# 所以「一共拒了多少次」仍然可查（与事件层 SCAN_WARN/EGRESS 同一纪律）。
+_REJECT_LOG_WINDOW_S = 300
+_REJECT_LOG_THROTTLED = frozenset({"invalid_token"})
+_REJECT_LOG_SEEN = {}
+_REJECT_LOG_SEEN_MAX = 256
+
+
 def _guard_reject(reason, resp, status=403):
     """拒绝控制面请求时留一条**结构化**日志。
 
@@ -645,8 +669,30 @@ def _guard_reject(reason, resp, status=403):
     连长度都不记（长度也是信息）。
     """
     try:
-        _emit_log(f"[panel] 拒绝 {request.method} {request.path} reason={reason} "
-                  f"host={request.headers.get('Host', '')} origin={request.headers.get('Origin', '')}")
+        _path = request.path
+        _line = (f"[panel] 拒绝 {request.method} {_path} reason={reason} "
+                 f"host={request.headers.get('Host', '')} origin={request.headers.get('Origin', '')}")
+        if reason not in _REJECT_LOG_THROTTLED:
+            _emit_log(_line)
+            return resp, status
+        now = time.time()
+        key = (str(reason), str(request.method), str(_path))
+        prev = _REJECT_LOG_SEEN.get(key)
+        if prev and (now - float(prev[0] or 0)) < _REJECT_LOG_WINDOW_S:
+            _REJECT_LOG_SEEN[key] = (float(prev[0] or 0), int(prev[1] or 0) + 1)
+            return resp, status
+        _suppressed = int(prev[1] or 0) if prev else 0
+        if len(_REJECT_LOG_SEEN) >= _REJECT_LOG_SEEN_MAX:
+            _cutoff = now - _REJECT_LOG_WINDOW_S
+            for _k, _v in list(_REJECT_LOG_SEEN.items()):
+                if float(_v[0] or 0) < _cutoff:
+                    del _REJECT_LOG_SEEN[_k]
+            if len(_REJECT_LOG_SEEN) >= _REJECT_LOG_SEEN_MAX:
+                _REJECT_LOG_SEEN.clear()
+        _REJECT_LOG_SEEN[key] = (now, 0)
+        if _suppressed:
+            _line += f" suppressed={_suppressed}"
+        _emit_log(_line)
     except Exception:
         pass
     return resp, status
@@ -945,7 +991,7 @@ _TAIL_KEEP_FIELDS = {
     "ingress", "client_app", "transport",
     "failure_phase", "upstream_may_have_executed",
     "ner_init_ms", "ner_infer_ms", "ner_budget_wait_ms", "ner_calls", "ner_windows", "ner_cache_hits", "ner_cache_misses",
-    "ner_global_throttled", "ner_sem_wait_ms",
+    "ner_global_throttled", "ner_sem_wait_ms", "ner_batch_fallback",
 }
 # tail 通道的双上限（P1，修面板 MemoryError）。
 # 为什么要限：`/api/logs` 是前端**轮询**接口（日志页与首页都调），而 tail 是
@@ -4205,7 +4251,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                     prev_logged = str(_subscription.get("last_logged_error") or "")
                     _subscription.update(signature=signature, runtime_signature=runtime_signature,
                                          runtime_egress=eg_url, egress_source=eg_src,
-                                         last_error="", last_logged_error="")
+                                         last_error="", last_logged_error="", err_streak=0)
                     if prev_logged:
                         _emit_log(f"[panel] 官方订阅通道已恢复（出口 {eg_src or 'direct'}）")
                     # 降级必须留痕（AGENTS.md §3.8 同纪律）：以 --mode regular 直连跑起来
@@ -4228,9 +4274,14 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             err = _safe_public_text(exc, 180)
             prev_logged = str(_subscription.get("last_logged_error") or "")
             _subscription["last_error"] = err
-            if err != prev_logged:
+            _streak = int(_subscription.get("err_streak") or 0) + 1
+            _subscription["err_streak"] = _streak
+            # 连续失败到阈值才记（见 `_SUB_LOG_AFTER_FAILURES` 的注释）：单次抖动
+            # 不产生日志对，真·宕机仍会在 ~1 分钟内留痕。恢复日志只在「曾记过失败」
+            # 时打印（`last_logged_error` 非空），所以抖动不会出现「恢复」孤行。
+            if _streak >= _SUB_LOG_AFTER_FAILURES and err != prev_logged:
                 _subscription["last_logged_error"] = err
-                _emit_log(f"[panel] 官方订阅通道不可用（原代理不受影响）: {err}")
+                _emit_log(f"[panel] 官方订阅通道不可用（连续 {_streak} 次，原代理不受影响）: {err}")
             if watch and state.get("proxy_requested") and sub["enabled"] and not REMOTE_MODE:
                 threading.Thread(target=_subscription_watchdog, args=(_subscription["generation"],), daemon=True).start()
             return False
@@ -5015,6 +5066,11 @@ def default_config():
         # 引擎侧见 `transparent.set_ner_req_budget`；环境变量
         # MASKIT_NER_REQ_BUDGET_S 存在时硬覆盖本项。
         "ner_req_budget_s": 10.0,
+        # 用户自定义的「姓名字段标签词」（2026-12-15，U5）。内置词表覆盖通用写法
+        # （姓名/联系人/法定代表人/开户名…），但各行业单据的标签五花八门
+        # （承租人 / 被保人 / 持卡人）。命中的标签会让其后 12 字内的短名**免于**
+        # 误报降噪直接打码；留空 = 只用内置表。非法项（过长、含空格）全部忽略。
+        "ner_context_words": [],
         "session_ttl": DEFAULT_TTL,
         "http2": False,
         "upstreams": list(DEFAULT_UPSTREAMS),
@@ -5098,6 +5154,16 @@ def default_config():
         #
         # 注意：**定位失败**（已判定敏感但框不准）不归本项管 —— 那种情况默认就是
         # 整图遮盖（像素零保留，比阻断更彻底），不需要也不应该阻断。
+        #
+        # 2026-12-15：细化为四档 `vision_cover_mode`（本项保留为兼容别名，true ≡ whole）：
+        #   tile        —— 长图逐片扫，**坏的只涂那一条**，其余照常打码（默认）；
+        #   whole       —— 任一失败就整图涂灰（旧行为）；
+        #   placeholder —— 任一失败就换成"图片已省略"说明图（不是黑块，模型能读懂）；
+        #   block       —— 任一失败就 503（最安全、最不可用，留作回退）。
+        "vision_cover_mode": "tile",
+        # 单片硬超时（秒）：一片最多等这么久，超了只把这一片涂掉。
+        # 实测单片上限 10.1s（密集文字长图），默认 15s 留 50% 余量。
+        "vision_tile_timeout_s": 15.0,
         "vision_cover_on_scan_fail": False,
         "stream_response": True,
         # 流式接管黑名单：确认某上游接管后断连时把 host 填进来，保持整包路径。
@@ -5220,6 +5286,33 @@ def _normalize_ocr_engine(raw):
     return v if v in ("auto", "local", "http") else "auto"
 
 
+def _normalize_vision_cover_mode(raw, legacy_whole=False):
+    """图片降级方式归一化：非法值回落 tile（新默认）。
+
+    `legacy_whole`：老配置只写了 `vision_cover_on_scan_fail=true` 时，映射为 whole，
+    保证升级后行为与该用户的既有选择一致，而不是被新默认值悄悄改掉。
+    """
+    v = str(raw or "").strip().lower()
+    if v in ("tile", "whole", "placeholder", "block"):
+        return v
+    return "whole" if legacy_whole else "tile"
+
+
+def _normalize_vision_tile_timeout(raw):
+    """单片硬超时（秒）：非法/超范围回落 15s。
+
+    下限 3s（低于它连一次 det+rec 都跑不完，等于把每片都判死）；
+    上限 60s（再高就等于没有单片闸，慢片照样吃掉整图预算）。
+    """
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 15.0
+    if v != v or v <= 0:      # NaN / 非正数
+        return 15.0
+    return max(3.0, min(60.0, round(v, 1)))
+
+
 def _normalize_ocr_endpoint(raw):
     """OCR 端点归一化：只去空白 + 截长度。
 
@@ -5333,6 +5426,33 @@ def _normalize_ner_budget(raw):
         # 实际把语义识别几乎关掉 —— 回落默认至少行为可预期。
         return 10.0
     return max(1.0, min(120.0, n))
+
+
+def _normalize_ner_context_words(raw):
+    """自定义姓名字段标签词归一化（2026-12-15，U5）：返回去重后的字符串列表。
+
+    与引擎侧 `zh_names.set_extra_context_words` **同一口径**（长度 ≤ 12、只允许
+    汉字/字母、最多 200 条）：面板存进去的词，引擎必须认；两侧阈值漂移会让
+    "设置页明明填了却不生效"。非法项逐条丢弃而不是整份配置失败 —— 它只是
+    辅助词表，为一个空格让用户保存不了设置不值得。
+    """
+    if isinstance(raw, str):
+        raw = [p for p in re.split(r"[,，;；\s]+", raw) if p]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for item in raw:
+        w = str(item or "").strip()
+        if not w or len(w) > 12:
+            continue
+        if not all(("\u4e00" <= ch <= "\u9fff") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+                   for ch in w):
+            continue
+        if w not in out:
+            out.append(w)
+        if len(out) >= 200:
+            break
+    return out
 
 
 # 灾难性回溯（ReDoS）形态：分组内含量词、且组后紧跟量词（`(\w+)*` / `(a+)+` / `(a+){2,}`）。
@@ -5931,6 +6051,13 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         # 且日志里只有 reason 码，用户无从排查。需要「宁可看不到图也不要失败请求」
         # 的用户可显式开启（语义见 `visual_redactor.redact_image_bytes`）。
         "vision_cover_on_scan_fail": bool(raw.get("vision_cover_on_scan_fail", False)),
+        # 图片降级方式（2026-12-15）：tile / whole / placeholder / block。
+        # 老配置只有上面的布尔项：true 时映射为 whole，保证升级后行为不变。
+        "vision_cover_mode": _normalize_vision_cover_mode(
+            raw.get("vision_cover_mode"),
+            legacy_whole=bool(raw.get("vision_cover_on_scan_fail", False))),
+        "vision_tile_timeout_s": _normalize_vision_tile_timeout(
+            raw.get("vision_tile_timeout_s")),
         "ner_enabled": bool(raw.get("ner_enabled", False)),
         "ner_backend": _normalize_ner_backend(raw.get("ner_backend")),
         # 严格模式（§B3）：只在用户显式开启时生效；回滚/重置不得让它静默失效，
@@ -5939,6 +6066,7 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         # 单请求 NER 预算上限（秒）：非法值静默回落默认（同其他辅助配置，不为
         # 一个数字让整份配置保存失败），范围 1~120 与引擎侧硬上限同口径。
         "ner_req_budget_s": _normalize_ner_budget(raw.get("ner_req_budget_s")),
+        "ner_context_words": _normalize_ner_context_words(raw.get("ner_context_words")),
         "stream_response": bool(raw.get("stream_response", True)),
         "stream_exclude_hosts": _normalize_host_list(raw.get("stream_exclude_hosts")),
         "stop_mode": stop_mode,
@@ -6224,6 +6352,8 @@ def _sync_runtime_config(cfg):
             visual_redactor.configure(ocr_endpoint=cfg.get("ocr_endpoint"),
                                       allow_remote=cfg.get("ocr_allow_remote", False),
                                       engine=cfg.get("ocr_engine"),
+                                      cover_mode=cfg.get("vision_cover_mode", "tile"),
+                                      tile_timeout_s=cfg.get("vision_tile_timeout_s"),
                                       cover_on_scan_fail=cfg.get("vision_cover_on_scan_fail",
                                                                  False))
         except Exception:
@@ -8257,6 +8387,14 @@ def api_log_detail():
                 scrubbed["req_preview"] = sib_scrubbed["req_preview"]
             if not scrubbed.get("resp_preview") and sib_scrubbed.get("resp_preview"):
                 scrubbed["resp_preview"] = sib_scrubbed["resp_preview"]
+            # RESTORE 的 `dialog_req` 只是 MASK 对话的副本，且写侧已按体积治理截断
+            # （见 `_clip_restore_dialog_req`）。弹窗回源时优先用配对 MASK 的完整对话，
+            # 让「用户发送的内容」仍然完整可读 —— 截断只影响库里的重复副本。
+            if (str(scrubbed.get("type") or "") == "RESTORE"
+                    and str(sib_scrubbed.get("type") or "") == "MASK"
+                    and isinstance(sib_scrubbed.get("dialog"), str)
+                    and sib_scrubbed.get("dialog")):
+                scrubbed["dialog_req"] = sib_scrubbed["dialog"]
             if scrubbed.get("restored") is None and sib_scrubbed.get("restored") is not None:
                 scrubbed["restored"] = sib_scrubbed["restored"]
     return jsonify({"ok": True, "event": scrubbed})
@@ -8416,6 +8554,7 @@ _EXPORT_KEEP_FIELDS = {
     "egress_skipped", "egress_skip_reason",
     "failure_phase", "upstream_may_have_executed",
     "ner_init_ms", "ner_infer_ms", "ner_budget_wait_ms", "ner_calls", "ner_windows", "ner_cache_hits", "ner_cache_misses",
+    "ner_batch_fallback",
     "count", "restored", "status", "http_status",
     "mask_ms", "resp_ts", "first_byte_ms", "upstream_ms", "total_ms", "bytes", "usage", "cost_usd", "seq", "reason", "msg",
     # ---- 0.6.0 新增的归因字段 ----
@@ -8832,7 +8971,7 @@ def api_ext_warn():
 
 def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
                     msg=None, block_source="egress", report_reason="pipeline_error"):
-    """扩展链路阻断/告警事件（与代理链路的 `_emit("BLOCK", ...)` 同口径）。
+    """扩展链路阻断/告警事件（与代理链路的 `_emit(...)` 同口径）。
 
     为什么单独一个函数：扩展链路没有 mitmproxy 的 `flow`，`_emit` 需要的
     host/method/path/source 都得自己造；把造法集中一处，免得两个阻断点
@@ -8840,6 +8979,8 @@ def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
 
     `decision` 必须如实区分（2026-10-26 用户第一准则）：`blocked` = 真的没上行，
     `flagged` = 只记录、请求照常上行。写成同一个值会让用户以为请求被拦了。
+    **事件类型同样如实区分（2026-12-14）**：`flagged` 记 `EGRESS_NOTE`，
+    只有 `blocked` 才是 `BLOCK`。
 
     `msg` / `block_source` / `report_reason` 是后加的（图片多模态脱敏需要不同的
     文案和归因码），默认值保持 egress 复检的原行为——调用方不传就一字不变。
@@ -8847,13 +8988,16 @@ def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
     try:
         import transparent as tr
         _blocking = decision == "blocked"
+        # 事件类型跟着处置形态走（2026-12-14）：`flagged` 是「仅记录、请求照常上行」，
+        # 记成 BLOCK 会让列表整片红色「阻断」并把 alerts 抬高；真拦才用 BLOCK。
+        _type = "BLOCK" if _blocking else "EGRESS_NOTE"
         # `report_for_skip` **已经带 `decision`**（它自己算一份）。所以这里的
         # `decision` 只能叠在后面覆盖它 —— 两个位置都传关键字会撞成
         # `TypeError: got multiple values`，被下面的 `except` 吞掉，事件根本不落库
         # （实测：改成 flagged 后 test_block_is_logged 直接红，就是因为这个）。
         _report = inspection.report_for_skip(reason=report_reason, blocked=_blocking)
         tr._emit(
-            "BLOCK",
+            _type,
             ingress="ext",
             sid=sid,
             reason=reason,
@@ -8991,8 +9135,9 @@ def api_ext_mask():
             _media = tr._take_media_skips(sid)
             # 图片像素打码张数：扩展的文本请求里也可能带 data URL 图片（_mask_tree 同一个钩子），
             # 必须一并取走——否则它会留在会话里，串到下一次代理请求的计数上。
-            _vision, _vision_verified, _vision_lines, _vision_covered, _vision_ms = \
-                tr._take_vision_masks(sid)
+            # 7 元组（M1 起）：后两项是"按片降级"与"整图省略"计数，扩展链路口径与代理一致。
+            (_vision, _vision_verified, _vision_lines, _vision_covered, _vision_ms,
+             _vision_degraded_tiles, _vision_placeholder) = tr._take_vision_masks(sid)
         hit_count = len(s.get("last_hits") or set())
         # 统一检测口径（§B4）：扩展链路与代理路径**同源**，否则扩展用户永远只看到“0 命中”
         _report = inspection.report_for_mask(changed=bool(hit_count) or _vision > 0,
@@ -9035,6 +9180,11 @@ def api_ext_mask():
                      **(({"vision_masked": _vision} if _vision else {})),
                      **(({"vision_covered": _vision_covered} if _vision_covered else {})),
                      **(({"vision_ms": _vision_ms} if _vision_ms else {})),
+                     # 按片降级/整图省略（M1）：与代理链路同字段名，扩展用户也要看得见
+                     **(({"vision_degraded_tiles": _vision_degraded_tiles}
+                        if _vision_degraded_tiles else {})),
+                     **(({"vision_placeholder": _vision_placeholder}
+                        if _vision_placeholder else {})),
                      # warn 三态（B-4）：与代理链路同口径，取走即清
                      **(({"warned": _warned_n, "warned_labels": _warned_labels}
                         if _warned_n else {})),
@@ -9343,8 +9493,13 @@ def _mask_embedded_media(content, filename, sid, tr, deadline):
             "stats": {},
             "ok": visual_redactor.is_ok_status(status),
             "masked": status == visual_redactor.ST_MASKED,
+            # 说明图也算「非精确处理」：它同样零保留原像素，统计口径上与整图遮盖
+            # 同类（`vision_covered`），但用 `placeholder` 单独标出来，让日志能区分
+            # 「图还在但盖住了」与「图没了」。（2026-12-16）
             "covered": status in (visual_redactor.ST_COVER_UNLOCALIZED,
-                                  visual_redactor.ST_COVER_UNSUPPORTED),
+                                  visual_redactor.ST_COVER_UNSUPPORTED,
+                                  visual_redactor.ST_PLACEHOLDER),
+            "placeholder": status == visual_redactor.ST_PLACEHOLDER,
         }
     except Exception as e:
         try:
@@ -12999,7 +13154,7 @@ def _diagnostics_payload(error_limit=60):
                 "block_source", "degraded", "stream_degraded_reason", "upstream_ms",
                 "engine_queue_depth", "engine_queue_bytes", "engine_busy", "queue_wait_ms",
                 "aux_wait_ms",
-                "ner_global_throttled", "ner_sem_wait_ms",
+                "ner_global_throttled", "ner_sem_wait_ms", "ner_batch_fallback",
                 # 失败归因（批次 8 / P0-5）：诊断包里的 recent_errors 正是用户
                 # “发过来问为什么失败”的那一段，没有责任方就只能靠肉眼猜。
                 # `upstream_idle_s` 是 `reason=upstream_idle` 的证据本身：只带结论

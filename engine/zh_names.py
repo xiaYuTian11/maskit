@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
 
 # 常见单字姓（按使用频率粗排，不追求全量——漏掉的姓由 NER 自己兜）。
@@ -170,6 +171,14 @@ ZH_ROLES_STRONG = (
     # 「角色 + 是」形态
     "提交者是", "审核人是", "负责人是", "作者是", "客户是", "联系人是",
     "申请人 是", "经办人是", "收件人是", "发件人是", "报告人是",
+    # 表单字段标签（2026-12-15，U5）：合同/工单/开户资料里最常见的写法。
+    # 这批词只用于指人，加进来不会让普通技术文案满足"强证据"
+    # ——`法定代表人某甲`/`开户名某乙` 原本因为**不在词表**而走进短名降噪，
+    # 2~3 字的真名被当误报放行（用户反馈"该遮的没遮"的一类根因）。
+    "法定代表人", "法人代表", "法人", "代理人", "委托代理人", "受托人", "委托人",
+    "开户名", "户名", "开户人", "填表人", "制表人", "签字人", "签收人", "经手人",
+    "收款人", "付款人", "对接人", "承办人", "证明人", "监护人", "紧急联系人",
+    "员工姓名", "客户姓名", "用户姓名",
 )
 ZH_ROLES_WEAK = (
     "署名", "签名", "致", "通知", "推荐", "介绍",
@@ -529,6 +538,97 @@ def is_han(ch: str) -> bool:
     return _is_han(ch)
 
 
+# ── 表单字段标签上下文（U5，2026-12-15）──────────────────────────────────────
+#
+# 与 `ZH_ROLES_STRONG` 的区别：那批词是**句子里**的角色词（`客户某甲说…`），
+# 窗口 8 字、只跳标点就够；这里是**单据/表单字段名**，写法几乎总是
+# `标签` + `：` + 空白 + 值（`法定代表人：  某甲`），标签本身 4~6 字，
+# 8 字窗口在标签较长时会被挤掉。所以单独一套：窗口 12 字、允许连续跳过
+# 冒号/空格/制表符（最多 6 个）。
+#
+# 收词原则：只收「后面一定跟人」的字段名。像 `审核` / `提交` 这种能当动词的
+# 一律不收 —— 它们进来就会在技术文案里制造误掩。
+_FIELD_LABELS = (
+    "姓名", "名字", "联系人", "客户名", "员工姓名", "客户姓名", "用户姓名",
+    "法定代表人", "法人代表", "法人", "负责人", "经办人", "经手人", "承办人",
+    "审核人", "审批人", "申请人", "提交人", "填报人", "填表人", "制表人",
+    "签字人", "签收人", "收件人", "发件人", "收货人", "发货人", "报告人",
+    "代理人", "委托代理人", "受托人", "委托人", "证明人", "监护人", "担保人",
+    "开户名", "户名", "开户人", "持卡人", "承租人", "出租人", "借款人", "出借人",
+    "紧急联系人", "对接人", "业务员", "销售员", "客服",
+)
+_FIELD_LABELS_BY_LEN = _by_len(_FIELD_LABELS)
+_FIELD_WINDOW = 12
+_FIELD_MAX_SEP = 6
+
+_EXTRA_CTX_LOCK = threading.Lock()
+_EXTRA_CTX_WORDS: tuple = ()
+_EXTRA_CTX_LEN = 12           # 用户自定义词的长度上限（超过不像字段名，直接忽略）
+
+
+def set_extra_context_words(words):
+    """设置用户自定义的姓名字段标签词（`ner_context_words`）；返回生效条数。
+
+    用户词表只参与 `_has_field_label_before`（强证据），不参与检出侧
+    `find_names` 的窗口 —— 检出侧多一条证据只多一个候选，但用户自己写的词
+    本来就该被当权威。非法输入不抛异常，整体退化为空表（宁可少遮，也不让配置
+    解析失败打断脱敏链路）。
+    """
+    global _EXTRA_CTX_WORDS
+    out = []
+    try:
+        for raw in (words or []):
+            w = str(raw or "").strip()
+            if not w or len(w) > _EXTRA_CTX_LEN:
+                continue
+            if not all(_is_han(c) or "A" <= c <= "Z" or "a" <= c <= "z" for c in w):
+                continue
+            if w not in out:
+                out.append(w)
+            if len(out) >= 200:
+                break
+    except Exception:
+        out = []
+    with _EXTRA_CTX_LOCK:
+        _EXTRA_CTX_WORDS = tuple(out)
+    return len(out)
+
+
+def extra_context_words():
+    """当前生效的用户自定义标签词（快照，调用方可安全保留）。"""
+    with _EXTRA_CTX_LOCK:
+        return _EXTRA_CTX_WORDS
+
+
+def _has_field_label_before(text, start):
+    """实体前 12 字内是否有表单字段标签（允许隔着冒号/空格）。
+
+    为什么需要独立于 `_has_role_before`：`法定代表人：某甲` 的标签是 5 字，
+    加冒号与两个空格就是 8 字，正好把 8 字窗口吃满 —— 换个写法
+    （`委托代理人：  某甲`，7 字标签）就直接漏遮。
+    """
+    try:
+        j = _trim_separators(text, start, limit=_FIELD_MAX_SEP)
+        head = text[max(0, j - _FIELD_WINDOW):j]
+        if not head:
+            return False
+        # `开户名为某甲` / `承租人是某乙`：字段名后面常带系词，它不是分隔符，
+        # 但去掉之后标签才完整（真机单据里这两种写法都很常见）。
+        if head[-1:] in ("是", "为", "系"):
+            head = head[:-1]
+        if _tail_hits(head, _FIELD_LABELS_BY_LEN):
+            return True
+        # 用户词表同样用 tail_hits 口径（按长度分组，避免逐词 endswith）
+        extra = extra_context_words()
+        if extra:
+            for w in extra:
+                if len(w) <= len(head) and head.endswith(w):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def has_strong_context(text, start, end):
     """实体区间是否有**足够**的上下文证据：强证据 1 条，或弱证据 2 条。
 
@@ -548,6 +648,14 @@ def has_strong_context(text, start, end):
     分档之后：单条弱证据不算数。`说` / `说明` / `签名` 这类在技术文案里遍地都是
     的词，不再单独支撑一次打码；而 `客户某甲`、`某甲先生`、`请联系某甲` 这类
     真句式仍然是强证据，召回不受影响。
+
+    2026-12-15（U5）加两条**只放宽、不放宽误报面**的判据：
+
+    - `_has_field_label_before`：表单字段标签（`法定代表人` / `开户名` / `户名`…）
+      在**12 字**窗口内、中间允许冒号与空格 —— `法定代表人：某甲` 里标签与姓名
+      之间常隔着 `：` 和两个空格，8 字窗口 + 只跳标点仍会失配；
+    - 用户自定义标签词（`ner_context_words`，默认空）：不同公司的单据写法差异很大
+      （`承租人` / `被保人` / `持卡人`…），词表交给用户补，不再靠发版堆词。
     """
     try:
         if not isinstance(text, str) or start < 0 or end > len(text) or end <= start:
@@ -560,7 +668,8 @@ def has_strong_context(text, start, end):
                 or _has_title_word_after(text, end)
                 or _tail_hits(frag, _ZH_TITLES_BY_LEN)
                 or _has_strong_verb_before(text, start)
-                or _has_weak_role_as_label(text, start)):
+                or _has_weak_role_as_label(text, start)
+                or _has_field_label_before(text, start)):
             return True
         # 弱证据：两条同时成立才算（一条在技术文案里随处可遇）
         weak = 0

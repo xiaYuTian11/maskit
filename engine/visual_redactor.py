@@ -78,6 +78,8 @@ ST_MASKED = "masked"
 ST_COVER_UNLOCALIZED = "full_cover_unlocalized"
 ST_COVER_UNSUPPORTED = "full_cover_unsupported"
 ST_NOT_APPLICABLE = "not_applicable"
+# 彻底放弃这张图：像素零保留，换一张"说明图"（不是黑块），让模型知道有图但看不到。
+ST_PLACEHOLDER = "placeholder_omitted"
 
 BLOCK_PILLOW_MISSING = "pillow_missing"
 BLOCK_NOT_LOOPBACK = "ocr_not_loopback"
@@ -96,7 +98,17 @@ BLOCK_ENGINE_ERROR = "ocr_engine_error"
 BLOCK_ANIMATED = "animated_image_unsupported"
 BLOCK_METADATA = "image_metadata_unwritable"
 
-_OK_STATUSES = frozenset({ST_CLEAN, ST_MASKED, ST_COVER_UNLOCALIZED, ST_COVER_UNSUPPORTED})
+_OK_STATUSES = frozenset({ST_CLEAN, ST_MASKED, ST_COVER_UNLOCALIZED,
+                          ST_COVER_UNSUPPORTED, ST_PLACEHOLDER})
+
+# 幂等缓存键要带上"这张图会被怎么降级"，否则同一张图在 tile 模式下的结果会被
+# whole 模式的调用命中（反之亦然），降级策略看上去"没生效"。
+_COVER_MODE_TILE = "tile"
+_COVER_MODE_WHOLE = "whole"
+_COVER_MODE_PLACEHOLDER = "placeholder"
+_COVER_MODE_BLOCK = "block"
+_COVER_MODES = frozenset({_COVER_MODE_TILE, _COVER_MODE_WHOLE,
+                          _COVER_MODE_PLACEHOLDER, _COVER_MODE_BLOCK})
 
 # 运行时配置（由 panel / transparent 在配置热重载时注入，见 configure）
 _CONFIGURED_ENDPOINT = ""
@@ -104,6 +116,10 @@ _ALLOW_REMOTE = False
 _ENGINE_PREF = "auto"
 # 扫描本身失败时是否整图遮盖（默认关，语义见 `redact_image_bytes`）。
 _COVER_ON_SCAN_FAIL = False
+# 降级方式（2026-12-15 起）：tile 按片涂 / whole 整图涂 / placeholder 说明图 / block 阻断。
+_COVER_MODE = _COVER_MODE_TILE
+# 单片硬超时（秒）：None = 用 ocr_engine 的默认值（15s）。
+_TILE_TIMEOUT_S = None
 
 # 打码填充色：中性灰。不透明是有意的（半透明会把文字透出来），纯黑太刺眼。
 _FILL = (128, 128, 128)
@@ -156,9 +172,39 @@ _VISION_POOL = concurrent.futures.ThreadPoolExecutor(
 # ---------------------------------------------------------------------------
 # 图片脱敏缓存（LRU）：基于图片 sha256 避免多轮会话重复 OCR 推理
 # ---------------------------------------------------------------------------
-_IMAGE_CACHE_MAX = max(16, int(os.environ.get("MASKIT_IMAGE_CACHE_SIZE", 128)))
+def _env_int(name, default, minimum):
+    """环境变量里的整数：填错（空串 / 非数字 / 带单位）时回退默认值。
+
+    2026-12-16：原先直接 `int(os.environ.get(...))`，用户把 `MASKIT_IMAGE_CACHE_MB`
+    写成 `48M` 或留空就会在 **import 阶段**抛 ValueError —— 引擎起不来，而设置页里
+    根本看不到这个变量（它只服务排障）。阈值类环境变量一律走这里。
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+_IMAGE_CACHE_MAX = _env_int("MASKIT_IMAGE_CACHE_SIZE", 128, 16)
+# 字节预算：**条数上限挡不住内存**。128 条 × 一张 3MB 长截图 ≈ 384MB 常驻，
+# 桌面端连开几天、看图多的用户会被慢慢吃满（LRU 只按条数淘汰，条目大小差异极大：
+# 一张 5KB 图标与一张 3MB 长图算同等一条）。
+_IMAGE_CACHE_BUDGET = _env_int("MASKIT_IMAGE_CACHE_MB", 48, 8) * 1024 * 1024
 _IMAGE_CACHE = collections.OrderedDict()
+_IMAGE_CACHE_BYTES = 0
 _IMAGE_CACHE_LOCK = threading.Lock()
+
+
+def _entry_bytes(res):
+    """一条缓存占多少内存：只算打码后的图字节（`stats`/`reason` 是常量级小对象）。"""
+    try:
+        return len(res.get("bytes") or b"")
+    except Exception:
+        return 0
 
 
 def _get_image_cache(key):
@@ -175,20 +221,31 @@ def _get_image_cache(key):
 
 
 def _put_image_cache(key, res):
+    global _IMAGE_CACHE_BYTES
     if not isinstance(res, dict) or res.get("mode") not in (MODE_REDACTED, MODE_CLEAN):
         return
     with _IMAGE_CACHE_LOCK:
-        if key in _IMAGE_CACHE:
-            _IMAGE_CACHE.pop(key)
-        elif len(_IMAGE_CACHE) >= _IMAGE_CACHE_MAX:
-            _IMAGE_CACHE.popitem(last=False)
+        old = _IMAGE_CACHE.pop(key, None)
+        if old is not None:
+            _IMAGE_CACHE_BYTES -= _entry_bytes(old)
         _IMAGE_CACHE[key] = res
+        _IMAGE_CACHE_BYTES += _entry_bytes(res)
+        # 两条淘汰线：条数（防小图把 LRU 挤满）与字节（防大图把内存吃光）。
+        # 永远至少留一条——单张超大图也要能命中自己，否则等于关掉缓存。
+        while len(_IMAGE_CACHE) > 1 and (
+                len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX or _IMAGE_CACHE_BYTES > _IMAGE_CACHE_BUDGET):
+            _k, _v = _IMAGE_CACHE.popitem(last=False)
+            _IMAGE_CACHE_BYTES -= _entry_bytes(_v)
+        if _IMAGE_CACHE_BYTES < 0:                # 记账兜底：任何漏减都不能变负数
+            _IMAGE_CACHE_BYTES = 0
 
 
 def clear_cache():
     """清空图片脱敏缓存（配置变更或测试重置时调用）。"""
+    global _IMAGE_CACHE_BYTES
     with _IMAGE_CACHE_LOCK:
         _IMAGE_CACHE.clear()
+        _IMAGE_CACHE_BYTES = 0
 
 
 # ---------------------------------------------------------------------------
@@ -196,13 +253,14 @@ def clear_cache():
 # ---------------------------------------------------------------------------
 
 def configure(ocr_endpoint=None, allow_remote=None, engine=None,
-              cover_on_scan_fail=None):
+              cover_on_scan_fail=None, cover_mode=None, tile_timeout_s=None):
     """注入运行时配置（面板 / 引擎在配置热重载时调用）。
 
     本模块不自己读 config.json：它被两个进程（面板 / mitmdump）各自加载，
     路径与锁都不一样；让调用方把已归一化的值推进来，就不会有两份读盘逻辑慢慢漂开。
     """
-    global _CONFIGURED_ENDPOINT, _ALLOW_REMOTE, _ENGINE_PREF, _COVER_ON_SCAN_FAIL
+    global _CONFIGURED_ENDPOINT, _ALLOW_REMOTE, _ENGINE_PREF, _COVER_ON_SCAN_FAIL, _COVER_MODE
+    global _TILE_TIMEOUT_S
     clear_cache()
     if ocr_endpoint is not None:
         _CONFIGURED_ENDPOINT = str(ocr_endpoint or "").strip()
@@ -213,11 +271,45 @@ def configure(ocr_endpoint=None, allow_remote=None, engine=None,
         _ENGINE_PREF = choice if choice in ("auto", "local", "http") else "auto"
     if cover_on_scan_fail is not None:
         _COVER_ON_SCAN_FAIL = bool(cover_on_scan_fail)
+    if cover_mode is not None:
+        choice = str(cover_mode or "").strip().lower()
+        _COVER_MODE = choice if choice in _COVER_MODES else _COVER_MODE_TILE
+    elif _COVER_ON_SCAN_FAIL:
+        # 兼容别名：老配置只有布尔开关时，true 等价于"整图涂"。
+        _COVER_MODE = _COVER_MODE_WHOLE
+    if tile_timeout_s is not None:
+        try:
+            value = float(tile_timeout_s)
+        except (TypeError, ValueError):
+            value = 0.0
+        _TILE_TIMEOUT_S = value if value > 0 else None
 
 
 def cover_on_scan_fail():
-    """扫描本身失败时是否整图遮盖（默认 False，见 `redact_image_bytes`）。"""
-    return bool(_COVER_ON_SCAN_FAIL)
+    """扫描失败时是否"整图遮盖"（等价于 `vision_cover_mode=whole`）。
+
+    保留这个布尔出口是给旧调用点用的：它们只认"遮/不遮"两态。判据必须从
+    `_COVER_MODE` 推出来，否则用户在配置里显式写 `tile` 而老的布尔项还是 true 时，
+    两条线会给出相反答案（实际按 whole 跑，界面却显示 tile）。
+    """
+    return _COVER_MODE == _COVER_MODE_WHOLE
+
+
+def cover_mode():
+    """当前降级方式：tile / whole / placeholder / block。"""
+    return _COVER_MODE
+
+
+def effective_mode(cover_on_scan_fail=False):
+    """综合全局配置与调用方参数，得到本次要用的降级方式。
+
+    优先级：调用方显式要求"遮盖"（`cover_on_scan_fail=True`）> 全局配置。
+    旧调用点仍只传布尔，这里保证它们拿到的是 `whole` 而不是随手变成 tile。
+    """
+    if cover_on_scan_fail:
+        return _COVER_MODE_WHOLE
+    mode = (_COVER_MODE or "").strip().lower()
+    return mode if mode in _COVER_MODES else _COVER_MODE_BLOCK
 
 
 def engine_pref():
@@ -281,7 +373,8 @@ def available():
 # 后端：本地 det+rec / HTTP（兼容）
 # ---------------------------------------------------------------------------
 
-def _blocks_local(image_bytes, deadline, *, max_pixels=None, max_bytes=None, max_tiles=None):
+def _blocks_local(image_bytes, deadline, *, max_pixels=None, max_bytes=None, max_tiles=None,
+                  partial=False, tile_timeout_s=None):
     import ocr_engine
     kw = {}
     if max_pixels is not None:
@@ -290,10 +383,22 @@ def _blocks_local(image_bytes, deadline, *, max_pixels=None, max_bytes=None, max
         kw["max_bytes"] = max_bytes
     if max_tiles is not None:
         kw["max_tiles"] = max_tiles
+    if partial:
+        kw["partial"] = True
+        if tile_timeout_s is not None:
+            kw["tile_timeout_s"] = tile_timeout_s
     res = ocr_engine.detect(image_bytes, deadline=deadline, **kw)
-    return res.blocks, {"backend": "local", "orientation": res.orientation,
-                        "ms": res.ms, "downscaled": res.downscaled,
-                        "low_conf": len(res.low_conf)}
+    info = {"backend": "local", "orientation": res.orientation,
+            "ms": res.ms, "downscaled": res.downscaled,
+            "low_conf": len(res.low_conf),
+            "tiles": int(getattr(res, "tiles", 1) or 1)}
+    failed = tuple(getattr(res, "failed", ()) or ())
+    if failed:
+        # 这些条带的像素**没做过 OCR**。下游必须整条涂掉，不能只靠 locate 的结果——
+        # 失败片里的敏感值从来没被识别出来过。
+        info["failed_tiles"] = [list(r) for r in failed]
+        info["degraded_tiles"] = len(failed)
+    return res.blocks, info
 
 
 def _ocr_model():
@@ -498,15 +603,18 @@ class _Blocked(Exception):
 
 
 def _call_detect_blocks(image_bytes, *, deadline=None, max_tokens=None,
-                        max_pixels=None, max_bytes=None, max_tiles=None):
+                        max_pixels=None, max_bytes=None, max_tiles=None,
+                        partial=False, tile_timeout_s=None):
     """兼容测试对 `detect_blocks` 的三参桩函数：仅当目标签名接收时才透传离线大图限额。"""
     kw = {"deadline": deadline, "max_tokens": max_tokens}
-    if max_pixels is not None or max_bytes is not None or max_tiles is not None:
+    extra = (("max_pixels", max_pixels), ("max_bytes", max_bytes), ("max_tiles", max_tiles),
+             ("partial", partial), ("tile_timeout_s", tile_timeout_s))
+    if any(v is not None for _k, v in extra):
         import inspect
         try:
             params = inspect.signature(detect_blocks).parameters
             accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            for k, v in (("max_pixels", max_pixels), ("max_bytes", max_bytes), ("max_tiles", max_tiles)):
+            for k, v in extra:
                 if v is not None and (accepts_kw or k in params):
                     kw[k] = v
         except (TypeError, ValueError):
@@ -515,8 +623,13 @@ def _call_detect_blocks(image_bytes, *, deadline=None, max_tokens=None,
 
 
 def detect_blocks(image_bytes, *, deadline=None, max_tokens=None,
-                  max_pixels=None, max_bytes=None, max_tiles=None):
-    """按后端偏好产出 `(blocks, info)`。任何失败都抛 `_Blocked`。"""
+                  max_pixels=None, max_bytes=None, max_tiles=None,
+                  partial=False, tile_timeout_s=None):
+    """按后端偏好产出 `(blocks, info)`。任何失败都抛 `_Blocked`。
+
+    `partial=True` 只对本地后端有意义：单片失败不再整体失败，而是把失败条带
+    放进 `info["failed_tiles"]`（HTTP 后端没有切片概念，忽略该参数）。
+    """
     if deadline is not None and deadline - time.monotonic() <= 0:
         raise _Blocked(BLOCK_TIMEOUT)
     pref = engine_pref()
@@ -529,6 +642,7 @@ def detect_blocks(image_bytes, *, deadline=None, max_tokens=None,
                     lambda: _blocks_local(
                         image_bytes, deadline,
                         max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
+                        partial=partial, tile_timeout_s=tile_timeout_s,
                     )
                 )
                 rem = (deadline - time.monotonic()) if deadline is not None else None
@@ -808,10 +922,153 @@ def _paint(img, rects):
 
 
 # ---------------------------------------------------------------------------
+# 占位说明图（L3）：整张图彻底放弃时，给模型的不是黑块，而是一张写着
+# "这张图被省略了"的图。
+# ---------------------------------------------------------------------------
+#
+# 为什么不是黑块（2026-12-15 定案）：黑块在模型眼里就是"一张黑色的图"，它会
+# 顺着上下文猜内容；而写明"图片已省略/无法扫描"的图，模型会直接说看不到。
+# 为什么仍是图片而不是换成 text part：请求体里 part 的形状由各家协议决定，
+# 临时换类型可能被上游判为非法请求；换成一张合法的小图对所有 provider 都安全。
+
+_PLACEHOLDER_ZH = "图片已省略"
+_PLACEHOLDER_EN = "IMAGE OMITTED"
+_PLACEHOLDER_HINT_ZH = "本机无法完成安全扫描，请把图中文字直接粘贴过来"
+_PLACEHOLDER_HINT_EN = "local safety scan did not finish"
+_REASON_LABELS = {
+    BLOCK_TIMEOUT: ("扫描超时", "scan timed out"),
+    BLOCK_BUSY: ("扫描排队超时", "scan queue timed out"),
+    BLOCK_TOO_LARGE: ("图片过大", "image too large"),
+    BLOCK_DECODE: ("图片无法解码", "image decode failed"),
+    BLOCK_ANIMATED: ("动图不支持", "animated image"),
+    BLOCK_UNSUPPORTED: ("格式不支持", "unsupported format"),
+    BLOCK_RUNTIME_MISSING: ("OCR 组件不可用", "OCR runtime missing"),
+    BLOCK_UNAVAILABLE: ("OCR 服务不可用", "OCR service unavailable"),
+    BLOCK_ENGINE_ERROR: ("OCR 引擎异常", "OCR engine error"),
+    BLOCK_BAD_RESPONSE: ("OCR 返回异常", "OCR bad response"),
+    BLOCK_BUDGET: ("扫描预算耗尽", "scan budget exhausted"),
+}
+_CJK_FONT_NAMES = (
+    "msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf", "等线.ttf",
+    "PingFang.ttc", "Hiragino Sans GB.ttc", "STHeiti Light.ttc",
+    "NotoSansCJK-Regular.ttc", "NotoSansSC-Regular.otf", "wqy-zenhei.ttc",
+    "SourceHanSansSC-Regular.otf",
+)
+_FONT_CACHE = {}
+
+
+def _find_font(size):
+    """找一个能显示中文的字体；找不到就退回 PIL 内置位图字体（英文仍可读）。"""
+    key = int(size)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    font = None
+    try:
+        from PIL import ImageFont
+        dirs = [os.path.join(os.environ.get("WINDIR") or "C:\\Windows", "Fonts"),
+                "/usr/share/fonts", "/usr/local/share/fonts",
+                "/System/Library/Fonts", "/System/Library/Fonts/Supplemental",
+                os.path.expanduser("~/.fonts")]
+        for name in _CJK_FONT_NAMES:
+            for d in dirs:
+                path = os.path.join(d, name)
+                if os.path.isfile(path):
+                    try:
+                        font = ImageFont.truetype(path, key)
+                        break
+                    except Exception:
+                        continue
+            if font is not None:
+                break
+        if font is None:
+            import glob
+            for d in dirs:
+                if not os.path.isdir(d):
+                    continue
+                for pattern in ("**/*.ttc", "**/*.ttf", "**/*.otf"):
+                    for path in glob.iglob(os.path.join(d, pattern), recursive=True):
+                        try:
+                            font = ImageFont.truetype(path, key)
+                            break
+                        except Exception:
+                            continue
+                    if font is not None:
+                        break
+                if font is not None:
+                    break
+        if font is None:
+            try:
+                font = ImageFont.load_default(size=key)   # Pillow >= 10.1
+            except Exception:
+                font = ImageFont.load_default()
+    except Exception:
+        font = None
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _placeholder_image(width, height, reason):
+    """按原图比例画一张说明图；画不出来返回 None（调用方退回阻断）。"""
+    image, ImageDraw = _pil()
+    if image is None or ImageDraw is None:
+        return None
+    try:
+        w = int(width or 800)
+        h = int(height or 600)
+        if w <= 0 or h <= 0:
+            w, h = 800, 600
+        # 长截图别照原尺寸画（7 张 1600px 高的说明图纯属浪费带宽）
+        limit = 1280
+        if max(w, h) > limit:
+            scale = limit / float(max(w, h))
+            w, h = max(1, int(w * scale)), max(1, int(h * scale))
+        w, h = max(240, w), max(140, h)
+        img = image.new("RGB", (w, h), (244, 245, 247))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, w - 1, h - 1], outline=(198, 202, 209), width=3)
+        size = max(12, min(44, w // 20))
+        font = _find_font(size)
+        reason_zh, reason_en = _REASON_LABELS.get(reason, ("扫描未完成", "scan incomplete"))
+        lines = [
+            (u"%s（%s）" % (_PLACEHOLDER_ZH, reason_zh), size),
+            (u"%s (%s)" % (_PLACEHOLDER_EN, reason_en), max(11, int(size * 0.8))),
+            (u"", int(size * 0.4)),
+            (_PLACEHOLDER_HINT_ZH, max(11, int(size * 0.62))),
+            (_PLACEHOLDER_HINT_EN, max(10, int(size * 0.52))),
+        ]
+        # 先量总高再垂直居中
+        heights = []
+        for text, fsize in lines:
+            f = font if fsize == size else _find_font(fsize)
+            try:
+                box = draw.textbbox((0, 0), text or " ", font=f)
+                heights.append(box[3] - box[1] + max(4, fsize // 2))
+            except Exception:
+                heights.append(fsize + 6)
+        total = sum(heights)
+        y = max(8, (h - total) // 2)
+        for (text, fsize), lh in zip(lines, heights):
+            if text:
+                f = font if fsize == size else _find_font(fsize)
+                color = (60, 66, 76) if fsize >= size * 0.7 else (110, 116, 126)
+                try:
+                    box = draw.textbbox((0, 0), text, font=f)
+                    tw = box[2] - box[0]
+                except Exception:
+                    tw = len(text) * fsize // 2
+                draw.text((max(6, (w - tw) // 2), y), text, fill=color, font=f)
+            y += lh
+        return img
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # 核心：一张图 → 打码后的图
 # ---------------------------------------------------------------------------
 
-def _scan_fail_result(reason, cover, image_bytes, sid, tr, *, hint_name="", extra=None):
+def _scan_fail_result(reason, cover, image_bytes, sid, tr, *, hint_name="", extra=None,
+                      mode=None):
     """扫描本身失败时的返回。`cover=True` 时尽力整图遮盖，否则阻断。
 
     为什么需要这一级（用户第一准则的延伸，2026-11-03）：OCR 未就绪、超时、图片太大、
@@ -822,14 +1079,36 @@ def _scan_fail_result(reason, cover, image_bytes, sid, tr, *, hint_name="", extr
     而且这种“不知道图里有什么”的遮盖对排查毫无帮助（日志里只有 reason 码）。
     两者都是不可用，区别是「哪个环节卡住」——所以做成开关，由用户按自己的场景选。
 
+    `mode`（2026-12-15）：tile / whole / placeholder / block。`tile` 走到这里说明
+    **所有片都失败了**，按"彻底失败"处理（默认给说明图，见 `_placeholder_image`）。
     遮盖也失败（Pillow 缺失等）→ 退回阻断（没有第三个选择）。
     """
     stats = dict(extra or {})
-    if not cover:
+    where = str(mode or "").strip().lower()
+    if where not in _COVER_MODES:
+        where = _COVER_MODE_WHOLE if cover else _COVER_MODE_BLOCK
+    if where == _COVER_MODE_TILE:
+        # 走到这里说明 tile 模式已经没有"好片"可留了（全片失败 / 解码失败）：
+        # 按"彻底失败"处理，给一张说明图，别让用户对着一张灰块猜。
+        where = _COVER_MODE_PLACEHOLDER
+    if where == _COVER_MODE_BLOCK:
         return {"mode": MODE_BLOCKED, "reason": reason, "stats": stats,
                 "hit_count": 0, "bytes": b""}
+    if where == _COVER_MODE_PLACEHOLDER:
+        img, _why, _meta, _frames = _load_image_ex(image_bytes)
+        width, height = img.size if img is not None else (1024, 640)
+        fmt = _output_format(img, hint_name) if img is not None else "PNG"
+        placeholder = _placeholder_image(width, height, reason)
+        if placeholder is not None:
+            # 元数据一律不带：扫描都没跑完，没资格假设里面的文字是干净的。
+            return _encoded_or_block(placeholder, fmt, None, {
+                "mode": MODE_REDACTED, "format": fmt, "hit_count": 1,
+                "stats": dict(stats, covered=True, placeholder=True, cover_reason=reason),
+                "reason": ""})
+        # 说明图画不出来（无字体/无 Pillow 绘图能力）→ 退回整图涂，而不是直接失败。
+        where = _COVER_MODE_WHOLE
     try:
-        img, _why, meta, _frames = _load_image_ex(image_bytes)
+        img, _why, _meta, _frames = _load_image_ex(image_bytes)
         if img is None:
             return {"mode": MODE_BLOCKED, "reason": reason, "stats": stats,
                     "hit_count": 0, "bytes": b""}
@@ -838,7 +1117,8 @@ def _scan_fail_result(reason, cover, image_bytes, sid, tr, *, hint_name="", extr
         if not _paint(img, [(0, 0, img.size[0], img.size[1])]):
             return {"mode": MODE_BLOCKED, "reason": reason, "stats": stats,
                     "hit_count": 0, "bytes": b""}
-        out = _encoded_or_block(img, fmt, meta, {
+        # 同样不带元数据：整张都盖了，还留着 EXIF/XMP 里的原文就是自相矛盾。
+        out = _encoded_or_block(img, fmt, None, {
             "mode": MODE_REDACTED, "format": fmt, "hit_count": 1,
             "stats": dict(stats, covered=True, cover_reason=reason), "reason": ""})
         # `_encoded_or_block` 自己也可能阻断（元数据写不回去），照它返回
@@ -855,7 +1135,8 @@ def redact_image_bytes(image_bytes, sid, tr, *, deadline=None, hint_name="",
     if not image_bytes:
         return {"mode": MODE_BLOCKED, "reason": BLOCK_DECODE, "stats": {},
                 "hit_count": 0, "bytes": b""}
-    cache_key = (hashlib.sha256(image_bytes).hexdigest(), bool(allow_cover), bool(cover_on_scan_fail))
+    cache_key = (hashlib.sha256(image_bytes).hexdigest(), bool(allow_cover),
+                 effective_mode(cover_on_scan_fail))
     if use_cache:
         cached = _get_image_cache(cache_key)
         if cached is not None:
@@ -889,21 +1170,23 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
     也整图遮盖。默认为 False：那种情况我们不知道图里有什么，遮盖整图等于把所有
     图片变成灰块，比阻断更糟（用户会以为图坏了）。需要“宁可看不到图也不要有失败
     请求”的用户可显式开启。
+    `vision_cover_mode`（全局配置）：tile 时开启按片容错，失败片只涂条带。
     """
+    mode = effective_mode(cover_on_scan_fail)
     ok, why = available()
     if not ok:
         return _scan_fail_result(why, cover_on_scan_fail, image_bytes, sid, tr,
-                                 hint_name=hint_name)
+                                 hint_name=hint_name, mode=mode)
     load_kw = {"max_pixels": max_pixels} if max_pixels is not None else {}
     img, decode_why, meta, frames = _load_image_ex(image_bytes, **load_kw)
     if img is None:
         return _scan_fail_result(decode_why, cover_on_scan_fail, image_bytes, sid, tr,
-                                 hint_name=hint_name)
+                                 hint_name=hint_name, mode=mode)
     if frames > 1:
         # 动图（GIF/WebP/APNG）：OCR 只看得到第一帧。实测敏感值只在第 2 帧时被判「干净」
         # 原样上行。逐帧扫描的代价与帧数线性、且这类图很少是业务截图，所以直接阻断。
         return _scan_fail_result(BLOCK_ANIMATED, cover_on_scan_fail, image_bytes, sid, tr,
-                                 hint_name=hint_name, extra={"frames": frames})
+                                 hint_name=hint_name, extra={"frames": frames}, mode=mode)
     if deadline is None:
         deadline = time.monotonic() + _OCR_TOTAL_BUDGET_S
     # 输出格式要在 convert 之前取：PIL 的 convert() 返回新对象，`.format` 会丢，
@@ -915,18 +1198,35 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
         blocks, info = _call_detect_blocks(
             image_bytes, deadline=deadline, max_tokens=max_tokens,
             max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
+            # 按片容错只在 tile 模式开：其它模式保持"要么整体成功、要么整体降级"，
+            # 免得用户以为关掉了分级降级，实际还在按片涂。
+            partial=(mode == _COVER_MODE_TILE),
+            tile_timeout_s=_TILE_TIMEOUT_S,
         )
     except _Blocked as e:
         return _scan_fail_result(e.reason, cover_on_scan_fail, image_bytes, sid, tr,
-                                 hint_name=hint_name)
+                                 hint_name=hint_name, mode=mode)
 
     img = img.convert("RGB") if img.mode not in ("RGB", "L") else img
     rects, locator_stats = _locator.locate(blocks, lambda t: _mask_text(tr, t, sid),
-                                          img=img, recognize=_recognize, deadline=deadline)
+                                          img=img, recognize=_recognize, deadline=deadline,
+                                          recognize_slow=_recognize_full)
     # 先铺后端信息（backend/orientation/ms/…），再叠加定位统计：
     # 两者都有 low_conf 这类同名键，**定位统计必须赢**（它才是"本次没被采纳的块"）。
     stats = dict(info)
     stats.update(locator_stats)
+    # 失败条带：这些像素没做过 OCR，必须整条涂掉。它优先于 locate 的结果——
+    # 定位只能覆盖"识别出来的块"，覆盖不到"根本没扫的片"。
+    failed_bands = []
+    for band in (info.get("failed_tiles") or []):
+        try:
+            y0, y1 = float(band[0]), float(band[1])
+        except (TypeError, IndexError, ValueError):
+            continue
+        if y1 > y0:
+            failed_bands.append((0, y0, img.size[0], y1))
+    if failed_bands:
+        failed_bands = _expand_bands(failed_bands, img.size[1])
 
     # 元数据里的文字先替换（与像素是否命中无关）：只换命中的值，其余原样带回。
     # 判定异常 → 阻断（与像素判定同口径：不确定有没有就不放行）。
@@ -953,8 +1253,7 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
             # 代价对比：漏一个值 vs 整条链路不可用，后者不可补救。
             #
             # 注意：这条降级**只针对定位失败**。扫描本身失败（OCR 未就绪、解码失败、
-            # 超时、图片太大、动图）仍然阻断——那种情况我们**不知道图里有什么**，
-            # 遮盖整图等于把用户所有图片都变成灰块，那是另一种不可用。
+            # 超时、图片太大、动图）按 `vision_cover_mode` 走（默认说明图，见 U1/U2）。
             # 原先只给 PDF 页开这个口子（整份合同阻断代价更高）；图片链路实测同样
             # 会被深色背景截图触发（OCR 把 `l` 认成 `I` 导致占位符复认失败），
             # 而终端/IDE 深色主题截图在开发场景里极其常见。
@@ -966,7 +1265,13 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
         return {"mode": MODE_BLOCKED, "reason": BLOCK_GEOMETRY, "stats": stats,
                 "hit_count": 0, "bytes": b""}
 
-    if not rects:
+    if failed_bands:
+        # 失败片只涂条带：其余片照常精确打码。这样 7 片长图坏 1 片，仍有 6 片可用，
+        # 而不是整张作废（2026-12-15 定案，见 DESIGN-masking-upgrade §U1）。
+        stats["degraded_tiles"] = int(info.get("degraded_tiles") or len(failed_bands))
+        stats["covered"] = True
+
+    if not rects and not failed_bands:
         if meta_hits:
             # 像素干净、元数据命中：像素不动，只换元数据里的那几个值。
             return _encoded_or_block(img, fmt_out, meta, {
@@ -977,14 +1282,47 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
                 "stats": stats, "reason": "", "truncated": False}
 
     fmt = fmt_out
-    if not _paint(img, [r.quad for r in rects]):
+    paint_rects = [r.quad for r in rects] + list(failed_bands)
+    if not _paint(img, paint_rects):
         return {"mode": MODE_BLOCKED, "reason": BLOCK_GEOMETRY, "stats": stats,
                 "hit_count": 0, "bytes": b""}
     return _encoded_or_block(img, fmt, meta, {
         "mode": MODE_REDACTED, "format": fmt,
-        "hit_count": len(rects) + meta_hits, "stats": stats, "reason": "",
+        "hit_count": len(rects) + meta_hits + len(failed_bands),
+        "stats": stats, "reason": "",
         "items": tuple({"quad": r.quad, "span": r.charspan, "label": r.label,
                         "verified": r.verified, "fallback": r.fallback} for r in rects)})
+
+
+def _expand_bands(bands, height):
+    """把失败条带上下各外扩一个切片重叠量，再合并相交条带。
+
+    为什么外扩：切片重叠（`TILE_OVERLAP`=120px）是"两片都扫同一段"的保证；某片失败时，
+    这条保证就断了。外扩一个重叠量能盖住边界处的坐标抖动（框可能偏 1~8px），
+    代价是多遮 120px —— 少遮一行的风险远大于多遮一行。
+    """
+    try:
+        import ocr_engine as _oe
+        pad = int(getattr(_oe, "TILE_OVERLAP", 120) or 0)
+    except Exception:
+        pad = 120
+    spans = []
+    for band in bands:
+        try:
+            x0, y0, x1, y1 = (float(band[0]), float(band[1]), float(band[2]), float(band[3]))
+        except (TypeError, IndexError, ValueError):
+            continue
+        spans.append([x0, max(0.0, y0 - pad), x1, min(float(height), y1 + pad)])
+    spans.sort(key=lambda b: b[1])
+    merged = []
+    for span in spans:
+        if merged and span[1] <= merged[-1][3]:
+            merged[-1][3] = max(merged[-1][3], span[3])
+            merged[-1][0] = min(merged[-1][0], span[0])
+            merged[-1][2] = max(merged[-1][2], span[2])
+        else:
+            merged.append(span)
+    return [tuple(s) for s in merged]
 
 
 def _encoded_or_block(img, fmt, meta, result):
@@ -1041,7 +1379,40 @@ def _mask_text(tr, text, sid):
 
 
 def _recognize(payload, deadline=None):
-    """裁图复认。本地后端用 ocr_engine；HTTP 后端退回 query_local_ocr 的纯文本。"""
+    """裁图复认的**快通道**：只跑识别头（跳过 det），读空才退回完整 det+rec。
+
+    为什么优先 `recognize_line`：复认的输入本来就是一行（`locator._crop_png` 裁好并贴白底），
+    再跑一遍 det 是纯浪费——而且 det 会把 772×29 的小图按"短边补到 736"放大到 6620×736，
+    一次 0.3~1s（2026-12-15 实测 1027ms），一张截图 10 个实体就多 3~10s。
+    只识别通道实测 11~37ms。
+
+    ⚠️ 快通道会读错字（实测 11 位手机号会少读一位）。所以"读出来的文本里
+    没有这个实体"**不能**直接判失败：`locator.verify_rect` 会拿 `_recognize_full`
+    再问一次，只有慢通道也不含该实体才算框不住。
+    """
+    import ocr_engine
+    ok, _why = ocr_engine.available()
+    if ok and engine_pref() in ("auto", "local"):
+        try:
+            text = ocr_engine.recognize_line(payload, deadline=deadline)
+        except Exception:
+            text = ""
+        if text:
+            return text
+        # rec 读空（裁图过矮/内容被切）：退回完整 det+rec，宁可慢也不要误判"框不住"
+        return ocr_engine.recognize(payload, deadline=deadline)
+    text, info = query_local_ocr(payload, timeout=None)
+    if text is None:
+        raise _Blocked(info.get("reason") or BLOCK_UNAVAILABLE)
+    return _plain_text(text)
+
+
+def _recognize_full(payload, deadline=None):
+    """完整 det+rec 复认（慢通道，85ms/次）。
+
+    只在快通道读出来的文本**不含**待校验实体时才被调用（见 `locator.verify_rect`）：
+    快通道把 11 位号码读成 10 位是实测存在的，不能只用快通道判"框不住"。
+    """
     import ocr_engine
     ok, _why = ocr_engine.available()
     if ok and engine_pref() in ("auto", "local"):
@@ -1097,7 +1468,12 @@ def mask_embedded_image_bytes(image_bytes, sid, tr, deadline=None, hint_name="")
     if mode == MODE_CLEAN:
         return image_bytes, 0, ST_CLEAN
     stats = res.get("stats") or {}
-    status = ST_COVER_UNLOCALIZED if stats.get("covered") else ST_MASKED
+    if stats.get("placeholder"):
+        status = ST_PLACEHOLDER
+    elif stats.get("covered"):
+        status = ST_COVER_UNLOCALIZED
+    else:
+        status = ST_MASKED
     return res.get("bytes") or image_bytes, int(res.get("hit_count") or 1), status
 
 
@@ -1153,10 +1529,16 @@ def mask_data_url(value, sid, tr, deadline=None, max_bytes=None, stats_out=None,
     # 整图遮盖也走这个出口：命中数至少 1，状态标为 COVER，让日志/统计区分
     # “精确打码”与“图里确实有敏感内容但定位不全”。
     _stats = res.get("stats") or {}
-    _status = ST_COVER_UNLOCALIZED if _stats.get("covered") else ST_MASKED
+    if _stats.get("placeholder"):
+        _status = ST_PLACEHOLDER
+    elif _stats.get("covered"):
+        _status = ST_COVER_UNLOCALIZED
+    else:
+        _status = ST_MASKED
     return "data:%s;base64,%s" % (mime, base64.b64encode(out).decode("ascii")), \
         int(res.get("hit_count") or 1), _status
 
 
 def is_ok_status(status):
     return status in _OK_STATUSES
+

@@ -80,12 +80,37 @@ class DegradationTests(unittest.TestCase):
                 E.detect(_png())
             self.assertEqual(ctx.exception.reason, E.REASON_ENGINE_ERROR)
 
-    def test_inference_crash_blocks_image_not_raises(self):
-        """走到产品入口：崩溃 = 这张图 BLOCKED，带原因码。"""
+    def test_inference_crash_becomes_placeholder_not_raises(self):
+        """走到产品入口：崩溃 = 这张图换成说明图（不是 503），带原因码。
+
+        2026-12-15 起默认 `vision_cover_mode=tile`，全片失败升级为 placeholder：
+        像素零保留（安全目标达成），但用户与模型都能看出"这张图被省略了"。
+        """
         import transparent as tr
         E._ENGINE = _CrashingEngine()
-        with mock.patch.object(vr, 'engine_pref', return_value='local'):
-            out = vr.process_image_multimodal(_png(), 'ext:degrade', tr)
+        saved_mode = vr.cover_mode()
+        vr.configure(cover_mode='tile')
+        try:
+            with mock.patch.object(vr, 'engine_pref', return_value='local'):
+                out = vr.process_image_multimodal(_png(), 'ext:degrade', tr)
+        finally:
+            vr.configure(cover_mode=saved_mode)
+        self.assertEqual(out['mode'], vr.MODE_REDACTED)
+        self.assertTrue(out['stats'].get('placeholder'))
+        self.assertEqual(out['stats'].get('cover_reason'), vr.BLOCK_ENGINE_ERROR)
+        self.assertTrue(out['bytes'])
+
+    def test_inference_crash_blocks_when_mode_is_block(self):
+        """回退档：`vision_cover_mode=block` 时必须仍是 503（旧行为可复现）。"""
+        import transparent as tr
+        E._ENGINE = _CrashingEngine()
+        saved_mode = vr.cover_mode()
+        vr.configure(cover_mode='block')
+        try:
+            with mock.patch.object(vr, 'engine_pref', return_value='local'):
+                out = vr.process_image_multimodal(_png(), 'ext:degrade', tr)
+        finally:
+            vr.configure(cover_mode=saved_mode)
         self.assertEqual(out['mode'], vr.MODE_BLOCKED)
         self.assertEqual(out['reason'], vr.BLOCK_ENGINE_ERROR)
         self.assertEqual(out['bytes'], b'')

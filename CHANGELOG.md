@@ -6,6 +6,58 @@
 
 ## [Unreleased]
 
+### 更新摘要 / Summary
+
+- 发图片不再卡：同一张截图从十几秒降到一两秒，长截图只遮读不出来的那一条，整张处理不了时换成一张说明图。
+- 设置里的「语义检测必须完整」开关现在真正生效：打开后，没识别完的请求会被拒绝（此前开关不起作用）。
+- 日志不再把"仅记录"的提示显示成红色"阻断"；机构名漏遮后半段、把"我们公司"当机构名遮掉的问题已修。
+- Images no longer stall: a screenshot takes a second or two, long ones mask only the unreadable strip, and a broken image becomes a short notice.
+- The "masking must complete" switch now works: with it on, a request whose scan did not finish is rejected.
+- Logs no longer show note-only findings as blocked, organization names are no longer half-masked, and "our company" is no longer masked as a name.
+
+### 新增 / Added
+
+- 图片扫描改为按片降级：某一片扫不动只把那一条带涂掉，整张图坏了才换成一张写明原因的说明图，不再因为一张图让整条请求失败。
+- Long screenshots now degrade tile by tile: only the unreadable strip is covered, and a whole-broken image is replaced by a short explanatory notice instead of failing the request.
+- 语义识别新增「姓名字段标签词」设置项：填上自己单据里的写法（承租人、被保人、持卡人…），其后 2~3 字的真名不再被当成普通词跳过。
+- Added a name-field-label setting: list the labels your own forms use and short real names right after them are no longer skipped as ordinary words.
+
+### 优化 / Improved
+
+- 图片识别改为一律接近原生速度运行：修正了识别组件默认占满全部处理器核心的问题，单张截图从十几秒降到一两秒。
+- 同一条里的多行文字改为并发识别，长截图的等待时间大约减半。
+- 图片缓存加了内存上限：长时间开着不再越用越占内存，重复出现的图片依旧秒过。
+- Image recognition now runs at near-native speed: the recognizer no longer grabs every CPU core by default, cutting a screenshot from ten-plus seconds to one or two.
+- Multiple text lines in the same pass are recognized concurrently, roughly halving the wait on long screenshots.
+- The image cache now has a memory ceiling, so a long-running session no longer keeps growing; repeated images still pass through instantly.
+- 出口复检里"仅记录"的提示改为独立事件类型：日志列表不再整片红色"阻断"，统计里的告警数不再被它撑大。
+- Egress findings that are only noted now have their own event type, so the log list is no longer a wall of red "blocked" rows and the alert count is no longer inflated by them.
+- 扫描告警与控制面拒绝日志降噪：同一形态的短凭据示例合并成一条，启动期令牌竞态导致的拒绝只记一次。
+- Scan warnings and control-plane rejections are de-noised: short credential samples of the same shape collapse into one row, and startup token races are logged once.
+- 详情里的"用户发送内容"改为从配对的请求记录回源，不再在每条记录里重复存一份。
+- The "user content" shown in the detail dialog is now read back from the paired request record instead of being stored again in every row.
+
+### 修复 / Fixed
+
+- 修复一条很长的工作内容会让接下来几条请求的语义识别被跳过的问题：识别额度的「一次性存量」原来只有「满速一秒」那么多，现在放大到能容纳一条长请求，短请求不再被连带挡下。
+- 修复机构名在长对话里整段漏遮的问题：「XX有限公司」「XX银行XX支行」这类带固定后缀的机构名现在有独立的兜底识别，不再完全依赖模型，且「本公司」「贵公司」这类泛指词不会被误遮。
+- Fixed a long piece of content starving the next few requests of semantic masking: the one-shot allowance is now big enough to hold a long request instead of only one second of full speed.
+- Fixed whole organization names being missed in long conversations: names with fixed suffixes such as "Co., Ltd." or "Bank … Branch" now have a deterministic fallback instead of relying on the model alone, while generic phrases like "our company" are not masked.
+- 修复长机构名被识别成两段（如「…银行」+「…分行」）的问题，带连接件（股份有限公司/分行/营业部…）的相邻机构名会合成一条。
+- Fixed long organization names being split into two masked items when a connector such as "Co., Ltd." or "branch" sits in between.
+- 修复 `法定代表人：某甲`、`开户名为某乙` 这类写法里真名被漏遮的问题（标签窗口从 8 字放宽到 12 字，并允许系词）。
+- Fixed missed masking of real names in field-label forms such as "legal representative: X" or "account name is Y".
+- 修复机构名只被遮住前半段的问题：模型只认出「重庆」时，后半段「恒瑞建筑工程有限公司」此前会以明文上行，现在会补齐。
+- Fixed organization names being only half masked: when the model caught just the first part, the rest used to go out in the clear and is now covered.
+- 修复把「我们公司」「这份合同的公司」这类泛指写法当成机构名遮掉的问题。
+- Fixed generic phrases such as "our company" or "the company in this contract" being masked as organization names.
+- 修复长机构名被半截连接件切开时合不成一条的问题：切口落在「股份有限」这类片段上也算连接件。
+- Fixed long organization names split by half a connector (such as the first four characters of "Co., Ltd.") not being merged.
+- 修复「语义检测必须完整」开关此前不生效的问题：引擎原来没有读取这个设置，现在按开关执行（打开后未识别完的请求会被拒绝）。
+- Fixed the "semantic masking must complete" switch being ignored: the engine never read the setting, so it now takes effect (with it on, requests whose scan did not finish are rejected).
+- 修复文件脱敏里内嵌图的状态口径与图片链路不一致的问题：整张处理不了时同样报「说明图」，不再被算成「整图遮盖」。
+- Fixed embedded-image status in file masking diverging from the image path: a fully unprocessable image is now reported as "omitted" instead of counted as "fully covered".
+
 ## [0.23.6] - 2026-12-13
 
 ### 更新摘要 / Summary
@@ -1630,3 +1682,4 @@ Release v0.2.6: Fix CI unit test deadlock, credential header clobbering (401 err
 [0.2.1]: https://github.com/xiaYuTian11/maskit/releases/tag/v0.2.1
 [0.2.0]: https://github.com/xiaYuTian11/maskit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/xiaYuTian11/maskit/releases/tag/v0.1.0
+

@@ -717,7 +717,9 @@ class EgressVerifyParityTests(ExtBridgeTestCase):
         # `_emit` 走标准 logging（不进 `panel.log_buf`），真实落点是事件库。
         # 必须等 writer 批次落库：`_flush_and_drain_events` 是本模块的既有口径。
         self._flush_and_drain_events()
-        blocks = [e for e in event_store.fetch_events(limit=50) if e.get("type") == "BLOCK"]
+        # 2026-12-14 起「只记录」形态的事件类型是 EGRESS_NOTE（BLOCK 只留给真阻断）
+        blocks = [e for e in event_store.fetch_events(limit=50)
+                  if e.get("type") in ("BLOCK", "EGRESS_NOTE")]
         self.assertTrue(blocks, "复检命中没有产生事件（等于静默放过）")
         hit = [e for e in blocks if e.get("reason") == "egress_verify"]
         self.assertTrue(hit, f"事件缺 reason=egress_verify；实际={[e.get('reason') for e in blocks]}")
@@ -725,6 +727,8 @@ class EgressVerifyParityTests(ExtBridgeTestCase):
                          "事件缺 block_source=egress（归因会落到 engine）")
         self.assertEqual(hit[0].get("decision"), "flagged",
                          "只记录模式的决定必须是 flagged 而不是 blocked")
+        self.assertEqual(hit[0].get("type"), "EGRESS_NOTE",
+                         "只记录形态不得记成 BLOCK：那会让列表显示成红色「阻断」")
 
 
 class FailureVisibilityTests(ExtBridgeTestCase):

@@ -156,6 +156,28 @@ MAX_TEXT_CHARS = 4000
 # position embedding 只有 512 个位置，超了 ONNX 直接报错（实测 AstrLink 513 token
 # 就炸 `Add_1`），而 XLM-R 逐 byte 回退最坏 4 token/字。留 2 个位置给特殊 token。
 _MAX_WINDOW_TOKENS = 510
+# 分块滑窗参数（2026-12-14：400/350 → 480/420）。
+#
+# 为什么能加：中文常用字 ≈1 token/字，480 字 + 2 个特殊 token 仍在 `_MAX_WINDOW_TOKENS`
+# (510) 之内；罕见字逐 byte 回退时会触发 `_decode_chunks` 里的缩窗保护，不会把整段
+# 搞成 infer_failed。
+# 为什么要加：真机 `ner_windows` p50 26 / p90 152 / p99 702，`ner_infer_ms` p50 582ms ——
+# 每次 ONNX run ≈20ms 固定开销，窗口数就是耗时。480/420 让同样长度的文本少跑 ~15%
+# 的窗口，而重叠从 50 字增到 60 字（跨窗实体更不容易被切断）。
+# 放在模块级是为了让 `tests/test_noise_governance.py` 能钉住这两条边界。
+CHUNK_SIZE = 480
+STRIDE = 420
+# 批推理窗口数（2026-12-15）。**默认 1 = 逐窗，不启用批处理。**
+#
+# 为什么默认关（实测，不是保守）：内置模型是 `model_quantized.onnx`（动态量化），
+# batch 形状一变，激活的量化区间就变，输出会**实质改变**而不是数值抖动 —
+# 同一段 1200 字文本，batch=1 出 179 个实体、batch=4 出 160 个（重叠/边界都变），
+# 而耗时几乎不变（403ms → 458ms；1.2 万字时 4833ms → 4747ms，差 1.8%）。
+# 也就是说：这一步既没提速、又会改变判定，属于"性能假设被数据推翻"的那类改动。
+# 保留实现（`_run_window_logits` 的 padding 路径 + 自动逐窗回退）是因为换到
+# 支持 batch 的非量化后端时它可以复用；上线口径必须是 1。
+# 环境变量 `MASKIT_NER_BATCH` 可覆盖（1~8），仅供评测使用。
+NER_BATCH = max(1, min(8, _env_int("MASKIT_NER_BATCH", 1)))
 # 分段时的相邻重叠字数：实体正好落在切点上时，靠重叠区在**别的段**里被完整识别。
 # 64 字足以覆盖中文人名/机构/地址的最长形态（实测最长实体 <30 字）。
 _LONG_SEG_OVERLAP = 64
@@ -652,8 +674,14 @@ def _intra_threads():
 # 判据是 effective_cpu_count()（亲和性掩码 ∩ cgroup 配额），不是 os.cpu_count()：
 # 16 核宿主上 `docker run --cpus=2` 时后者返回 16，于是并发被开成 2、ONNX 线程被
 # 开成 4，容器被 CFS 限流成「2 核持续 100%」—— 正是 2c4g VPS 用户报障的形态。
-_NER_CONCURRENCY = max(1, _env_int("MASKIT_NER_CONCURRENCY",
-                                  1 if effective_cpu_count() <= 4 else 2))
+#
+# 档位从「≤4 核 1 / 其余 2」细化成「每 4 核 1 路」，上限 4 路（2026-12-14）：
+# 旧台阶在 16 核机器上只开 2 路 × 4 线程 = 8 线程，预算随之只有
+# 2×4×750 = 6000 CPU-ms/s —— 16 核机器常年只用 37% 的算力，而大段新正文的
+# 单请求预算（`ner_req_budget_s`）恰恰是拿算力换来的。每 4 核 1 路能在不改变
+# 弱机行为（4 核仍是 1 路）的前提下把 16 核用满到 4 路 / 12000 CPU-ms/s。
+_NER_CONCURRENCY = max(1, _env_int(
+    "MASKIT_NER_CONCURRENCY", max(1, min(4, (effective_cpu_count() + 3) // 4))))
 _SEM = threading.Semaphore(_NER_CONCURRENCY)
 _SEM_STATS = {"inflight": 0, "peak_inflight": 0, "waits": 0,
               "wait_ms_total": 0.0, "wait_ms_max": 0.0, "timeouts": 0}
@@ -671,8 +699,21 @@ _SEM_STATS_LOCK = threading.Lock()
 _NER_BUDGET_MS_PER_S = max(50, _env_int(
     "MASKIT_NER_BUDGET",
     int(_NER_CONCURRENCY * _intra_threads() * 1000 * 0.75)))
+# 桶的**容量**（一次性可透支的突发额度）与**回血速率**分离（2026-12-15）。
+#
+# 旧实现两者是同一个数（容量 = 每秒速率 = 12000 CPU-ms），于是容量只有「全速跑
+# 1 秒」那么多；而单条请求的额度是 `ner_req_budget_s`（默认 10s 墙钟 × 4 线程 =
+# 40000 CPU-ms），**单向就比整个桶大 3.3 倍**。结构上的结果：一条长会话（客户端
+# 每轮重发整段历史）自己就能把桶打到欠账下限，后面所有请求只能等 2 秒再降级——
+# 这就是事件库里 `budget_exhausted` 忽高忽低（1.4% / 15% / 31%）的来源。
+#
+# 分离后：速率仍是 12000 CPU-ms/s（长期上限不变，CPU 峰值由 `_SEM` 4 路把着，
+# 与桶无关），容量放大到 4 秒的量，足以吃下一条长请求的突发，又不至于让
+# 后续请求饿死（最坏等 4 秒回满，仍受 `_NER_BUDGET_WAIT_MS` 的 2 秒等待窗约束）。
+_NER_BUCKET_CAP_MS = max(_NER_BUDGET_MS_PER_S, _env_int(
+    "MASKIT_NER_BURST_MS", int(_NER_BUDGET_MS_PER_S * 4)))
 _BUCKET_LOCK = threading.Lock()
-_BUCKET = {"tokens": float(_NER_BUDGET_MS_PER_S), "ts": time.monotonic()}
+_BUCKET = {"tokens": float(_NER_BUCKET_CAP_MS), "ts": time.monotonic()}
 # 额度不足时的**有界等待**上限（毫秒，0 = 退回“直接跳过”的旧行为）。
 #
 # 为什么从“绝不等待”改成“有界等待”：桶的语义是**长期速率**，持续过载时无界
@@ -681,13 +722,17 @@ _BUCKET = {"tokens": float(_NER_BUDGET_MS_PER_S), "ts": time.monotonic()}
 # 等不到仍按原策略降级（记 global_throttled、不阻断、不断链）。
 _NER_BUDGET_WAIT_MS = max(0, min(10000, _env_int("MASKIT_NER_WAIT_MS", 2000)))
 # 单位成本（**CPU** 毫秒/字符）：实测 1204 字一次推理墙钟 168ms × 4 线程 = 672 CPU-ms
-# → 0.56 CPU-ms/字（本机 16 核、ONNX intra-op 4）。取 0.6 略偏保守。
+# → 0.56 CPU-ms/字（本机 16 核、ONNX intra-op 4）。
+# 2026-12-15 复测发现这个估值**偏低一倍多**（旧值按单句密排文本量的最优情况取的，
+# 真实会话里实体密、标点多、窗口重叠也多）：
+#   1200 字 389ms × 4 = 1556 → 1.30；8000 字 3245ms × 4 = 12980 → 1.62；
+#   32000 字 10294ms × 4 = 41176 → 1.29。
+# 取 1.3（贴近实测下限）。低估的代价不是"变慢"而是**准入判断失真**：以为还够、
+# 跑完再追缴，桶比预期更早见底，于是 `budget_exhausted` 集中爆发（事件库里
+# 1.4% / 15% / 31% 的波动就是这么来的）。
 # 用途只有一个 —— **动手前估个价**，好决定桶里的余额够不够；估错不影响正确性，
 # 结算时按实际 CPU 开销追平（见 `_bucket_settle`）。
-# ⚠️ 估值偏大不是“更安全”：估大了 `_bucket_take` 会频繁失败，于是短叶子明明
-# 能跑也被拉去等待（用户看到的是“开了 NER 却经常没生效”）；偏小才是安全的，
-# 因为超支会被结算追缴。所以这里用**实测值**而不是拍一个上界。
-_EST_CPU_MS_PER_CHAR = 0.6
+_EST_CPU_MS_PER_CHAR = 1.3
 # AstrLink int8 实测（2026-12-09 本机，400 字，4 线程）：墙钟 29.3ms × 4 ≈ 117 CPU-ms
 # → 0.29 CPU-ms/字，约为内置模型的 1/3。按每后端估值：用内置的数给 AstrLink 估价
 # 会把额度预支一倍多，短叶子明明能跑也会被拉去等待。
@@ -714,7 +759,7 @@ def _bucket_take(est_ms, now=None):
     with _BUCKET_LOCK:
         elapsed = now - _BUCKET["ts"]
         if elapsed > 0:
-            _BUCKET["tokens"] = min(float(_NER_BUDGET_MS_PER_S),
+            _BUCKET["tokens"] = min(float(_NER_BUCKET_CAP_MS),
                                     _BUCKET["tokens"] + elapsed * _NER_BUDGET_MS_PER_S)
             _BUCKET["ts"] = now
         if _BUCKET["tokens"] < est_ms:
@@ -745,14 +790,14 @@ def _bucket_refund(ms):
     if ms <= 0:
         return
     with _BUCKET_LOCK:
-        _BUCKET["tokens"] = min(float(_NER_BUDGET_MS_PER_S), _BUCKET["tokens"] + float(ms))
+        _BUCKET["tokens"] = min(float(_NER_BUCKET_CAP_MS), _BUCKET["tokens"] + float(ms))
 
 
 # 结算时允许余额为负（欠账），但下限钳在 -容量：一次推理的真实 CPU 开销可能远超
 # 预估价，不欠账的话「超用」永远不体现在后续准入上，预算就又变回纸面上的数字。
 # 钳一个下限是为了避免一次极端超时（CALL_BUDGET_S × 多线程）把桶压到很深的负数，
 # 让后续请求长时间完全拿不到语义识别。
-_BUCKET_DEBT_FLOOR = -float(_NER_BUDGET_MS_PER_S)
+_BUCKET_DEBT_FLOOR = -float(_NER_BUCKET_CAP_MS)
 
 
 def _cpu_threads():
@@ -768,7 +813,7 @@ def _bucket_settle(est_ms, actual_ms):
     delta = float(est_ms) - float(actual_ms)
     with _BUCKET_LOCK:
         if delta >= 0:
-            _BUCKET["tokens"] = min(float(_NER_BUDGET_MS_PER_S),
+            _BUCKET["tokens"] = min(float(_NER_BUCKET_CAP_MS),
                                     _BUCKET["tokens"] + delta)
         else:
             _BUCKET["tokens"] = max(_BUCKET_DEBT_FLOOR, _BUCKET["tokens"] + delta)
@@ -777,7 +822,8 @@ def _bucket_settle(est_ms, actual_ms):
 def _empty_metrics():
     return {"init_ms": 0.0, "infer_ms": 0.0, "budget_wait_ms": 0.0,
             "sem_wait_ms": 0.0, "global_throttled": 0, "sem_timeout": 0,
-            "calls": 0, "windows": 0, "cache_hit": 0, "cache_miss": 0}
+            "calls": 0, "windows": 0, "cache_hit": 0, "cache_miss": 0,
+            "batch_fallback": 0}
 
 
 def request_metrics(reset=False):
@@ -824,6 +870,10 @@ def governor_status():
         "cpu_cores": effective_cpu_count(),
         "cpu_threads": _cpu_threads(),
         "bucket_tokens_ms": tokens,
+        # 突发额度单独外发：面板上「桶有多少、回血多快」是两个数（2026-12-15），
+        # 只报速率会让用户误以为容量也是 12000。
+        "bucket_cap_ms": _NER_BUCKET_CAP_MS,
+        "est_cpu_ms_per_char": _EST_CPU_MS_PER_CHAR,
         "skipped_throttled": throttled,
         "skipped_sem_timeout": sem_timeouts,
         "budget_waited": waited,
@@ -1628,6 +1678,39 @@ def _decode_astr_window(text, pos, preds, probs, offsets, id2label):
     return out
 
 
+def _run_window_logits(session, windows, np):
+    """对一组等长补齐的窗口跑一次 `session.run`，返回**每窗**的 logits。
+
+    单窗口时保持旧的二维 shape 路径（不 padding），确保 `NER_BATCH=1` 与旧实现
+    逐字节一致——这是线上回退档，不能有第二种行为。
+    """
+    if len(windows) == 1:
+        w = windows[0]
+        input_ids = np.array([w["ids"]], dtype=np.int64)
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": np.array([w["mask"]], dtype=np.int64),
+            # 用 `zeros_like` 而不是 `zeros((1, n))`：边界测试用轻量假 numpy 跑
+            # （只提供 array/zeros_like/argmax），`zeros` 不存在会直接 AttributeError。
+            "token_type_ids": np.zeros_like(input_ids),
+        }
+        return [session.run(None, inputs)[0][0]]
+    maxlen = max(len(w["ids"]) for w in windows)
+    ids = np.zeros_like([[0] * maxlen for _ in windows])
+    mask = np.zeros_like([[0] * maxlen for _ in windows])
+    for i, w in enumerate(windows):
+        n = len(w["ids"])
+        ids[i, :n] = w["ids"]
+        mask[i, :n] = w["mask"]
+    inputs = {
+        "input_ids": ids,
+        "attention_mask": mask,
+        "token_type_ids": np.zeros_like(ids),
+    }
+    out = session.run(None, inputs)[0]
+    return [out[i] for i in range(len(windows))]
+
+
 def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
     """分块滑窗推理，返回 (原始实体片段, 是否完整跑完)。
 
@@ -1638,6 +1721,11 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
     它会把 `_SESSION` / `_TOKENIZER` / `_ID2LABEL` 换成新后端的。不抽快照的话，
     同一段文本会拿旧 session 的结果配新后端的标签表 —— 轻则漏码，重则
     `_SESSION.run` 摊上 None 抛异常，`complete=False` 后触发严格模式 503。
+
+    **批推理（2026-12-15，默认关闭）**：窗口可收集成批（`NER_BATCH`，默认 1）一次 run。
+    padding 位置的 logits 不参与解码，但**量化模型在不同 batch 形状下输出会变**——
+    实测同一段文本 batch=1/4 的实体集合不同，且耗时无改善，所以线上口径是 1。
+    批路径保留给非量化后端，批失败时自动逐窗重跑并计 `batch_fallback`。
     """
     import numpy as np
 
@@ -1647,62 +1735,82 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
     backend = _ACTIVE_BACKEND
     cjk_gate = bool(NER_BACKENDS[backend]["cjk_gate"])
 
-    CHUNK_SIZE = 400
-    STRIDE = 350
+    # 窗口大小 / 步长走模块级常量（`CHUNK_SIZE` / `STRIDE`，见定义处的实测依据）。
     text_len = len(text)
-    raw_entities = []
+    raw_entities: List[Dict] = []
     complete = True
+    batch_size = max(1, min(8, int(NER_BATCH or 1)))
 
+    pending: List[Dict] = []
     pos = 0
-    while pos < text_len:
-        if _stopped(deadline):
-            complete = False
-            break
-        chunk = text[pos:pos + CHUNK_SIZE]
-        if not chunk:
-            break
-
-        # 纯英文/代码窗口直接跳过推理（P0 性能，2026-09-30）：内置模型只识中文实体，
-        # 不含汉字的窗口不可能产出中文实体；而 CHUNK_SIZE(400)/STRIDE(350) 有 50 字
-        # 重叠，跨窗口的实体一定会在相邻窗口里被完整看到 —— 跳过不会漏码。
-        # ⚠️ 只对 `cjk_gate` 为真的后端生效：AstrLink 恰恰要覆盖纯英文窗口。
-        if cjk_gate and _CJK_RX.search(chunk) is None:
-            if pos + CHUNK_SIZE >= text_len:
+    while pos < text_len or pending:
+        # ---- 收集阶段：凑满一批窗口（纯英文窗口在这里跳过，不占 batch）----
+        while pos < text_len and len(pending) < batch_size:
+            if _stopped(deadline):
+                complete = False
                 break
-            pos += STRIDE
-            continue
-
-        if _stopped(deadline):
-            complete = False
-            break
-        encoded = tokenizer.encode(chunk)
-        # 硬上限：BERT 类模型的 position embedding 只有 512 个位置，超了 ONNX 会直接报错
-        # （实测 AstrLink：513 token → `Add_1` BroadcastIterator 失败），而 XLM-R 对罕见
-        # 字符会逐 byte 回退，最坏 4 token/字。这里按**字符比例缩窗**后重编，
-        # 宁可少扫这几十字（下一窗有 50 字重叠），也不要把整段搞成 infer_failed。
-        if len(encoded.ids) > _MAX_WINDOW_TOKENS:
-            keep = max(32, int(len(chunk) * _MAX_WINDOW_TOKENS / max(1, len(encoded.ids))) - 2)
-            chunk = chunk[:keep]
+            chunk = text[pos:pos + CHUNK_SIZE]
+            if not chunk:
+                pos = text_len
+                break
+            if cjk_gate and _CJK_RX.search(chunk) is None:
+                if pos + CHUNK_SIZE >= text_len:
+                    pos = text_len
+                    break
+                pos += STRIDE
+                continue
             encoded = tokenizer.encode(chunk)
-            _warn_once("window_shrunk",
-                       f"单窗口 token 数超过模型上限，已按比例缩窗至 {len(chunk)} 字")
-        input_ids = np.array([encoded.ids], dtype=np.int64)
-        attention_mask = np.array([encoded.attention_mask], dtype=np.int64)
-        token_type_ids = np.zeros_like(input_ids, dtype=np.int64)
+            # 硬上限：BERT 类模型的 position embedding 只有 512 个位置，超了 ONNX 会直接报错
+            # （实测 AstrLink：513 token → `Add_1` BroadcastIterator 失败），而 XLM-R 对罕见
+            # 字符会逐 byte 回退，最坏 4 token/字。这里按**字符比例缩窗**后重编，
+            # 宁可少扫这几十字（下一窗有 50 字重叠），也不要把整段搞成 infer_failed。
+            if len(encoded.ids) > _MAX_WINDOW_TOKENS:
+                keep = max(32, int(len(chunk) * _MAX_WINDOW_TOKENS / max(1, len(encoded.ids))) - 2)
+                chunk = chunk[:keep]
+                encoded = tokenizer.encode(chunk)
+                _warn_once("window_shrunk",
+                           f"单窗口 token 数超过模型上限，已按比例缩窗至 {len(chunk)} 字")
+            pending.append({
+                "pos": pos, "ids": encoded.ids, "mask": encoded.attention_mask,
+                "offsets": encoded.offsets,
+            })
+            # 推进量按**实际跑完的窗口**算（缩窗时不能用固定 STRIDE，否则会跳过中间未扫的字）。
+            # 正常窗口 len(chunk)==CHUNK_SIZE → advance STRIDE。
+            if pos + len(chunk) >= text_len:
+                pos = text_len
+                break
+            pos += max(1, min(STRIDE, len(chunk) - (CHUNK_SIZE - STRIDE)))
 
-        inputs = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "token_type_ids": token_type_ids,
-        }
+        if not pending:
+            if not complete:
+                break
+            if pos >= text_len:
+                break
+            continue      # 只发生了「纯英文跳过」，继续收集下一个窗口
 
+        group, pending = pending, []
         if _stopped(deadline):
             complete = False
             break
         try:
-            _metric_add("windows", 1)
-            outputs = session.run(None, inputs)
-            logits = outputs[0][0]
+            _metric_add("windows", len(group))
+            logits_list = _run_window_logits(session, group, np)
+        except Exception as e:
+            # 批推理失败（形状/后端不支持等）→ 逐窗重跑。宁可慢，不能少扫。
+            _metric_add("batch_fallback", 1)
+            try:
+                logits_list = []
+                for w in group:
+                    logits_list.extend(_run_window_logits(session, [w], np))
+            except Exception as e2:
+                # 逐窗也失败：记一次日志后收手，返回已收集的部分实体。
+                # 曾完全静默 break，用户侧只表现为「部分文本没打码」。
+                _note_skip("infer_failed",
+                           f"推理异常，本段仅返回已识别结果：{type(e).__name__}: {e2}")
+                complete = False
+                break
+
+        for win, logits in zip(group, logits_list):
             preds = np.argmax(logits, axis=-1)
             probs = None
             if backend == BACKEND_ASTR:
@@ -1710,29 +1818,298 @@ def _decode_chunks(text: str, deadline: float) -> Tuple[List[Dict], bool]:
                 exp = np.exp(z)
                 probs = exp / exp.sum(axis=-1, keepdims=True)
                 probs = probs.max(axis=-1)
-        except Exception as e:
-            # 单块推理失败：记一次日志后收手，返回已收集的部分实体。
-            # 曾完全静默 break，用户侧只表现为「部分文本没打码」。
-            _note_skip("infer_failed", f"推理异常，本段仅返回已识别结果：{type(e).__name__}: {e}")
-            complete = False
-            break
-
-        offsets = encoded.offsets
-        if backend == BACKEND_ASTR:
-            raw_entities.extend(_decode_astr_window(text, pos, preds, probs, offsets, id2label))
-        else:
-            raw_entities.extend(_decode_builtin_window(text, pos, preds, offsets, id2label))
+            offsets = win["offsets"]
+            if backend == BACKEND_ASTR:
+                raw_entities.extend(
+                    _decode_astr_window(text, win["pos"], preds, probs, offsets, id2label))
+            else:
+                raw_entities.extend(
+                    _decode_builtin_window(text, win["pos"], preds, offsets, id2label))
 
         if _stopped(deadline):
             complete = False
             break
-        # 推进量按**实际跑完的窗口**算（缩窗时不能用固定 STRIDE，否则会跳过中间未扫的字）。
-        # 正常窗口 len(chunk)==400 → advance 350，与旧行为逐字一致。
-        if pos + len(chunk) >= text_len:
-            break
-        pos += max(1, min(STRIDE, len(chunk) - (CHUNK_SIZE - STRIDE)))
 
     return raw_entities, complete
+
+
+# 相邻同类型实体的缝合判据（2026-12-14）
+#
+# 现象（真机复现，内置模型）：
+#   「国家税务总局重庆市税务局」→ ORG[0,6) + ORG[6,12)，正文里出现**两个**占位符；
+#   「招商银行股份有限公司重庆分行营业部」→ ORG[0,10) + ORG[11,14)，中间那个
+#   「重」既不属于任何实体也不打码 —— 单字明文出网（不只是难看）。
+# 两段同标签、中间只隔 0~2 个汉字时，它几乎必然是同一个词的内部切口，缝合只会
+# **扩大**覆盖范围（把中间那个字一起遮掉），不会让任何原本被遮的字符变回明文。
+#
+# 但不能无脑按标签缝：`华为技术有限公司与中兴通讯股份有限公司` 中间隔的是连词
+# 「与」，缝起来会把两家公司并成一个占位符（还原仍正确，但语义糊成一团、
+# 条目统计与详情页失真）。所以非 ADDR 标签只允许「空隔」或「纯汉字且不含
+# 连接词/标点」的 0~2 字间隔；ADDR 沿用旧的 6 字宽松口径，只补上顿号冒号。
+_STITCH_STOP_CHARS = set("与和及或的在于对等从由为是以并而则、，。；：！？,;:!?\n\r\t 　")
+_STITCH_MAX_GAP_HAN = 2
+
+# ORG 的「连接件间隔」白名单（2026-12-15，U5）。
+#
+# 真机最典型的切碎形态：模型把 `中国工商银行股份有限公司重庆市分行` 拆成
+# `中国工商银行` + `重庆市分行`，中间隔 4 个汉字 `股份有限公司` —— 超过
+# `_STITCH_MAX_GAP_HAN=2`，于是**同一个机构变成两个占位符**（用户看到的就是
+# "一个完整的敏感词被识别成多个"）。
+#
+# 只放行这张表，不做"放宽到 N 个字"：机构名之间的连接件就那么几种，白名单既能
+# 修掉真实切碎，又不会把 `华为技术有限公司` 与 `中兴通讯股份有限公司` 这种
+# 真·两家公司（间隔是 `与`）缝在一起。
+_ORG_BRIDGE_GAPS = frozenset({
+    "股份有限公司", "有限责任公司", "有限公司", "股份", "集团", "控股", "分公司",
+    "子公司", "支公司", "营业部", "办事处", "代表处", "总局", "管理局", "分部",
+    "分行", "支行", "营业厅", "事业部", "研究院", "研究所", "委员会",
+})
+
+
+def _is_org_bridge_gap(gap):
+    """gap 是不是「机构名内部连接件」的一部分（完整命中，或被模型切口切掉一半）。
+
+    2026-12-16：实测模型切口常落在连接件**中间** —— `中国工商银行` + `重庆市分行`
+    中间隔的是 `股份有限`（4 字），而不是完整的 `股份有限公司`，只认完整串等于
+    漏掉真实切碎。所以对 ≥3 字、纯汉字、不含断点字的 gap，放行「某个白名单连接件的
+    连续子串」（切口可能落在连接件任意位置：`有限责`/`限责任`/`责任公` 都是
+    `有限责任公司` 的内部片段）。
+
+    仍然不放行真·分隔词与地名片段：`与`/`和`/`的` 不足 3 字且是断点字，
+    `重庆市`/`渝北区` 不在任何连接件里 —— 两家公司与「总行+分行」不会被缝到一起。
+    """
+    if not gap or len(gap) < 3:
+        return False
+    for ch in gap:
+        if ch in _STITCH_STOP_CHARS or not ("\u4e00" <= ch <= "\u9fff"):
+            return False
+    for token in _ORG_BRIDGE_GAPS:
+        if len(gap) < len(token) and gap in token:
+            return True
+    return False
+
+
+def _stitch_gap_ok(label, gap):
+    """两段同标签实体之间的 gap 是否该缝掉（True = 合并成一条）。纯函数，不抛异常。"""
+    if label == "ADDR":
+        return len(gap) <= 6 and not any(
+            p in gap for p in ("，", "。", "！", "？", ";", ",", "、", "："))
+    if gap == "":
+        return True
+    if label == "ORG" and (gap in _ORG_BRIDGE_GAPS or _is_org_bridge_gap(gap)):
+        return True
+    if len(gap) > _STITCH_MAX_GAP_HAN:
+        return False
+    for ch in gap:
+        if ch in _STITCH_STOP_CHARS:
+            return False
+        if not ("\u4e00" <= ch <= "\u9fff"):
+            return False
+    return True
+
+
+def _stitch_adjacent(ents, text):
+    """把相邻同类型实体缝成一条（返回新列表，不改入参 dict）。"""
+    out: List[Dict] = []
+    for ent in ents:
+        if out:
+            prev = out[-1]
+            if prev.get("type") == ent.get("type") and _stitch_gap_ok(
+                    prev.get("type"), text[prev["end"]:ent["start"]]):
+                out[-1] = dict(prev, end=ent["end"],
+                               text=text[prev["start"]:ent["end"]])
+                continue
+        out.append(dict(ent))
+    return out
+
+
+# ── 机构名结构性召回（2026-12-15）────────────────────────────────────────────
+# 为什么要这一层：内置 BERT 在**长上下文**里会整段漏掉机构名。同一句「客户单位为
+# 重庆恒瑞建筑工程有限公司」单独喂进去能识别，混在 400 字的会话里就一条都不给
+# （实测，见 DESIGN §U9）。机构名带确定性后缀，属于「形态可判」的实体，不该
+# 完全依赖模型召回 —— 漏一个机构名就是一段明文出网。
+#
+# 安全方向：这一层**只增不减**（只在模型没覆盖的区间补 ORG），最坏是多重遮一个
+# 词；漏遮才是不可逆的。所以护栏只用来挡「明显不是机构」的通用词，不用来
+# 追求精确（精确不是这一层的目标）。
+_ORG_STRUCT_SUFFIXES = (
+    "有限责任公司", "股份有限公司", "集团有限公司", "有限公司", "分公司",
+    "支行", "分行", "银行", "集团", "公司", "医院", "卫生院", "诊所",
+    "大学", "学院", "学校", "中学", "小学", "幼儿园",
+    "研究院", "研究所", "事务所", "酒店", "宾馆", "超市", "物业",
+)
+# 长后缀优先匹配（`有限公司` 不能被 `公司` 先吃掉，否则前缀会少两个字）。
+_ORG_STRUCT_RX = re.compile("|".join(
+    sorted(_ORG_STRUCT_SUFFIXES, key=len, reverse=True)))
+# 向前回退时的**断点字**：虚词/数量词/单据标签字。
+# 没有这一层，「客户所在单位为重庆恒瑞建筑工程有限公司」会把「客户所在单位为」也
+# 圈进机构名（前缀回退到行首）；而「开户行中国工商银行…」会把「开户」当成名字的一部分。
+# `行`/`户`/`号`/`名` 都在里面：它们是标签字（开户行、账号名），不是机构名本身。
+_ORG_PREFIX_STOP = frozenset(
+    "为是在的于由和与及或称叫名系即从向给让使对把被将了着过等行户号码笔张")
+# 每个后缀要求的最短前缀（汉字数）。「公司/银行/医院」这类太泛，至少要 4 个字
+# 才不像通用词（挡住「本公司」「贵公司」「这家银行」）；「大学/学院/有限公司」
+# 自带上位限定，2 个字就够（挡住「大学」「学院」这类裸后缀）。
+_ORG_PREFIX_MIN_DEFAULT = 2
+_ORG_PREFIX_MIN = {
+    "公司": 4, "分公司": 4, "集团": 4, "集团有限公司": 4,
+    # 「XX有限公司」只要求 3 字：2 字常常是被断点字切开的半截
+    # （「华为技术有限公司」只回退到「技术」），3 字会触发跨断点字再补，
+    # 补完正好是「华为技术」。
+    "有限公司": 3,
+    "银行": 4, "支行": 4, "分行": 4, "医院": 4, "卫生院": 4, "诊所": 3,
+    "酒店": 4, "宾馆": 4, "超市": 4, "物业": 4, "事务所": 3,
+}
+_ORG_PREFIX_MAX = 20
+# 回退到句首时最常见的是**连词/动词**（「…申请表，并致电江北区支行确认」），
+# 它们不属于机构名。逐个从**前缀开头**剥掉（只剥开头，不动中间：
+# 「重庆电力公司」的「电」在中间，不会被剥）。
+_ORG_LEAD_DROP = frozenset("并且又也就都仍再即故但因而且则其该此本我你他她它致使请让叫联电到去来往赴经已另并着过")
+# 断点字里**允许跨过一次**的子集：它们既是标签字，也会真的出现在机构名内部
+# （「华为技术有限公司」的「为」、「招商银行股份有限公司」的「行」）。
+# 其余断点字（和/与/的/在/是/于/…）是**硬边界**：跨过去就会把前一个短语吞进
+# 机构名 —— 实测「我们公司和贵公司都同意」被整段遮成「们公司和贵公司」，
+# 「这份合同的公司名称有误」被遮成「这份合同的公司」。
+_ORG_PREFIX_SOFT_CROSS = frozenset("为行")
+# 前缀里的**非机构名词**（动词短语 / 单据名词 / 泛指词）：它们会被回退一起吞进来
+# （实测「请把资料交到沙坪坝区人民医院」→ 前缀「资料交到沙坪坝区人民」）。
+# 命中时把前缀**开头**的这类词逐个剥掉（不动中间），再重新判长度。
+# 只收「几乎不可能出现在机构名里」的词：单字（本/贵/该）不在表内 —— 它们会
+# 误伤「贵州银行」「日本银行」；真机构名里出现表内词（极罕见）时本层宁可放弃，
+# 交给模型兜（这一层是补充召回，不是唯一防线）。
+_ORG_PREFIX_JUNK = (
+    "我们", "你们", "他们", "她们", "这家", "那家", "这份", "那份", "这个", "那个",
+    "合同", "资料", "文件", "发票", "订单", "附件", "报表", "申请", "表单",
+    "单位", "客户", "甲方", "乙方", "委托", "授权",
+    "交到", "送到", "寄到", "位于", "来自", "属于", "关于", "根据", "按照",
+    "通过", "联系", "收件", "发件", "付款", "收款", "转账", "备注", "说明", "通知", "确认",
+)
+
+
+def _trim_junk_prefix(text, start, stop):
+    """把 `text[start:stop]` **开头**的垃圾词逐个剥掉，返回新起点。
+
+    只剥开头，不动中间：机构名里出现表内词（极罕见）时不能把名字从中间切开 ——
+    2026-12-16 第一版按「最后一个垃圾词之后」裁，结果「重庆客户服务中心有限公司」
+    只剩「服务中心有限公司」，「重庆」反而变成明文。开头剥离既解决
+    「资料交到XX医院」这种动词短语前缀，又不会切进真机构名。
+
+    纯函数：开头没有垃圾词时原样返回 `start`。
+    """
+    cut = 0
+    while cut < stop - start:
+        rest = text[start + cut:stop]
+        hit = None
+        for tok in _ORG_PREFIX_JUNK:
+            if rest.startswith(tok):
+                hit = tok
+                break
+        if hit is None:
+            break
+        cut += len(hit)
+    return start + cut
+
+
+def _structural_org_spans(text):
+    """按后缀找出「XX公司/XX银行」这类机构名区间（纯规则，不依赖模型）。"""
+    if not text:
+        return []
+    out = []
+    for m in _ORG_STRUCT_RX.finditer(text):
+        end = m.end()
+        suffix = m.group(0)
+        need = _ORG_PREFIX_MIN.get(suffix, _ORG_PREFIX_MIN_DEFAULT)
+        i = m.start()
+        steps = 0
+        while i > 0 and steps < _ORG_PREFIX_MAX:
+            ch = text[i - 1]
+            if not ("\u4e00" <= ch <= "\u9fff"):
+                break                     # 标点/数字/英文/占位符边界
+            if ch in _ORG_PREFIX_STOP:
+                break
+            i -= 1
+            steps += 1
+        if steps < need:
+            # 前缀不够长时**跨过一个断点字再补**：断点字常常同时是机构名的一部分
+            # （「华为技术有限公司」的「为」、「招商银行股份有限公司」的「行」）。
+            # 2026-12-16 收紧：只允许跨 `_ORG_PREFIX_SOFT_CROSS` 里的字，且**最多跨
+            # 一个**；跨完之后照常遇断点字就停。旧实现不区分断点字、不限次数，
+            # 于是「我们公司和贵公司」「这份合同的公司」这类泛指写法被整段吞进
+            # 机构名（与「泛指词不会被误遮」的承诺相反）。
+            j, extra, crossed = i, 0, False
+            limit = (need - steps) + 2
+            while j > 0 and extra < limit:
+                ch = text[j - 1]
+                if not ("\u4e00" <= ch <= "\u9fff"):
+                    break
+                if ch in _ORG_PREFIX_STOP:
+                    if crossed or ch not in _ORG_PREFIX_SOFT_CROSS:
+                        break
+                    crossed = True
+                j -= 1
+                extra += 1
+            if steps + extra >= need:
+                i, steps = j, steps + extra
+        if steps < need:
+            continue
+        # 剥掉句首连词/动词（「并致电江北区支行」→「江北区支行」），剥完还不够长就放弃。
+        while i < m.start() and text[i] in _ORG_LEAD_DROP:
+            i += 1
+            steps -= 1
+        # 前缀里混进动词短语/单据名词（「资料交到沙坪坝区人民」）时截到该词之后。
+        trimmed = _trim_junk_prefix(text, i, m.start())
+        if trimmed != i:
+            i, steps = trimmed, m.start() - trimmed
+        if steps < need:
+            continue
+        # 尾随英文/数字（如 `公司2024`、`银行ABC`）不算机构名的一部分，保持原样。
+        out.append((i, end, text[i:end]))
+    return out
+
+
+def _subtract_covered(span, covered):
+    """返回 `span` 里**没被 `covered` 盖住**的子区间（升序、互不相接）。纯函数。"""
+    start, end = span
+    gaps = []
+    cur = start
+    for c_start, c_end in sorted(covered):
+        if c_end <= cur:
+            continue
+        if c_start >= end:
+            break
+        if c_start > cur:
+            gaps.append((cur, min(c_start, end)))
+        cur = max(cur, c_end)
+        if cur >= end:
+            break
+    if cur < end:
+        gaps.append((cur, end))
+    return [g for g in gaps if g[1] > g[0]]
+
+
+def _merge_structural_orgs(ents, text):
+    """把规则召回的机构名并进实体表：**补齐模型没覆盖的部分**。
+
+    2026-12-16 修正（漏遮）：旧实现遇到「与模型实体有任何重叠」就整条放弃，于是
+    模型只认出机构名的一小段（「重庆」）时，后半段（「恒瑞建筑工程有限公司」）
+    会以明文出网 —— 与本层「只增不减、漏遮才是不可逆的」的初衷正好相反。
+
+    现在改成**区间减法**：规则区间减去已被覆盖的部分，剩下的每一段都补成 ORG。
+    这样既不会与已有实体重叠（下游不需要再去重），也不会因为「模型沾了一点边」
+    就整条放过；补出来的相邻片段由 `_stitch_adjacent` 缝回一条（空 gap 必缝）。
+    """
+    spans = _structural_org_spans(text)
+    if not spans:
+        return ents
+    out = [dict(e) for e in ents]
+    for start, end, _raw in spans:
+        covered = [(e["start"], e["end"]) for e in out
+                   if e["start"] < end and e["end"] > start]
+        for g_start, g_end in _subtract_covered((start, end), covered):
+            out.append({"type": "ORG", "start": g_start, "end": g_end,
+                        "text": text[g_start:g_end]})
+    out.sort(key=lambda x: (x["start"], -x["end"]))
+    return out
 
 
 def extract_entities(text: str) -> List[Dict]:
@@ -1841,7 +2218,7 @@ def _extract_entities_raw(text: str) -> List[Dict]:
     patient = bool(getattr(_local, "patient", False))
     threads = _cpu_threads()
     est_ms = max(1.0, len(text) * _est_cpu_ms_per_char(backend))
-    est_ms = min(est_ms, float(_NER_BUDGET_MS_PER_S))
+    est_ms = min(est_ms, float(_NER_BUCKET_CAP_MS))
     if not _bucket_take(est_ms):
         # 代理链路只在短窗口内等（避免队头阻塞）；文件工作台启用 patient=True 时可在总预算内耐心等完。
         if patient:
@@ -1922,9 +2299,14 @@ def _extract_entities_raw(text: str) -> List[Dict]:
         # （≤2000 字约 500ms/次，实测成本模型 0.25ms/字）。
         # ⚠️ 只在 `complete` 时才写：预算超时 / 推理异常返回的空结果是「没跑完」，
         # 缓存下来会让这段文本在此后永久不再被识别（该打码的不打）。
-        if complete:
-            _cache_put(_fp, [], len(text))
-        return []
+        #
+        # 但「模型什么都没给」不等于「这段没有敏感信息」：长上下文里模型整段放弃
+        # 是常态（实测 1200 字重复文本全 O）。规则层的机构名兜底必须照跑，
+        # 否则恰恰在最该兜底的场景下放弃兜底。
+        fallback = _merge_structural_orgs([], text)
+        if complete and not _stopped(deadline):
+            _cache_put(_fp, fallback, len(text))
+        return [dict(e) for e in fallback]
 
     # 去重与区间排序。重叠时**裁剪**而不是整条丢弃（审计 L2）：
     # 旧写法 `if ent["start"] < last_end: continue` 会把「起点落在前一个实体内、
@@ -1998,21 +2380,16 @@ def _extract_entities_raw(text: str) -> List[Dict]:
                        text=text[trimmed[-1]["end"]:ent["end"]])
         trimmed.append(ent)
 
-    # 相邻同类型实体合并（特别是相邻切碎的地址块）
-    final_merged = []
-    for ent in trimmed:
-        if not final_merged:
-            final_merged.append(ent)
-            continue
-        prev = final_merged[-1]
-        if prev["type"] == ent["type"] and ent["type"] == "ADDR":
-            gap = text[prev["end"]:ent["start"]]
-            # 如果两个地址块相距不足 6 字符且没有标点中断，直接缝合
-            if len(gap) <= 6 and not any(p in gap for p in ("，", "。", "！", "？", ";", ",")):
-                prev["end"] = ent["end"]
-                prev["text"] = text[prev["start"]:ent["end"]]
-                continue
-        final_merged.append(ent)
+    # 相邻同类型实体缝合（被切碎的地址块 / 被模型切开的长机构名）。
+    # 2026-12-14：旧实现只缝 ADDR，ORG 被切成两段时留两个占位符；更糟的是两段之间
+    # 若夹着 1 个汉字（模型把「重庆」切成「重」+「庆分行」），那个字既不属于任何
+    # 实体也不打码 —— 单字明文出网。判据见 `_stitch_gap_ok`。
+    final_merged = _stitch_adjacent(trimmed, text)
+    # 结构性机构名兜底（见 `_structural_org_spans` 的注释）。放在缝合之后：
+    # 缝合只处理相邻同类型，规则召回要看到「最终覆盖了哪些区间」才知道补哪。
+    # 补完再缝一次：规则补出来的「重庆渝北支行」常与模型给的「中国工商银行」紧邻，
+    # 不缝就是同一家银行两个占位符（模型侧看到的是两段，语义被切碎）。
+    final_merged = _stitch_adjacent(_merge_structural_orgs(final_merged, text), text)
 
     # 只有**完整**跑完的结果才入缓存（审计 M6）：预算超时（`deadline` 分支）与
     # 单块推理异常都会带着残缺实体列表走到这里，缓存下来等于让该文本此后每次

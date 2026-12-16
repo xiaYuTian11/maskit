@@ -1738,8 +1738,12 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
         if os.environ.get("MASKIT_BASH"):
             self.assertTrue(bash_ok, "MASKIT_BASH 指向的 bash 不可执行")
         if bash_ok:
-            argv_prefix = shlex.split(bash.split("__MASKIT_CLI__")[0])
-            proc = subprocess.run(argv_prefix + ["echo", "ok"], capture_output=True, text=True, timeout=20)
+            # 必须**通过 bash 执行**这段片段（它的消费场景就是 bash）。
+            # 2026-12-14：旧写法把 `env VAR=... ` 直接当 Win32 argv 交给
+            # CreateProcess，Windows 上 `env` 不是可执行文件 → FileNotFoundError。
+            # 以前只在「PATH 里没有 bash」时跳过才没暴露；装上 Git Bash 就红。
+            cmdline = bash.replace("__MASKIT_CLI__", "echo") + " ok"
+            proc = subprocess.run([bash_exe, "-c", cmdline], capture_output=True, text=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("ok", proc.stdout)
             self.assertNotIn("pwned", proc.stdout)
@@ -2747,11 +2751,14 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
              mock.patch.object(panel, "_emit_log", side_effect=lambda m: logs.append(m)), \
              mock.patch.object(panel, "_SubscriptionStandbyServer", side_effect=OSError("mock")), \
              mock.patch.object(panel, "_listening_port_pids", return_value={}):
-            self.assertFalse(panel._sync_subscription_proxy(cfg, watch=False))
-            self.assertFalse(panel._sync_subscription_proxy(cfg, force=True, watch=False))
+            # 2026-12-14：连续失败到 `_SUB_LOG_AFTER_FAILURES` 才记一行（抖动不再成对刷屏），
+            # 所以这里跑满一轮阈值以上，仍必须**只有一条**相同错误。
+            for i in range(panel._SUB_LOG_AFTER_FAILURES + 1):
+                self.assertFalse(panel._sync_subscription_proxy(cfg, force=(i > 0), watch=False))
 
         errs = [m for m in logs if "subscription_egress_unreachable" in m]
         self.assertEqual(len(errs), 1, f"相同不可达错误不得周期性刷屏: {logs}")
+        self.assertIn("连续", errs[0], "日志要写明是连续失败，便于区分单次抖动")
 
 
 if __name__ == "__main__":

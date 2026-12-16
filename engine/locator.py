@@ -161,35 +161,46 @@ def _crop_png(img, rect, margin=VERIFY_MARGIN):
     return buf.getvalue()
 
 
-def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None):
+def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
+                recognize_slow=None):
     """裁图复认：`needle`（实体原文）是否完整落在这个框里。
 
     收紧成"去空白后包含"：OCR 复认常丢空格（实测 `Tax ID` → `TaxID`），
     空格不算漏字，数字/字母/汉字才算。
+
+    `recognize` 是**快通道**（只跑识别头，跳过 det）；`recognize_slow` 是完整
+    det+rec 的慢通道。快通道读出来不含 needle 时**必须再问一次慢通道**，否则会
+    假阴性退到整行框：实测同一行裁图，快通道 11ms 但会把 11 位号码读成 10 位
+    （11 位手机号少读一位），慢通道 85ms 读得对。宁可多花 85ms，
+    也不要让"其实框得准"的实体被判成 `failed`（那会退整行、甚至整图遮盖）。
     """
     def _norm(s):
         return "".join(ch for ch in str(s or "") if not ch.isspace())
 
+    def _run(fn):
+        try:
+            return _norm(fn(payload, deadline=deadline))
+        except Exception:
+            return ""
+
     payload = _crop_png(img, rect)
     if not payload:
         return False
-    if crop_cache is not None and payload in crop_cache:
-        got = crop_cache[payload]
-    else:
-        try:
-            got = _norm(recognize(payload, deadline=deadline))
-        except Exception:
-            return False
-        if crop_cache is not None:
-            crop_cache[payload] = got
     want = _norm(needle)
     if not want:
         return False
+    if crop_cache is not None and payload in crop_cache:
+        return want in crop_cache[payload]
+    got = _run(recognize)
+    if want not in got and recognize_slow is not None:
+        got = _run(recognize_slow)
+    if crop_cache is not None:
+        crop_cache[payload] = got
     return want in got
 
 
 def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
-           pad_em=DEFAULT_PAD_EM, deadline=None):
+           pad_em=DEFAULT_PAD_EM, deadline=None, recognize_slow=None):
     """`blocks` + 脱敏器 → `(rects, stats)`。
 
     - `rects`: 去重/合并后的 `EntityRect` 列表（可直接拿去涂色）；
@@ -235,12 +246,12 @@ def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
                 stats["verified"] += 1
                 rects.append(EntityRect(padded_line, (start, end), label, True, ""))
                 continue
-            if verify_rect(img, rect, needle, recognize, deadline=deadline, crop_cache=crop_cache):
+            if verify_rect(img, rect, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow):
                 stats["verified"] += 1
                 rects.append(EntityRect(rect, (start, end), label, True, ""))
                 continue
             # 退一：整行框
-            if verify_rect(img, padded_line, needle, recognize, deadline=deadline, crop_cache=crop_cache):
+            if verify_rect(img, padded_line, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow):
                 stats["line_fallback"] += 1
                 rects.append(EntityRect(padded_line, (start, end), label, False, "line"))
                 continue
@@ -270,3 +281,5 @@ def _merge(rects):
                 continue
         out.append(r)
     return out
+
+

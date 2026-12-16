@@ -177,25 +177,40 @@ class LogicTests(unittest.TestCase):
         self.assertTrue(res["stats"].get("covered"))
         self.assertEqual(_pixel(res["bytes"], (200, 50)), vr._FILL)
 
-    # ── 扫描本身失败：默认阻断，可开关降级为整图遮盖 ───────────────────
+    # ── 扫描本身失败：默认给「说明图」，可切为整图遮盖 / 阻断 ──────────────
+    #
+    # 2026-12-15（V2 / M1）语义变更：默认不再 503。理由是「整图涂黑」等于图片
+    # 功能整体不可用、日志里只剩一个 reason 码；而把该图换成一张写明原因的说明图，
+    # 既不漏内容（原图一个像素都不上行），用户也能看懂发生了什么。
 
-    def test_scan_failure_blocks_by_default(self):
-        """OCR 未就绪/超时/解码失败 → 默认仍阻断。
-
-        为什么不默认遮盖：这类失败意味着**不知道图里有什么**，遮成灰块等于图片
-        功能整体不可用，而且日志里只有 reason 码，用户无法排查。
-        """
+    def test_scan_failure_becomes_placeholder_by_default(self):
+        """默认（tile 模式）全片失败 → 换说明图放行，而不是 503。"""
         def boom(image_bytes, *, deadline=None, max_tokens=None):
             raise vr._Blocked(vr.BLOCK_UNAVAILABLE)
         real = vr.detect_blocks
         vr.detect_blocks = boom
         self.addCleanup(setattr, vr, "detect_blocks", real)
         res = vr.process_image_multimodal(_png(), SID, tr)
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_UNAVAILABLE)
+        self.assertNotEqual(res["bytes"], _png(), "原图绝不能原样上行")
+
+    def test_scan_failure_blocks_when_mode_is_block(self):
+        """cover_mode=block：保留老的 fail-closed 行为（显式选择才阻断）。"""
+        def boom(image_bytes, *, deadline=None, max_tokens=None):
+            raise vr._Blocked(vr.BLOCK_UNAVAILABLE)
+        real = vr.detect_blocks
+        vr.detect_blocks = boom
+        self.addCleanup(setattr, vr, "detect_blocks", real)
+        vr.configure(cover_mode="block")
+        self.addCleanup(vr.configure, cover_mode="tile")
+        res = vr.process_image_multimodal(_png(), SID, tr)
         self.assertEqual(res["mode"], vr.MODE_BLOCKED)
         self.assertEqual(res["reason"], vr.BLOCK_UNAVAILABLE)
 
     def test_scan_failure_can_be_covered_when_enabled(self):
-        """显式开 cover_on_scan_fail 后，扫不了也整图遮盖（请求不失败）。"""
+        """显式要「整图遮盖」时，扫不了也整图涂（请求不失败）。"""
         def boom(image_bytes, *, deadline=None, max_tokens=None):
             raise vr._Blocked(vr.BLOCK_UNAVAILABLE)
         real = vr.detect_blocks
@@ -204,17 +219,18 @@ class LogicTests(unittest.TestCase):
         res = vr.process_image_multimodal(_png(), SID, tr, cover_on_scan_fail=True)
         self.assertEqual(res["mode"], vr.MODE_REDACTED, "开启后必须降级为遮盖")
         self.assertTrue(res["stats"].get("covered"))
+        self.assertFalse(res["stats"].get("placeholder"), "整图遮盖不是说明图")
         self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_UNAVAILABLE,
                          "降级原因必须如实带出，否则无从归因")
         self.assertEqual(_pixel(res["bytes"], (200, 50)), vr._FILL)
 
     def test_cover_on_scan_fail_is_configurable_via_configure(self):
         """面板下发的配置能影响行为（否则开关等于摆设）。"""
-        vr.configure(cover_on_scan_fail=True)
-        self.addCleanup(vr.configure, cover_on_scan_fail=False)
-        self.assertTrue(vr.cover_on_scan_fail())
-        vr.configure(cover_on_scan_fail=False)
-        self.assertFalse(vr.cover_on_scan_fail())
+        self.addCleanup(vr.configure, cover_mode="tile")
+        vr.configure(cover_mode="whole")
+        self.assertTrue(vr.cover_on_scan_fail(), "whole 模式 ≡ 老开关打开")
+        vr.configure(cover_mode="tile")
+        self.assertFalse(vr.cover_on_scan_fail(), "tile 模式不是整图遮盖")
 
     def test_low_confidence_blocks_are_not_painted(self):
         _patch_blocks(self, [E.Block(quad=(10.0, 10.0, 300.0, 60.0),
@@ -319,8 +335,12 @@ class HiddenCarrierTests(unittest.TestCase):
         self.assertEqual(res["mode"], vr.MODE_CLEAN)
         self.assertEqual(res["bytes"], buf.getvalue())
 
-    def test_animated_image_is_blocked(self):
-        """OCR 只看第一帧：敏感值在第 2 帧时曾被判干净原样上行。"""
+    def test_animated_image_becomes_placeholder(self):
+        """OCR 只看第一帧：敏感值在第 2 帧时曾被判干净原样上行。
+
+        2026-12-15（V2）：动图无法逐片扫描 → 换说明图放行（原图不上行），
+        仍是「不漏内容」，但不再让整条请求失败。要 503 请显式 cover_mode=block。
+        """
         calls = _patch_blocks(self, [])
         # 两帧像素必须不同：PIL 保存 GIF 时会把相同的帧合并成一帧。
         f1 = Image.new("RGB", (200, 60), (255, 255, 255))
@@ -328,8 +348,12 @@ class HiddenCarrierTests(unittest.TestCase):
         buf = io.BytesIO()
         f1.save(buf, "GIF", save_all=True, append_images=[f2], duration=200)
         self.assertEqual(Image.open(io.BytesIO(buf.getvalue())).n_frames, 2, "构造失败")
-        res = vr.process_image_multimodal(buf.getvalue(), SID, tr)
-        self.assertEqual((res["mode"], res["reason"]), (vr.MODE_BLOCKED, vr.BLOCK_ANIMATED))
+        raw = buf.getvalue()
+        res = vr.process_image_multimodal(raw, SID, tr)
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_ANIMATED)
+        self.assertNotEqual(res["bytes"], raw)
         self.assertEqual(calls, [], "动图不该白跑 OCR")
         self.assertIn(vr.BLOCK_ANIMATED, panel._VISUAL_BLOCK_HINTS, "缺用户提示")
 
@@ -381,10 +405,13 @@ class EngineIntegrationTests(unittest.TestCase):
         self.assertEqual(out.crop(label_band).tobytes(), orig.crop(label_band).tobytes(),
                          "标签区被误涂")
 
-    def test_corrupt_image_blocks(self):
+    def test_corrupt_image_becomes_placeholder(self):
+        """解码失败 → 说明图（原图丢弃），不再 503。"""
         res = vr.process_image_multimodal(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64, "ext:bad", tr)
-        self.assertEqual(res["mode"], vr.MODE_BLOCKED)
-        self.assertIn(res["reason"], (vr.BLOCK_DECODE, vr.BLOCK_UNAVAILABLE))
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertIn(res["stats"].get("cover_reason"),
+                      (vr.BLOCK_DECODE, vr.BLOCK_UNAVAILABLE))
 
 
 class DataUrlTests(unittest.TestCase):
@@ -428,7 +455,8 @@ class DataUrlTests(unittest.TestCase):
         out, hits, status = vr.mask_data_url("data:image/png;base64," + big, SID, tr)
         self.assertEqual(status, vr.BLOCK_TOO_LARGE)
 
-    def test_ocr_failure_propagates_as_status(self):
+    def test_ocr_failure_propagates_as_placeholder_status(self):
+        """OCR 超时 → 状态是「已省略」（成功处置），不是失败码。"""
         _patch_blocks(self, [])
 
         def boom(image_bytes, *, deadline=None, max_tokens=None):
@@ -438,7 +466,9 @@ class DataUrlTests(unittest.TestCase):
         vr.detect_blocks = boom
         self.addCleanup(setattr, vr, "detect_blocks", real)
         out, hits, status = vr.mask_data_url(self._url(_png()), SID, tr)
-        self.assertEqual(status, vr.BLOCK_TIMEOUT)
+        self.assertEqual(status, vr.ST_PLACEHOLDER)
+        self.assertIn(status, vr._OK_STATUSES, "占位图是成功处置，不能被当成失败")
+        self.assertNotEqual(out, self._url(_png()), "原图不得原样回写")
 
 
 class ProxyVisionStatusTests(unittest.TestCase):
@@ -476,7 +506,7 @@ class ProxyVisionStatusTests(unittest.TestCase):
         self.assertNotEqual(out, url, "遮盖后的新图必须回写")
         self.assertEqual(_pixel(base64.b64decode(out.split(",", 1)[1]), (200, 50)),
                          vr._FILL, "整图必须是遮盖色")
-        masked, _verified, _lines, covered, ms = tr._take_vision_masks(SID)
+        masked, _verified, _lines, covered, ms, _tiles, _ph = tr._take_vision_masks(SID)
         self.assertEqual(masked, 1)
         self.assertEqual(covered, 1, "整图遮盖要在 MASK 事件里区别于精确打码")
         self.assertGreater(ms, 0.0, "图片耗时必须可见，否则只能拿 mask_ms 倒推")
@@ -488,12 +518,29 @@ class ProxyVisionStatusTests(unittest.TestCase):
         _patch_recognize(self, _ok_recognize)
         out, status = tr._vision_mask_media(self._url(_png()), SID)
         self.assertEqual(status, "masked")
-        _masked, _verified, _lines, covered, _ms = tr._take_vision_masks(SID)
+        _masked, _verified, _lines, covered, _ms, _tiles, _ph = tr._take_vision_masks(SID)
         self.assertEqual(covered, 0, "精确打码不应计入整图遮盖")
 
-    # Case G502 非 OK 状态必须抛 _VisionBlocked（含 ocr_timeout）
-    def test_scan_failure_still_blocks(self):
-        """OCR 超时仍必须阻断（fail-closed 不得因为这次修复而放宽）。"""
+    # Case G502 非 OK 状态必须抛 _VisionBlocked —— 但「占位图」是 OK 状态
+    def test_scan_failure_becomes_placeholder_not_block(self):
+        """OCR 超时 → 占位图放行（默认 tile 模式），不再 503。"""
+        def boom(image_bytes, *, deadline=None, max_tokens=None):
+            raise vr._Blocked(vr.BLOCK_TIMEOUT)
+
+        real = vr.detect_blocks
+        vr.detect_blocks = boom
+        self.addCleanup(setattr, vr, "detect_blocks", real)
+        out, status = tr._vision_mask_media(self._url(_png()), SID)
+        self.assertEqual(status, "masked")
+        self.assertNotEqual(out, self._url(_png()))
+        _masked, _verified, _lines, _covered, _ms, _tiles, ph = tr._take_vision_masks(SID)
+        self.assertGreaterEqual(ph, 1, "事件里必须能看出这张图是「已省略」")
+
+    def test_scan_failure_blocks_when_mode_is_block(self):
+        """显式 cover_mode=block 时，扫描失败仍必须 raise（fail-closed 保住）。"""
+        vr.configure(cover_mode="block")
+        self.addCleanup(vr.configure, cover_mode="tile")
+
         def boom(image_bytes, *, deadline=None, max_tokens=None):
             raise vr._Blocked(vr.BLOCK_TIMEOUT)
 
@@ -503,7 +550,7 @@ class ProxyVisionStatusTests(unittest.TestCase):
         with self.assertRaises(tr._VisionBlocked) as ctx:
             tr._vision_mask_media(self._url(_png()), SID)
         self.assertEqual(ctx.exception.reason, vr.BLOCK_TIMEOUT,
-                         "MASK_5032：扫描失败必须阻断（reason 精确为 ocr_timeout）")
+                         "MASK_5032：显式 block 模式下扫描失败必须阻断")
 
     # Case G503 summary 是默认日志模式，白名单漏了这几个键就等于查不到
     def test_vision_fields_survive_summary_log_mode(self):
@@ -547,24 +594,30 @@ class HttpBackendTests(unittest.TestCase):
         self.assertEqual(res["mode"], vr.MODE_REDACTED)
         self.assertEqual(res["stats"]["backend"], "http")
 
-    def test_missing_tags_block(self):
-        """只给纯文本、不给标记 → 定位不到 → 阻断（覆盖率闸门）。"""
+    def test_missing_tags_become_placeholder(self):
+        """只给纯文本、不给标记 → 定位不到 → 换说明图（不再阻断）。"""
         self._patch_ocr("手机：" + FAKE_PHONE + "\n姓名：张测试")
         res = vr.process_image_multimodal(_png((400, 100)), SID, tr)
-        self.assertEqual((res["mode"], res["reason"]), (vr.MODE_BLOCKED, vr.BLOCK_GEOMETRY))
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_GEOMETRY)
 
-    def test_truncated_output_blocks(self):
+    def test_truncated_output_becomes_placeholder(self):
         self._patch_ocr("<loc_0><loc_0><loc_500><loc_1000>" + FAKE_PHONE, truncated=True)
         res = vr.process_image_multimodal(_png((400, 100)), SID, tr)
-        self.assertEqual((res["mode"], res["reason"]), (vr.MODE_BLOCKED, vr.BLOCK_TRUNCATED))
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_TRUNCATED)
 
-    def test_partial_tags_block(self):
-        """14 行只标 3 行（实测 gemini 会这样）→ 必须阻断，不能只遮那 3 行。"""
+    def test_partial_tags_become_placeholder(self):
+        """14 行只标 3 行（实测 gemini 会这样）→ 不能只遮那 3 行，整图换说明图。"""
         lines = "<loc_0><loc_0><loc_100><loc_1000>" + FAKE_PHONE + "\n" + "\n".join(
             "row %d 1380013800%d" % (i, i) for i in range(5))
         self._patch_ocr(lines)
         res = vr.process_image_multimodal(_png((400, 200)), SID, tr)
-        self.assertEqual((res["mode"], res["reason"]), (vr.MODE_BLOCKED, vr.BLOCK_GEOMETRY))
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("placeholder"), res["stats"])
+        self.assertEqual(res["stats"].get("cover_reason"), vr.BLOCK_GEOMETRY)
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +774,8 @@ class EndpointTests(_ExtClientBase):
         self.assertEqual(res.status_code, 403)
 
     def test_blocked_returns_503_with_reason_and_hint(self):
-        self._save_cfg({"multimodal_vision": True})
+        """显式 block 模式：端点仍回 503 + 原因码 + 提示（用户可见的兜底路径）。"""
+        self._save_cfg({"multimodal_vision": True, "vision_cover_mode": "block"})
 
         def boom(image_bytes, *, deadline=None, max_tokens=None):
             raise vr._Blocked(vr.BLOCK_TIMEOUT)
@@ -736,6 +790,23 @@ class EndpointTests(_ExtClientBase):
         self.assertTrue(body["blocking"])
         self.assertEqual(body["error"], vr.BLOCK_TIMEOUT)
         self.assertTrue(body.get("hint"))
+
+    def test_scan_failure_returns_placeholder_image(self):
+        """默认 tile 模式：端点回 200 + 说明图，请求不失败。"""
+        self._save_cfg({"multimodal_vision": True})
+
+        def boom(image_bytes, *, deadline=None, max_tokens=None):
+            raise vr._Blocked(vr.BLOCK_TIMEOUT)
+
+        real = vr.detect_blocks
+        vr.detect_blocks = boom
+        self.addCleanup(setattr, vr, "detect_blocks", real)
+        res = self._post("/api/ext/mask-image",
+                         {"base64": base64.b64encode(_png()).decode("ascii"), "sid": SID})
+        body = res.get_json()
+        self.assertEqual(res.status_code, 200, body)
+        self.assertTrue(body["ok"], body)
+        self.assertEqual(base64.b64decode(body["base64"])[:4], b"\x89PNG"[:4])
 
     def test_masked_image_endpoint(self):
         self._save_cfg({"multimodal_vision": True})
@@ -792,7 +863,8 @@ class DocxEmbeddedTests(_ExtClientBase):
             media = z.read("word/media/image1.png")
         self.assertEqual(_pixel(media, (50, 35)), vr._FILL)
 
-    def test_embedded_blocked_when_scan_fails(self):
+    def test_embedded_scan_fail_does_not_fail_whole_file(self):
+        """文档内嵌图扫不了：默认换成说明图，整个文档仍能返回（不再 503）。"""
         self._save_cfg({"multimodal_vision": True})
 
         def boom(image_bytes, *, deadline=None, max_tokens=None):
@@ -805,8 +877,12 @@ class DocxEmbeddedTests(_ExtClientBase):
         res = self._post("/api/ext/mask-file", {
             "filename": "report.docx",
             "base64": base64.b64encode(docx).decode("ascii"), "sid": SID})
-        self.assertEqual(res.status_code, 503)
-        self.assertTrue(res.get_json()["blocking"])
+        self.assertEqual(res.status_code, 200, res.get_json())
+        body = res.get_json()
+        self.assertGreaterEqual(body["visual"]["scanned"], 1)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(body["base64"]))) as z:
+            media = z.read("word/media/image1.png")
+        self.assertNotEqual(media, _png((100, 100)), "原图不能被原样写回")
 
     def test_switch_off_does_not_call_ocr(self):
         calls = _patch_blocks(self, [])
@@ -971,7 +1047,8 @@ class PdfTests(_ExtClientBase):
         self.assertTrue(calls)
         self.assertEqual(calls[0], pdf_redactor.PAGE_OCR_MAX_TOKENS)
 
-    def test_pdf_blocked_when_scan_fails(self):
+    def test_pdf_page_scan_failure_does_not_block_document(self):
+        """单页扫不了：该页按「省略」处置，整个 PDF 仍返回（默认 tile 模式）。"""
         self._save_cfg({"multimodal_vision": True})
 
         def boom(image_bytes, *, deadline=None, max_tokens=None):
@@ -981,7 +1058,9 @@ class PdfTests(_ExtClientBase):
         vr.detect_blocks = boom
         self.addCleanup(setattr, vr, "detect_blocks", real)
         out, hits, status = pdf_redactor.mask_pdf_bytes(_pdf_bytes(["a"]), SID, tr)
-        self.assertEqual(status, vr.BLOCK_UNAVAILABLE)
+        self.assertNotEqual(status, vr.BLOCK_UNAVAILABLE,
+                            "默认模式不应把整份 PDF 判失败")
+        self.assertTrue(out, "必须回一份可用的 PDF 字节")
 
     def test_text_layer_invisible_pii_is_masked(self):
         """渲染模式 3（不可见）的文本层：OCR 读不到，上游能抽取。必须扫文本层。"""
@@ -1034,7 +1113,7 @@ class ProxyPathTests(unittest.TestCase):
         self.assertNotEqual(self._leaf(out), self.url)
         self.assertTrue(self._leaf(out).startswith("data:image/png;base64,"))
         self.assertTrue(flag[0], "树变了却没置脏标记 → 请求体不会回写")
-        masked, verified, lines, covered, ms = tr._take_vision_masks("ext:p1")
+        masked, verified, lines, covered, ms, _tiles, _ph = tr._take_vision_masks("ext:p1")
         self.assertEqual((masked, verified, lines, covered), (1, 1, 0, 0),
                          "精确打码：1 张、自校验 1、无退整行、无整图遮盖")
         self.assertGreater(ms, 0.0, "图片耗时必须随 MASK 事件上报")
@@ -1045,7 +1124,31 @@ class ProxyPathTests(unittest.TestCase):
         out = tr._mask_tree(self.body, "ext:p2")
         self.assertEqual(self._leaf(out), self.url)
 
-    def test_scan_failure_raises_for_fail_closed(self):
+    def test_scan_failure_replaces_image_by_placeholder(self):
+        """默认 tile：图片就地换成说明图（data URL 被替换、脏标记置位、计数可见）。"""
+        # 代理链路里 sid 一定来自已建好的会话；这里显式建一个，否则
+        # `_note_vision_mask` 找不到会话会把计数静默丢掉（测试假绿/假红都由此而来）。
+        tr._new_session("ext:p3")
+        self.addCleanup(tr.sessions.clear)
+
+        def boom(image_bytes, *, deadline=None, max_tokens=None):
+            raise vr._Blocked(vr.BLOCK_TIMEOUT)
+
+        real = vr.detect_blocks
+        vr.detect_blocks = boom
+        self.addCleanup(setattr, vr, "detect_blocks", real)
+        flag = [False]
+        out = tr._mask_tree(self.body, "ext:p3", flag=flag)
+        self.assertNotEqual(self._leaf(out), self.url)
+        self.assertTrue(flag[0])
+        _m, _v, _l, _c, _ms, _t, ph = tr._take_vision_masks("ext:p3")
+        self.assertGreaterEqual(ph, 1, "占位处置必须在事件里可见")
+
+    def test_scan_failure_raises_for_block_mode(self):
+        """显式 block：仍按 fail-closed 抛 _VisionBlocked。"""
+        vr.configure(cover_mode="block")
+        self.addCleanup(vr.configure, cover_mode="tile")
+
         def boom(image_bytes, *, deadline=None, max_tokens=None):
             raise vr._Blocked(vr.BLOCK_TIMEOUT)
 
@@ -1077,7 +1180,7 @@ class ProxyPathTests(unittest.TestCase):
         self.assertFalse(got.startswith("data:"))
         base64.b64decode(got, validate=True)
         self.assertTrue(flag[0])
-        masked, verified, lines, covered, ms = tr._take_vision_masks("ext:p5")
+        masked, verified, lines, covered, ms, _tiles, _ph = tr._take_vision_masks("ext:p5")
         self.assertEqual((masked, verified, lines, covered), (1, 1, 0, 0))
         self.assertGreater(ms, 0.0)
 
@@ -1097,7 +1200,7 @@ class ProxyPathTests(unittest.TestCase):
         self.assertFalse(got.startswith("data:"))
         base64.b64decode(got, validate=True)
         self.assertTrue(flag[0])
-        masked, verified, lines, covered, ms = tr._take_vision_masks("ext:p6")
+        masked, verified, lines, covered, ms, _tiles, _ph = tr._take_vision_masks("ext:p6")
         self.assertEqual((masked, verified, lines, covered), (1, 1, 0, 0))
         self.assertGreater(ms, 0.0)
 
@@ -1132,6 +1235,79 @@ class ImageCacheTests(unittest.TestCase):
         vr.clear_cache()
         vr.redact_image_bytes(raw, SID, tr)
         self.assertEqual(len(calls), 2, "清空缓存后必须重新计算")
+
+    def test_byte_budget_evicts_oldest_entries(self):
+        """条数没到上限但字节超预算时也要淘汰（大图长跑不吃内存）。"""
+        old_budget = vr._IMAGE_CACHE_BUDGET
+        vr._IMAGE_CACHE_BUDGET = 3 * 1024   # 3KB 预算
+        self.addCleanup(setattr, vr, "_IMAGE_CACHE_BUDGET", old_budget)
+        for i in range(5):
+            vr._put_image_cache(("k%d" % i, False, "tile"),
+                                {"mode": vr.MODE_REDACTED, "bytes": b"x" * 1024,
+                                 "stats": {}, "hit_count": 0})
+        self.assertLessEqual(vr._IMAGE_CACHE_BYTES, vr._IMAGE_CACHE_BUDGET)
+        self.assertEqual(len(vr._IMAGE_CACHE), 3)
+        self.assertNotIn(("k0", False, "tile"), vr._IMAGE_CACHE)
+        self.assertIn(("k4", False, "tile"), vr._IMAGE_CACHE)   # 最新的必须还在
+
+    def test_single_huge_entry_is_kept(self):
+        """单张图本身就超预算：保留它一条，否则等于关掉缓存（每次都重扫）。"""
+        old_budget = vr._IMAGE_CACHE_BUDGET
+        vr._IMAGE_CACHE_BUDGET = 1024
+        self.addCleanup(setattr, vr, "_IMAGE_CACHE_BUDGET", old_budget)
+        vr._put_image_cache(("big", False, "tile"),
+                            {"mode": vr.MODE_REDACTED, "bytes": b"y" * 4096,
+                             "stats": {}, "hit_count": 0})
+        self.assertEqual(len(vr._IMAGE_CACHE), 1)
+        self.assertIsNotNone(vr._get_image_cache(("big", False, "tile")))
+
+    def test_clear_cache_resets_byte_counter(self):
+        vr._put_image_cache(("z", False, "tile"),
+                            {"mode": vr.MODE_CLEAN, "bytes": b"z" * 100,
+                             "stats": {}, "hit_count": 0})
+        self.assertEqual(vr._IMAGE_CACHE_BYTES, 100)
+        vr.clear_cache()
+        self.assertEqual(vr._IMAGE_CACHE_BYTES, 0)
+
+
+class EnvIntTests(unittest.TestCase):
+    """阈值类环境变量填错不能让模块 import 崩（2026-12-16）。
+
+    旧实现直接 `int(os.environ.get(...))`：写成 `48M`、留空都会在 import 阶段抛
+    ValueError —— 引擎起不来，而设置页里根本看不到这个变量。
+    """
+
+    def _with_env(self, value):
+        import os
+        old = os.environ.get("MASKIT_IMAGE_CACHE_MB")
+        if value is None:
+            os.environ.pop("MASKIT_IMAGE_CACHE_MB", None)
+        else:
+            os.environ["MASKIT_IMAGE_CACHE_MB"] = value
+        self.addCleanup(self._restore, old)
+
+    @staticmethod
+    def _restore(old):
+        import os
+        if old is None:
+            os.environ.pop("MASKIT_IMAGE_CACHE_MB", None)
+        else:
+            os.environ["MASKIT_IMAGE_CACHE_MB"] = old
+
+    def test_garbage_falls_back_to_default(self):
+        for bad in ("48M", "", "   ", "abc", "1e3", "12.5"):
+            self._with_env(bad)
+            self.assertEqual(vr._env_int("MASKIT_IMAGE_CACHE_MB", 48, 8), 48, bad)
+
+    def test_valid_value_is_clamped_to_minimum(self):
+        self._with_env("4")
+        self.assertEqual(vr._env_int("MASKIT_IMAGE_CACHE_MB", 48, 8), 8)
+        self._with_env(" 64 ")
+        self.assertEqual(vr._env_int("MASKIT_IMAGE_CACHE_MB", 48, 8), 64)
+
+    def test_missing_env_uses_default(self):
+        self._with_env(None)
+        self.assertEqual(vr._env_int("MASKIT_IMAGE_CACHE_MB", 48, 8), 48)
 
 
 if __name__ == "__main__":

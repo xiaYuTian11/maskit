@@ -119,6 +119,10 @@ export function deriveOutcome(row: OutcomeInput, nowSec: number): OutcomeKey {
   // 安全审计信号合并进「有告警」（具体信号名在摘要列展示）
   if (type === 'SCAN_WARN') return 'warn'
 
+  // 出口复检「仅记录」（EGRESS_NOTE）：请求已照常上行，属提示不是失败。
+  // BLOCK 只剩真阻断一种形态；历史行仍可能带 decision='flagged'，保留兼容分支。
+  if (type === 'EGRESS_NOTE') return 'warn'
+
   // 折叠后的终态优先：脱敏行折进 CANCEL/ERR 时 type 仍是 MASK，必须看 terminal
   if (row.terminal === 'CANCEL' || type === 'CANCEL') return 'interrupted'
   if (row.terminal === 'ERR' || type === 'ERR') return 'failed'

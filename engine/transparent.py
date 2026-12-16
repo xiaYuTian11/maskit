@@ -3321,6 +3321,10 @@ _EGRESS_FLAGGED_SEEN_MAX = 512  # 防无界增长（长跑进程里 host×值指
 _SCAN_WARN_DEDUP_WINDOW_S = max(0.0, _env_float("MASKIT_SCAN_WARN_DEDUP_WINDOW_S", 600.0))
 _SCAN_WARN_SEEN = {}           # (host, fingerprint) -> (last_ts, suppressed_count)
 _SCAN_WARN_SEEN_MAX = 512
+# 短凭据的降频分界（字符数）。≤ 该长度的凭据类命中按「形状 + 长度」归并，
+# 因为它们是代码示例的高发形态（2026-12-14 真机：4987 项 SECRET 全是 6 位）。
+# 更长的一律按 digest 区分——那是可能真被换掉的密钥，不能合并。
+_SCAN_WARN_SHORT_CRED_MAX = 12
 
 
 # 复检的「同口径复判」表：label -> (规则正则, 捕获组, 值校验)。
@@ -3500,14 +3504,37 @@ def _egress_flagged_dedup(host, leaked):
         return True, 0
 
 
+def _scan_warn_item_fp(x):
+    """单条 SCAN_WARN 命中项的降频指纹（不含原文）。
+
+    ⚠️ 2026-12-14 真机复盘：旧口径对本文件自己引入的「短凭据噪声」完全失效 ——
+    近 7 天 4987 项 SECRET 命中里 4987 项长度恰为 6，却因为 `digest` 逐值不同而
+    造出 4646 个不同指纹，于是 `suppressed` 合计 **0**：同一类「模型在代码里写
+    `token=abc123` 示例」被当成 4646 个新问题，482 行/天。
+
+    凭据类没有原文（只有 digest/preview/length），所以短值改用**形状**做键：
+    `(label, "short", length)` —— 长度 ≤ `_SCAN_WARN_SHORT_CRED_MAX` 的凭据几乎
+    都是代码示例/占位串，按形状归并才符合「同一类问题只报一次」的本意。
+    长值（真正的 key/token）仍按 digest 区分：那是会被当成事故追查的对象，
+    合并会让「换了把钥匙」这件事看不见。
+
+    非凭据类（手机号/邮箱等）继续用 preview：它本来就是掩码形态，且同一值的
+    preview 稳定，不影响去重精度。
+    """
+    label = str(x.get("label") or "")
+    length = int(x.get("length") or 0)
+    if x.get("cred") and 0 < length <= _SCAN_WARN_SHORT_CRED_MAX:
+        return (label, "short", length)
+    return (label, str(x.get("digest") or x.get("preview") or ""), length)
+
+
 def _scan_warn_dedup(host, items):
     """同一 (host, 值指纹) 在降频窗口内只放行第一条 SCAN_WARN，返回 (是否新, 被抑制条数)。
 
     与 `_egress_flagged_dedup` 同构，但**独立一张表**：两者语义不同（引擎自身缺陷
     vs 上游模型行为），合表会让一边的抑制偷到另一边。
 
-    指纹用 (label, digest/preview, length)：凭据类事件里只有 digest/preview（无原文），
-    非凭据类有 original——但这里**绝不用 original 做键**，否则等于把明文引进一个
+    指纹见 `_scan_warn_item_fp`：**绝不用 original 做键**，否则等于把明文引进一个
     长生命周期进程内字典（本函数所在的降频表不会被会话回收）。
 
     判定口径零变化：被抑制的只是**重复行**，不是判定结果；`suppressed` 字段保留累计数。
@@ -3517,10 +3544,7 @@ def _scan_warn_dedup(host, items):
         if _SCAN_WARN_DEDUP_WINDOW_S <= 0:
             return True, 0
         fp = tuple(sorted(
-            (str(x.get("label") or ""),
-             str(x.get("digest") or x.get("preview") or ""),
-             int(x.get("length") or 0))
-            for x in (items or []) if isinstance(x, dict)
+            _scan_warn_item_fp(x) for x in (items or []) if isinstance(x, dict)
         ))
         if not fp:
             return True, 0
@@ -9854,20 +9878,25 @@ def _vision_mask_media(value, sid):
         _note_vision_mask(sid, hits, vstats.get("verified", 0),
                           vstats.get("line_fallback", 0),
                           covered=status in (vr.ST_COVER_UNLOCALIZED, vr.ST_COVER_UNSUPPORTED),
-                          ms=_v_ms)
+                          ms=_v_ms,
+                          degraded_tiles=int(vstats.get("degraded_tiles") or 0),
+                          placeholder=(status == vr.ST_PLACEHOLDER))
         return out, "masked"
     # @guard G502 非 OK 状态必须阻断（fail-closed，不得改成原图上行）
     raise _VisionBlocked(status)
 
 
-def _note_vision_mask(sid, hits=1, verified=0, line_fallback=0, covered=False, ms=0.0):
+def _note_vision_mask(sid, hits=1, verified=0, line_fallback=0, covered=False, ms=0.0,
+                      degraded_tiles=0, placeholder=False):
     """记一次「图片像素已被打码」（本轮计数）。
 
     它既不是豁免（图确实被扫了）也不是占位符命中，所以单独计，并在 MASK 事件里
     以 `vision_masked` 暴露——否则用户在统计里看到 hits=0，会以为这张图没被处理。
 
     `covered`：这张图是**整图遮盖**（定位不全但已确认敏感），不是精确打码；
-    `ms`：这张图的耗时。两者都进 MASK 事件，否则下次「图片请求为什么 503」
+    `degraded_tiles`：这张图有几个条带**没扫成**、只做了条带遮盖（2026-12-15 新增）；
+    `placeholder`：这张图被换成了"已省略"说明图（彻底失败）；
+    `ms`：这张图的耗时。几项都进 MASK 事件，否则下次「图片请求为什么 503」
     只能靠 `mask_ms` 总量倒推（2026-11-05 排查就卡在这一步）。
     """
     s = _session_get(sid)
@@ -9877,20 +9906,26 @@ def _note_vision_mask(sid, hits=1, verified=0, line_fallback=0, covered=False, m
         s["vision_lines_masked"] = int(s.get("vision_lines_masked") or 0) + max(0, int(line_fallback or 0))
         if covered:
             s["vision_covered"] = int(s.get("vision_covered") or 0) + 1
+        if degraded_tiles:
+            s["vision_degraded_tiles"] = int(s.get("vision_degraded_tiles") or 0) + int(degraded_tiles)
+        if placeholder:
+            s["vision_placeholder"] = int(s.get("vision_placeholder") or 0) + 1
         if ms and ms > 0:
             s["vision_ms"] = float(s.get("vision_ms") or 0.0) + float(ms)
 
 
 def _take_vision_masks(sid):
-    """取走本轮图片打码计数，返回 `(masked, verified, lines, covered, ms)`。"""
+    """取走本轮图片打码计数，返回 `(masked, verified, lines, covered, ms, tiles, placeholder)`。"""
     s = _session_get(sid) if sid else None
     if not isinstance(s, dict):
-        return 0, 0, 0, 0, 0.0
+        return 0, 0, 0, 0, 0.0, 0, 0
     return (int(s.pop("vision_masked", 0) or 0),
             int(s.pop("vision_verified", 0) or 0),
             int(s.pop("vision_lines_masked", 0) or 0),
             int(s.pop("vision_covered", 0) or 0),
-            round(float(s.pop("vision_ms", 0.0) or 0.0), 1))
+            round(float(s.pop("vision_ms", 0.0) or 0.0), 1),
+            int(s.pop("vision_degraded_tiles", 0) or 0),
+            int(s.pop("vision_placeholder", 0) or 0))
 
 
 def _note_definition_skip(sid):
@@ -11168,6 +11203,55 @@ def _norm_ner_req_budget(raw):
     return max(1.0, min(_NER_REQ_BUDGET_MAX_HARD_S, n))
 
 
+def _norm_ner_context_words(raw):
+    """自定义姓名字段标签词口径（引擎侧）：与 `panel._normalize_ner_context_words`
+    和 `zh_names.set_extra_context_words` 三方同阈值（≤12 字、汉字/字母、≤200 条）。
+
+    为什么在引擎侧再归一化一次：config.json 可以被手改，热重载直接吃磁盘内容；
+    只信面板写过一遍等于假设"配置永远从 UI 来"，而 CLAUDE 明文允许手改。
+    """
+    if isinstance(raw, str):
+        raw = re.split(r"[,，;；\s]+", raw)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for item in raw:
+        w = str(item or "").strip()
+        if not w or len(w) > 12:
+            continue
+        if not all(("\u4e00" <= ch <= "\u9fff") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+                   for ch in w):
+            continue
+        if w not in out:
+            out.append(w)
+        if len(out) >= 200:
+            break
+    return out
+
+
+def _norm_vision_cover_mode(raw, legacy_whole=False):
+    """图片降级方式口径（引擎侧）：tile / whole / placeholder / block。
+
+    与面板 `panel._normalize_vision_cover_mode` 同口径（跨进程不能共享函数，
+    由 `tests/test_vision_degrade.py` 的常量一致性用例钉住）。
+    """
+    v = str(raw or "").strip().lower()
+    if v in ("tile", "whole", "placeholder", "block"):
+        return v
+    return "whole" if legacy_whole else "tile"
+
+
+def _norm_vision_tile_timeout(raw):
+    """单片硬超时（秒）口径：非法/超范围回落 15s，与面板同口径。"""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 15.0
+    if v != v or v <= 0:
+        return 15.0
+    return max(3.0, min(60.0, round(v, 1)))
+
+
 def set_ner_req_budget(seconds):
     """更新单请求 NER 预算上限（秒），返回实际生效值。
 
@@ -12063,6 +12147,9 @@ _NER_METRIC_MAP = {
     "budget_wait_ms": "ner_budget_wait_ms", "sem_wait_ms": "ner_sem_wait_ms",
     "calls": "ner_calls", "cache_hit": "ner_cache_hits", "cache_miss": "ner_cache_misses",
     "windows": "ner_windows", "global_throttled": "ner_global_throttled",
+    # 批推理回退次数（2026-12-15）：非零说明这一次批推理失败、逐窗重跑了。
+    # 它不影响结果正确性，但会让耗时回到老口径——用户问"这轮为什么慢"时要有数据。
+    "batch_fallback": "ner_batch_fallback",
 }
 _NER_EVENT_METRICS = frozenset(_NER_METRIC_MAP.values())
 
@@ -12878,7 +12965,13 @@ async def _request_impl(flow: http.HTTPFlow):
                 _new, _suppressed = _egress_flagged_dedup(host, _leaked_items) \
                     if not _blocking else (True, 0)
                 if _new:
-                    _emit("BLOCK", host=host, method=method,
+                    # 事件类型必须与处置形态一致（2026-12-14 用户反馈「告警太多」）：
+                    # flagged = 复检看到残留、按「用户第一准则」照常放行，它**不是阻断**，
+                    # 却一直记成 BLOCK —— 列表里整片红色「阻断」、`alerts` 也把它算进去，
+                    # 用户以为请求都被拦了。真拦才用 BLOCK，只记录用 EGRESS_NOTE
+                    # （同 `decision` 字段的口径，见上面 2026-10-26 的注释）。
+                    _emit("BLOCK" if _blocking else "EGRESS_NOTE",
+                          host=host, method=method,
                           path=path.split("?")[0], sid=sid,
                           reason="egress_verify", block_source="egress",
                           bytes=len(_egress_body),
@@ -13062,8 +13155,8 @@ async def _request_impl(flow: http.HTTPFlow):
         pass
     _s_signed = _take_signed_skips(sid)
     _media_skipped = _take_media_skips(sid)
-    _vision_masked, _vision_verified, _vision_lines, _vision_covered, _vision_ms = \
-        _take_vision_masks(sid)
+    _vision_masked, _vision_verified, _vision_lines, _vision_covered, _vision_ms, \
+        _vision_tiles_deg, _vision_placeholder = _take_vision_masks(sid)
     # @guard G503 图片张数/遮盖数/耗时写回会话：详情弹窗回源的是 RESTORE
     # （见前端 `_detailSeq`），只挂 MASK 等于弹窗里永远看不到这张图发生了什么。
     _vsess = _session_get(sid)
@@ -13073,6 +13166,10 @@ async def _request_impl(flow: http.HTTPFlow):
             _vsess["vision_covered"] = _vision_covered
         if _vision_ms:
             _vsess["vision_ms"] = _vision_ms
+        if _vision_tiles_deg:
+            _vsess["vision_degraded_tiles"] = _vision_tiles_deg
+        if _vision_placeholder:
+            _vsess["vision_placeholder"] = _vision_placeholder
     # 严格模式闸门（§B3）必须在**请求出网前**生效：此时脱敏已完成（命中/占位符已定），
     # 只差回写与放行。判据用 inspection 的类别表：exempt（签名块按契约不扫）与 info
     # （取消/直通）不阻断，只有「检测没跑完」类降级才阻断。
@@ -13174,6 +13271,11 @@ async def _request_impl(flow: http.HTTPFlow):
         # 其中整图遮盖的张数 + 图片总耗时：前者区分“精确打码”与“涂成灰块”，
         # 后者是「请求为什么慢/为什么 503」的唯一直接证据（旧版只能拿 mask_ms 倒推）。
         **({"vision_covered": _vision_covered} if _vision_covered else {}),
+        # 按片降级：有几条带**没扫成**、只做了条带遮盖（tile 模式）。这个数字非零
+        # 说明"这张图有内容没经过 OCR"，必须让用户看得见，不能只体现在图变灰上。
+        **({"vision_degraded_tiles": _vision_tiles_deg} if _vision_tiles_deg else {}),
+        # 彻底失败被换成"图片已省略"说明图的张数。
+        **({"vision_placeholder": _vision_placeholder} if _vision_placeholder else {}),
         **({"vision_ms": _vision_ms} if _vision_ms else {}),
         # 统一检测口径（§B1）：处置结论 + 完整度 + 原因码，与扩展桥接同源。
         **inspection.report_for_mask(changed=bool(hit_count), ner_skips=ner_skips,
@@ -15191,6 +15293,22 @@ def _egress_preview_list():
         return []
 
 
+def _clip_restore_dialog_req(text, limit=600):
+    """RESTORE 事件里的请求对话副本截断（体积治理，见调用点注释）。
+
+    只截 `dialog_req` 这一个**重复**字段：完整内容在配对的 MASK 事件里，
+    详情弹窗按 seq 回源时能取到。截断处带明确标记，避免用户以为原文就这么短。
+    永不抛异常（热路径）。
+    """
+    try:
+        s = str(text or "")
+    except Exception:
+        return ""
+    if len(s) <= limit:
+        return s
+    return s[:limit] + "…（完整内容见配对的请求事件）"
+
+
 def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, streamed_text=None, stream_actual="whole", stream_usage=None, prepare_only=False):
     """记录 RESTORE 事件（流式与非流式共用）。
 
@@ -15423,8 +15541,14 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
         upstream=s.get("upstream_name") or "",
         dialog=resp_dialog,
         # 用户消息（MASK 阶段存入会话）：回复日志弹窗同时展示用户发送的内容。
-        # MASK 阶段已过形态清洗，这里再过一遍本会话原文精确串（纵深防御，代价一次替换）
-        dialog_req=_redact_session_credentials(s.get("req_dialog") or "", s),
+        # MASK 阶段已过形态清洗，这里再过一遍本会话原文精确串（纵深防御，代价一次替换）。
+        #
+        # ⚠️ 长度上限（2026-12-14 体积治理）：`dialog_req` 是 MASK 事件 `dialog` 的
+        # **重复副本**，占 RESTORE payload 28%（真机均值 3057B/条，仅次于 items）。
+        # 详情弹窗按 seq 回源时可以合并兄弟事件，所以这里只留开头一段做上下文提示，
+        # 完整内容仍在同 sid 的 MASK 事件里 —— 不丢证据，只去掉重复的那一份。
+        dialog_req=_clip_restore_dialog_req(
+            _redact_session_credentials(s.get("req_dialog") or "", s)),
         resp_preview=resp_preview,
         usage=usage or None,
         stream_mode=s.get("stream_mode") or "non_stream",
@@ -15449,6 +15573,10 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
            if s.get("vision_masked") else {}),
         **({"vision_covered": int(s.get("vision_covered") or 0)}
            if s.get("vision_covered") else {}),
+        **({"vision_degraded_tiles": int(s.get("vision_degraded_tiles") or 0)}
+           if s.get("vision_degraded_tiles") else {}),
+        **({"vision_placeholder": int(s.get("vision_placeholder") or 0)}
+           if s.get("vision_placeholder") else {}),
         **({"vision_ms": round(float(s.get("vision_ms") or 0), 1)}
            if s.get("vision_ms") else {}),
         **source,
@@ -15913,11 +16041,34 @@ def _read_settings():
         # 是否允许非环回 OCR 端点（默认关；发给 OCR 的是未脱敏原图）
         "ocr_allow_remote": bool(cfg.get("ocr_allow_remote", False)),
         "ocr_engine": str(cfg.get("ocr_engine") or "auto").strip().lower(),
+        # 图片降级方式（2026-12-15）：tile / whole / placeholder / block。
+        # 老配置只有 `vision_cover_on_scan_fail`：true 时映射 whole，升级不改行为。
+        "vision_cover_mode": _norm_vision_cover_mode(
+            cfg.get("vision_cover_mode"),
+            legacy_whole=bool(cfg.get("vision_cover_on_scan_fail", False))),
+        # 单片硬超时（秒）。0/缺失 → visual_redactor 用 ocr_engine 内置 15s。
+        "vision_tile_timeout_s": _norm_vision_tile_timeout(
+            cfg.get("vision_tile_timeout_s")),
+        "vision_cover_on_scan_fail": bool(cfg.get("vision_cover_on_scan_fail", False)),
         # 单请求语义识别预算上限（秒）。默认 10s（见 `_NER_REQ_BUDGET_MAX_DEFAULT_S`
         # 的注释）；环境变量 MASKIT_NER_REQ_BUDGET_S 存在时硬覆盖，配置不生效。
         # 必须在这里读取、在 `_maybe_reload` 里发布：只写成模块常量的话，面板改了
         # 要等进程重启才生效，而“改完没反应”在用户侧就是一个 bug。
         "ner_req_budget_s": _norm_ner_req_budget(cfg.get("ner_req_budget_s")),
+        # 严格模式（UI「语义检测必须完整」）：本轮出现 degraded 类原因就 503 阻断。
+        #
+        # 这个键**必须**由本函数交出去：`_maybe_reload` 只认这里返回的字典，
+        # `configure()` 是 `transparent.py` 里唯一的读者（`s.get("ner_require_complete")`）。
+        # 2026-12-14 真机复盘：面板上开关是开的、config.json 里也是 true，但本函数
+        # 漏返回该键 → `NER_REQUIRE_COMPLETE` 恒为 False，事件库里 336 条带
+        # `budget_exhausted` / `deadline` 的降级请求一条都没被拦（0 条
+        # `semantic_incomplete`）。与 `sensitive_word_whole` / `log_mode` 是同一类断链：
+        # 「开关写了，没人读」——单测只测模块默认值时永远发现不了。
+        "ner_require_complete": bool(cfg.get("ner_require_complete", False)),
+        # 自定义姓名字段标签词（U5）：交给 `zh_names` 的模块级词表。
+        # 在这里**读取并归一化**（而不是每个叶子现算）：热重载一次即可，
+        # 与 `ner_req_budget_s` 同一时机，改完立刻生效。
+        "ner_context_words": _norm_ner_context_words(cfg.get("ner_context_words")),
         # 命令拦截（W2-3）：解析 + 编译在 _read_settings 里做（热重载时一次），
         # 而不是每个 chunk 都编译。非法条目在此丢弃并记日志。
         "command_block": _parse_command_block(cfg.get("command_block")),
@@ -16063,6 +16214,8 @@ def _maybe_reload(force=False):
             visual_redactor.configure(ocr_endpoint=s.get("ocr_endpoint"),
                                       allow_remote=s.get("ocr_allow_remote", False),
                                       engine=s.get("ocr_engine"),
+                                      cover_mode=s.get("vision_cover_mode", "tile"),
+                                      tile_timeout_s=s.get("vision_tile_timeout_s"),
                                       cover_on_scan_fail=s.get("vision_cover_on_scan_fail",
                                                                False))
         except Exception:
@@ -16071,6 +16224,13 @@ def _maybe_reload(force=False):
     NER_REQUIRE_COMPLETE = bool(s.get("ner_require_complete", False))
     # P0-a：预算上限随配置热重载（内部已处理优先级与环境变量硬覆盖）
     set_ner_req_budget(s.get("ner_req_budget_s"))
+    # U5：自定义姓名字段标签词发布到 `zh_names`（纯内存元组，无 IO，可随热重载调）。
+    # 失败不影响主链路：词表只是"多一条强证据"，坏了最多回到内置表。
+    try:
+        import zh_names as _zn
+        _zn.set_extra_context_words(s.get("ner_context_words") or ())
+    except Exception:
+        pass
     UPSTREAMS = s["upstreams"]
     EGRESS_PROXY = s.get("egress_proxy")
     SUBSCRIPTION_PROXY = s.get("subscription_proxy") or normalize_subscription_proxy_config(None)

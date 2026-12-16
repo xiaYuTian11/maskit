@@ -320,6 +320,33 @@ export default function NerPage() {
             <p className="text-2xs leading-snug text-warning-ink">{t('settings.sw.nerRequireCompleteLongSession')}</p>
           )}
 
+          {/* 自定义姓名字段标签词。原先在设置页的语义识别区块里；该区块整体搬到本页后
+              （远端 0.23.5），这个输入框必须跟着搬，否则配置项没有入口。 */}
+          {enabled && (
+            <div className="pt-1">
+              <Label className="flex items-center gap-1 text-xs">
+                {t('settings.sw.nerContextWords')}
+                <Hint text={t('settings.sw.nerContextWordsTooltip')} />
+              </Label>
+              <Input
+                className="mt-1 h-8 text-xs"
+                key={`nerctx-${JSON.stringify(cfg?.ner_context_words ?? [])}`}
+                defaultValue={(cfg?.ner_context_words ?? []).join('，')}
+                disabled={!!busyKey}
+                onBlur={(e) => {
+                  const words = e.target.value
+                    .split(/[,，;；\s]+/)
+                    .map((w) => w.trim())
+                    .filter((w) => w.length > 0 && w.length <= 12)
+                  const current = cfg?.ner_context_words ?? []
+                  if (JSON.stringify(words) !== JSON.stringify(current)) {
+                    void save({ ner_context_words: words }, 'ner-context-words', t('settings.toast.nerContextUpdated'))
+                  }
+                }}
+              />
+            </div>
+          )}
+
           {ner?.governor?.budget_ms_per_s != null && (
             <p className="text-2xs leading-snug text-muted-foreground">
               {tf('settings.sw.nerGovernorLine', {

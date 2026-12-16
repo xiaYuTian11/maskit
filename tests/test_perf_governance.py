@@ -79,7 +79,8 @@ class BucketSettlementTests(unittest.TestCase):
     def test_refund_is_capped_at_capacity(self):
         ner._BUCKET["tokens"] = 100.0
         ner._bucket_settle(10 ** 9, 0.0)
-        self.assertEqual(ner._BUCKET["tokens"], float(ner._NER_BUDGET_MS_PER_S))
+        # 容量是**突发额度**（`_NER_BUCKET_CAP_MS`），不是每秒速率（2026-12-15 解耦）
+        self.assertEqual(ner._BUCKET["tokens"], float(ner._NER_BUCKET_CAP_MS))
 
     def test_under_estimate_is_charged_back(self):
         """旧口径只退不追：超支永远不记账，预算就不是 CPU 上限。"""

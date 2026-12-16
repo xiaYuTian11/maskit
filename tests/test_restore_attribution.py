@@ -454,7 +454,10 @@ class ScanWarnDedupTests(unittest.TestCase):
         tr._scan_warn_dedup("h", self.ITEMS)
         for _ in range(5):
             tr._scan_warn_dedup("h", self.ITEMS)
-        key = ("h", tuple(sorted([("SECRET", "abc123", 6)])))
+        # 指纹形状由 `_scan_warn_item_fp` 决定（2026-12-14 起短凭据按形状归并），
+        # 用例只关心「窗口过后要把累计被抑制数带出来」，所以直接取实际键，
+        # 不再手写一份可能与实现漂移的元组。
+        key = next(iter(tr._SCAN_WARN_SEEN))
         _, sup = tr._SCAN_WARN_SEEN[key]
         tr._SCAN_WARN_SEEN[key] = (0.0, sup)
         ok, suppressed = tr._scan_warn_dedup("h", self.ITEMS)

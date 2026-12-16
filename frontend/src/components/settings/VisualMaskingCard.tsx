@@ -18,6 +18,13 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Hint } from '@/components/common/Hint'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { useI18n } from '@/lib/i18n'
 import { toast } from '@/lib/toast'
 import { useVisibility } from '@/lib/useVisibility'
@@ -38,6 +45,8 @@ import type { ShieldConfig } from '@/types/api'
 interface VisualMaskingCardProps {
   cfg?: ShieldConfig
   toggle: (key: keyof ShieldConfig, v: boolean) => void
+  /** 保存非布尔字段（如 `vision_cover_mode`）：走与 toggle 同一条保存链路。 */
+  onPatch: (v: Partial<ShieldConfig>) => void
   saving: boolean
 }
 
@@ -49,7 +58,7 @@ function ocrReasonOf(e: unknown): string {
   return KNOWN_OCR_REASONS.has(code) ? code : ''
 }
 
-export function VisualMaskingCard({ cfg, toggle, saving }: VisualMaskingCardProps) {
+export function VisualMaskingCard({ cfg, toggle, onPatch, saving }: VisualMaskingCardProps) {
   const { t, tf } = useI18n()
   const { hidden } = useVisibility()
   const [ocrBusy, setOcrBusy] = useState(false)
@@ -237,6 +246,35 @@ export function VisualMaskingCard({ cfg, toggle, saving }: VisualMaskingCardProp
           </div>
           )}
         </div>
+
+        {/* 扫描失败怎么降级（2026-12-15）：默认 tile 只涂坏的条带，
+            把"一张图拖死整条请求"的代价压到最小。 */}
+        {cfg?.multimodal_vision && (
+          <div className="space-y-2 rounded-lg border bg-muted/20 p-2.5">
+            <div className="flex items-center gap-1.5 text-[13px]">
+              <span className="font-medium">{t('settings.visual.coverMode')}</span>
+              <Hint text={t('settings.visual.coverModeDesc')} />
+            </div>
+            <Select
+              value={cfg?.vision_cover_mode || 'tile'}
+              disabled={saving}
+              onValueChange={(v) => onPatch({ vision_cover_mode: v as ShieldConfig['vision_cover_mode'] })}
+            >
+              <SelectTrigger className="h-8 w-full text-xs" aria-label={t('settings.visual.coverMode')}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="tile">{t('settings.visual.coverMode_tile')}</SelectItem>
+                <SelectItem value="whole">{t('settings.visual.coverMode_whole')}</SelectItem>
+                <SelectItem value="placeholder">{t('settings.visual.coverMode_placeholder')}</SelectItem>
+                <SelectItem value="block">{t('settings.visual.coverMode_block')}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-2xs leading-snug text-muted-foreground">
+              {t(`settings.visual.coverModeHint_${cfg?.vision_cover_mode || 'tile'}`)}
+            </p>
+          </div>
+        )}
       </CardContent>
     </Card>
   )

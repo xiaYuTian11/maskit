@@ -40,6 +40,10 @@ export const EVENT_TYPE_META: Record<EventType, EventTypeMeta> = {
   BLOCK: { icon: Ban, color: 'text-destructive', labelKey: 'evt.block', label: '阻断', alert: true },
   ERR: { icon: TriangleAlert, color: 'text-destructive', labelKey: 'evt.err', label: '错误', alert: true },
   SCAN_WARN: { icon: ScanSearch, color: 'text-warning-ink', labelKey: 'evt.scanWarn', label: '扫描告警', alert: true },
+  // 出口复检「仅记录」：请求照常上行，所以**不是红色、也不进告警**。
+  // 与 BLOCK 分开是 2026-12-14 用户反馈的直接结果：flagged 曾记成 BLOCK，
+  // 列表里整片红色「阻断」，用户以为请求都被拦了。
+  EGRESS_NOTE: { icon: ScanSearch, color: 'text-warning-ink', labelKey: 'evt.egressNote', label: '复检提示', alert: false },
   CANCEL: { icon: CircleSlash, color: 'text-muted-foreground', labelKey: 'evt.cancel', label: '取消', alert: false },
   DNS_ERROR: { icon: Globe, color: 'text-warning-ink', labelKey: 'evt.dns', label: 'DNS 错误', alert: false },
 }

@@ -35,6 +35,7 @@
 所以本模块必须能"没装也不炸"：`available()` 返回不可用原因，上层据此把开关降级。
 """
 
+import concurrent.futures
 import io
 import os
 import threading
@@ -56,6 +57,9 @@ LOW_TEXT_CHARS = 4                 # 0° 结果少于这么多字符 → 认为�
 TILE_HEIGHT = 1600
 TILE_OVERLAP = 120
 MAX_TILES = 16
+# 单片硬超时（partial 模式）：一片最多等这么久，超了就只把这一片记成失败。
+# 实测单片上限 10.1s（密集图），15s 留足余量；不设这道闸，一片卡住会吃掉整图预算。
+TILE_TIMEOUT_S = 15.0
 # det 召回空洞（2026-11-01 实测）：rapidocr 默认对**宽高比 > 8** 的图跳过检测、把整图
 # 当一行送识别——拿不到行框，后面的实体定位只能失败；而宽高比 7~10、文字贴近上下边
 # 的单行截图（如 1100x120 里一行 30px 字），det 直接返回空 → 误判「干净」原图上行。
@@ -65,6 +69,34 @@ MAX_TILES = 16
 DET_PAD_MIN = 32
 DET_PAD_MAX = 96
 QUEUE_WAIT_S = 10.0                # 等 worker 的上限；等不到 = 忙（提高到 10s，支持高并发排队）
+
+# ---- 推理线程与尺寸策略（2026-12-15 实测，图片链路"很卡"的两个真因）----
+# ① **ORT 线程数**：`rapidocr_onnxruntime` 的 `OrtInferSession` 虽然把
+#    `intra_op_num_threads` 写进了 config，但建 `InferenceSession` 时**从不使用**
+#    （见 `rapidocr_onnxruntime/utils.py` 的 `OrtInferSession.__init__`），
+#    于是一律按物理核数开线程。本机（16 线程）实测：
+#      rec 53.2 ms/行（16 线程） vs 8.7 ms/行（4 线程）
+#      det 261 ms（16 线程）     vs 67 ms（4 线程）
+#    小 batch 的卷积 + LSTM 被线程同步开销吃掉了 —— 这是"发一张图就要十几秒"的主因。
+# ② **det 尺寸策略**：上游 config 是 `limit_type: min, limit_side_len: 736`，
+#    意思是"短边不足 736 就放大到 736"。对**小图**（如 772×29 的复认裁图）会放大
+#    7.9 倍到 6620×736（4.9MP），一次 det 就要 0.3~1s；而对 1080 宽的长图又完全不缩，
+#    按 1.7MP 硬算。改成 `max + 1280`：1080×2400 实测 2250ms → 1215ms，
+#    且 30px/24px/14px 三档字号的检出块数**与旧策略逐项相同**（49/59/99），
+#    即"只省算力、不丢召回"。`max 736` 会把 14px 小字从 99 块打到 8 块（实测），
+#    绝不能用作默认。
+OCR_THREADS = max(2, min(4, (os.cpu_count() or 4) // 4))
+_OCR_THREADS_ENV = os.environ.get("MASKIT_OCR_THREADS", "").strip()
+if _OCR_THREADS_ENV:
+    try:
+        OCR_THREADS = max(1, min(8, int(_OCR_THREADS_ENV)))
+    except ValueError:
+        pass
+DET_LIMIT_SIDE = 1280
+DET_LIMIT_TYPE = "max"
+# rec 批大小：实测 batch=1 反而比 batch=6 快（12 行 381ms vs 586ms）——
+# 批内按最长行的宽高比 padding，长行会把整批撑宽，得不偿失。
+REC_BATCH_NUM = 1
 
 # 失败原因（与 panel/visual_redactor 的 BLOCK_* 同名字符串）
 REASON_RUNTIME_MISSING = "ocr_runtime_missing"
@@ -100,6 +132,10 @@ class DetectResult:
     orientation: int          # 实际采用的方向（0/90/180/270）
     ms: float
     downscaled: bool          # 是否走过降采样（便于定位"小字漏检"）
+    # partial 模式下未能扫描的条带（原图 y 区间，含重叠区）。非空 = 这些条带的像素
+    # **没有做过任何 OCR**，调用方必须整条涂掉，不能当成"干净"放行。
+    failed: tuple = ()
+    tiles: int = 1            # 本次实际切了几片（未切片的短图 = 1）
 
     @property
     def text(self):
@@ -109,18 +145,55 @@ class DetectResult:
     def low_conf(self):
         return tuple(b for b in self.blocks if b.score < MIN_SCORE)
 
+    @property
+    def degraded_tiles(self):
+        return len(self.failed or ())
+
 
 # ---- 后端单例与串行化 ----
 _ENGINE = None
 _ENGINE_LOCK = threading.Lock()
-# 并发度：按核数自适应、上限 4。
-# 实测（12 核）：4 个并发调用的**总墙钟 2709ms**，而单次调用就要 ~2700ms ——
-# 也就是说 4 张图在"一张的工夫"里跑完了，吞吐 ≈ 4×（早前把这条读成"并发不加速"
-# 是误读，据此写的 WORKERS=1 会让 20 并发请求排成 2s×N，直接撞 ocr_busy）。
-# 上限 4 而不是吃满核数：每个并发调用都持有一张解码后的图（内存 ∝ 并发），
-# 且面板/代理链路与它同进程，不能让 OCR 把核占完。
-WORKERS = max(1, min(4, (os.cpu_count() or 2) // 2))
+# 并发度：按核数自适应、上限 2。
+# 早前是 `min(4, cpu//2)`，前提是"每次推理只占 1 核"。2026-12-15 实测推翻了这个前提：
+# 上游根本不应用 `intra_op_num_threads`，一次调用会开满 16 线程 —— 4 路并发 = 64 线程
+# 在 16 个逻辑核上互相抢，单张图反而更慢，而且 `_MASK_POOL` 的 4 个 worker 会被
+# 图片全占住，文字请求排队（用户体感就是"一发图就卡"）。
+# 现在：每次推理 4 线程（见 `OCR_THREADS`）+ 全局最多 2 路并发 = 8 线程，
+# 给代理/面板/NER 留出余量。吞吐靠"单次更快"拿，而不是靠更多并发互相踩。
+WORKERS = max(1, min(2, (os.cpu_count() or 2) // 8))
+_CONCURRENCY_ENV = os.environ.get("MASKIT_OCR_CONCURRENCY", "").strip()
+if _CONCURRENCY_ENV:
+    try:
+        WORKERS = max(1, min(4, int(_CONCURRENCY_ENV)))
+    except ValueError:
+        pass
 _SEM = threading.Semaphore(WORKERS)
+
+# rec 分块并行（见 `_rec_chunks`）：池宽 2 就够 —— 每块内部本身还有 4 个 ORT 线程，
+# 2×4 = 8 线程，和"2 路图片并发"（WORKERS=2）是同一个预算上限，不会叠加爆掉。
+# 行数少于 8 不拆：调度开销（~1ms）+ 线程唤醒比省的还多。
+_REC_POOL_WORKERS = 2 if (os.cpu_count() or 2) >= 8 else 1
+_REC_PARALLEL_MIN_LINES = 8
+_REC_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, _REC_POOL_WORKERS), thread_name_prefix="maskit-ocr-rec")
+
+# 长图**片间**并行（见 `detect` 的多片分支）。2026-12-15 实测**默认关**：
+# 16 线程机上 9600px 长图 7 片，串行 + rec 分块 6.6s，片间并行（2 片同时）反而 8.3s、
+# 4800px 3.7s → 5.0s。原因是片间并行把请求拆到同一批 ORT session 的多个 Run 上，
+# 每个 Run 都占 4 个 intra 线程并争同一份线程池；而且片内 rec 分块被迫关掉
+# （嵌套并行挤 2 个 worker 更慢），等于用"已验证的 2× rec 并行"换"未验证的 det 并行"。
+# 保留代码 + 环境变量是为了换机器（更多核/更少核）时能一键复测，不是默认路径。
+_TILE_POOL_WORKERS = 1
+_TILE_ENV = os.environ.get("MASKIT_OCR_TILE_WORKERS", "").strip()
+if _TILE_ENV:
+    try:
+        _TILE_POOL_WORKERS = max(1, min(4, int(_TILE_ENV)))
+    except ValueError:
+        pass
+_TILE_PARALLEL_MIN = 3
+_TILE_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, _TILE_POOL_WORKERS), thread_name_prefix="maskit-ocr-tile")
+_NESTED = threading.local()
 _WARMED = [False]
 # 最近一次后端加载失败的真实异常（诊断用）：此前 `except Exception: return
 # REASON_RUNTIME_MISSING` 把它吞掉，冻结引擎上组件 import 失败只能看到
@@ -128,6 +201,69 @@ _WARMED = [False]
 # （2026-11-01 实测：官方引擎自检失败，真实异常无任何整条链路可见）。
 # 只取类型名与消息前 200 字，不携带路径之外的敏感信息。
 _LOAD_ERROR = ""
+
+
+def _apply_ort_threads(intra):
+    """让 rapidocr 的 `OrtInferSession` **真正**用上指定线程数（上游 bug 的补丁）。
+
+    上游 `OrtInferSession.__init__` 自己建 `SessionOptions`，只设了
+    log/arena/graph 优化，**从不读** config 里的 `intra_op_num_threads` —— 传参等于没传，
+    ORT 一律按物理核数开线程（本机 16）。小 batch 推理时线程同步开销远大于计算收益，
+    实测 rec 慢 6 倍（53.2 vs 8.7 ms/行）。
+
+    做法：先跑原 `__init__`（保留 `meta_dict` / `_verify_model` 等全部属性），
+    再用同一模型文件、我们的 `SessionOptions` **重建一次 session** 覆盖回去。
+    比整段复制上游 `__init__` 稳：上游加字段/改路径逻辑都不会让这里失效；
+    失败就保留原 session（功能不受影响，只是慢）。
+    """
+    try:
+        import onnxruntime as ort
+        from rapidocr_onnxruntime import utils as ru
+    except Exception:
+        return False
+    cls = getattr(ru, "OrtInferSession", None)
+    if cls is None or getattr(cls, "_maskit_thread_patch", False):
+        return True
+    orig_init = cls.__init__
+
+    def __init__(self, config, *args, **kwargs):
+        orig_init(self, config, *args, **kwargs)
+        try:
+            so = ort.SessionOptions()
+            so.log_severity_level = 4
+            so.enable_cpu_mem_arena = False
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            so.intra_op_num_threads = int(intra)
+            so.inter_op_num_threads = 1
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            self.session = ort.InferenceSession(
+                config["model_path"], sess_options=so,
+                providers=[("CPUExecutionProvider",
+                            {"arena_extend_strategy": "kSameAsRequested"})])
+        except Exception:
+            pass   # 保留原 session：宁可慢，不要因为补丁把 OCR 整个弄坏
+
+    cls.__init__ = __init__
+    cls._maskit_thread_patch = True
+    return True
+
+
+def _apply_det_policy(engine):
+    """把 det 的尺寸策略改成 `max + 1280`（理由见 DET_LIMIT_SIDE 注释）。
+
+    改的是 `TextDetector.preprocess_op` 里的 `DetResizeForTest` 实例，不动上游文件。
+    """
+    try:
+        ops = getattr(getattr(engine, "text_detector", None), "preprocess_op", None)
+        for op in (ops or []):
+            if hasattr(op, "limit_side_len") and hasattr(op, "limit_type"):
+                op.limit_side_len = DET_LIMIT_SIDE
+                op.limit_type = DET_LIMIT_TYPE
+        if getattr(engine, "text_recognizer", None) is not None:
+            engine.text_recognizer.rec_batch_num = REC_BATCH_NUM
+        return True
+    except Exception:
+        return False
 
 
 def _load_backend():
@@ -152,10 +288,12 @@ def _load_backend():
             _LOAD_ERROR = "%s: %s" % (type(e).__name__, str(e)[:200])
             return None, REASON_RUNTIME_MISSING
         try:
-            # intra_op=1：实测与默认线程数的单次耗时相同（787 vs 799ms），
-            # 但 CPU 占用低得多 —— 面板与代理链路是同一个进程，别让它抢核。
+            # 线程数必须在**建 session 之前**写进 SessionOptions：上游传参无效，
+            # 所以这里先打补丁，再构造（见 `_apply_ort_threads`）。
             # width_height_ratio=-1：关掉「宽图跳过检测」，理由见 DET_PAD_MIN。
-            _ENGINE = RapidOCR(intra_op_num_threads=1, width_height_ratio=-1)
+            _apply_ort_threads(OCR_THREADS)
+            _ENGINE = RapidOCR(intra_op_num_threads=OCR_THREADS, width_height_ratio=-1)
+            _apply_det_policy(_ENGINE)
         except Exception as e:
             _LOAD_ERROR = "init: %s: %s" % (type(e).__name__, str(e)[:200])
             return None, REASON_RUNTIME_MISSING
@@ -227,10 +365,20 @@ def _decode(image_bytes, *, max_pixels=None):
     return img
 
 
-def _to_rgb_bytes(img):
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "PNG")
-    return buf.getvalue()
+def _to_rgb_array(img):
+    """PIL → RGB ndarray（**必须 RGB**：rapidocr 的 `LoadImage` 对 ndarray 不做通道转换）。
+
+    为什么不再编码成 PNG：每片都要 `PIL → PNG 编码 → cv2 解码 → ndarray` 走一圈，
+    1080×1600 的片约 40~80ms，7 片长图白扔半秒；而且多一份 PNG 字节常驻内存。
+    直接给 ndarray 把这圈全省了（`np.ascontiguousarray` 是因为切片视图非连续，
+    cv2.cvtColor 对非连续入参不保证行为）。
+
+    ⚠️ 通道顺序踩过一次：`LoadImage` 收 `bytes` 时走 `np.array(Image.open(...))` 得到
+    **RGB**，收 `ndarray` 时原样返回（不 swap）。所以这里必须是 RGB；若按 BGR 传，
+    黑底白字的截图看不出差别，彩色文字/背景（红字、蓝色链接）会被当成换色后的图去检测。
+    """
+    import numpy as np
+    return np.ascontiguousarray(np.asarray(img.convert("RGB")))
 
 
 def _det_pad(img):
@@ -246,7 +394,7 @@ def _run_padded(engine, img, deadline):
     padded = ImageOps.expand(img.convert("RGB"), pad, (255, 255, 255))
     w, h = img.size
     out = []
-    for (x1, y1, x2, y2), text, score in _run_engine(engine, _to_rgb_bytes(padded), deadline):
+    for (x1, y1, x2, y2), text, score in _run_engine(engine, _to_rgb_array(padded), deadline):
         box = (min(max(0.0, x1 - pad), w), min(max(0.0, y1 - pad), h),
                min(max(0.0, x2 - pad), w), min(max(0.0, y2 - pad), h))
         if box[2] <= box[0] or box[3] <= box[1]:
@@ -286,8 +434,95 @@ def _map_back(boxes, angle, width, height):
     return out
 
 
-def _run_engine(engine, image_bytes, deadline):
-    """一次后端调用，返回 [(quad, text, score)]（原图坐标未处理）。"""
+def _rec_chunks(engine, crops, deadline=None):
+    """把行裁图分块并行识别，按原顺序返回 `[(text, score)]`。
+
+    为什么要并行：rec 是整条链路剩下的大头（1080×2400 的聊天截图 51 行，串行
+    1963ms）。单次 `text_recognizer` 只有 4 个 ORT 线程，吃不满 16 核；拆成 2 块
+    并行实测 936ms（2.1×）。块内顺序不变，结果按块序拼回，**不改变任何判定**。
+
+    只在行数 ≥ `_REC_PARALLEL_MIN_LINES` 时拆：行少时线程池调度开销抵不过收益，
+    而且短图本来就快，没必要为它抢核。
+    """
+    if not crops:
+        return []
+    workers = _REC_POOL_WORKERS
+    if getattr(_NESTED, "no_rec_parallel", False):
+        workers = 1      # 片已经并行了，片内不再拆块（见 `_run_tile_jobs`）
+    if workers <= 1 or len(crops) < _REC_PARALLEL_MIN_LINES:
+        try:
+            res, _el = engine.text_recognizer(crops)
+            return list(res or [])
+        except Exception as e:
+            raise OcrError(REASON_ENGINE_ERROR, type(e).__name__)
+    bounds = []
+    step = (len(crops) + workers - 1) // workers
+    for i in range(0, len(crops), step):
+        bounds.append((i, min(len(crops), i + step)))
+    futures = []
+    for a, b in bounds:
+        futures.append((a, b, _REC_POOL.submit(engine.text_recognizer, crops[a:b])))
+    out = [None] * len(crops)
+    for a, _b, fut in futures:
+        timeout = None
+        if deadline is not None:
+            timeout = max(0.01, deadline - time.monotonic())
+        try:
+            res, _el = fut.result(timeout=timeout)
+        except OcrError:
+            raise
+        except Exception as e:
+            # 分块失败退回串行整批：并行只是提速手段，不能因为线程池异常丢掉识别结果
+            try:
+                res, _el = engine.text_recognizer(crops)
+            except Exception as e2:
+                raise OcrError(REASON_ENGINE_ERROR, type(e2).__name__)
+            return list(res or [])
+        for k, item in enumerate(res or []):
+            if a + k < len(out):
+                out[a + k] = item
+    return [x if x is not None else ("", 0.0) for x in out]
+
+
+def _pipeline(engine, image, deadline=None):
+    """det → cls → rec 全流程（与 `RapidOCR.__call__` 同序），rec 分块并行。
+
+    为什么不直接 `engine(image)`：它内部的 rec 是**串行**的，且没有出参可以并行化。
+    这里按上游同一条流水线重排，行为等价（同样的 det 框、同样的 cls、同样的
+    `text_score` 过滤），只是把 rec 拆块并发。任何属性对不上就返回 None，
+    由调用方回退到 `engine(image)`（保功能，不硬依赖上游内部结构）。
+    """
+    try:
+        h, w = image.shape[:2]
+        use_limit_ratio = False
+        if getattr(engine, "width_height_ratio", -1) != -1:
+            use_limit_ratio = (w / float(h)) > engine.width_height_ratio
+        if (not getattr(engine, "use_text_det", True)
+                or h <= getattr(engine, "min_height", 30) or use_limit_ratio):
+            dt_boxes, crops = engine.get_boxes_img_without_det(image, h, w)
+        else:
+            dt_boxes, _el = engine.text_detector(image)
+            if dt_boxes is None or len(dt_boxes) < 1:
+                return []
+            dt_boxes = engine.sorted_boxes(dt_boxes)
+            crops = engine.get_crop_img_list(image, dt_boxes)
+        if getattr(engine, "use_angle_cls", False):
+            crops, _, _ = engine.text_cls(crops)
+        rec_res = _rec_chunks(engine, list(crops), deadline=deadline)
+        keep_boxes, keep_res = engine.filter_boxes_rec_by_score(dt_boxes, rec_res)
+        return [[dt.tolist(), rec[0], str(rec[1])]
+                for dt, rec in zip(keep_boxes, keep_res)]
+    except OcrError:
+        raise
+    except Exception:
+        return None
+
+
+def _run_engine(engine, image, deadline):
+    """一次后端调用，返回 [(quad, text, score)]（原图坐标未处理）。
+
+    `image` 是 RGB ndarray（见 `_to_rgb_array`）：不再走"PNG 编码 → cv2 解码"的往返。
+    """
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -301,7 +536,11 @@ def _run_engine(engine, image_bytes, deadline):
         if not _SEM.acquire(timeout=QUEUE_WAIT_S):
             raise OcrError(REASON_BUSY)
     try:
-        res, _elapse = engine(image_bytes)
+        res = _pipeline(engine, image, deadline=deadline)
+        if res is None:
+            res, _elapse = engine(image)
+    except OcrError:
+        raise
     except Exception as e:
         # 推理期异常不能以裸异常漏给上层：上层只认 OcrError，漏出去会丢原因码。
         raise OcrError(REASON_ENGINE_ERROR, type(e).__name__)
@@ -319,6 +558,39 @@ def _run_engine(engine, image_bytes, deadline):
         if not text:
             continue
         out.append(((min(xs), min(ys), max(xs), max(ys)), text, score))
+    return out
+
+
+def _run_tile_jobs(fn, jobs, *, partial):
+    """跑多片 OCR：能并行就并行，**结果顺序与 jobs 一致**。
+
+    `fn(y0, y1)` 自己把 `OcrError` 收进返回值，所以这里不会因为单片的异常丢掉别的片。
+    非 partial（PDF 页/老调用）保持串行：那条路径要求"任一片失败就整体上抛"，
+    并行只会让错误时序变得难复现。
+    """
+    if not jobs:
+        return []
+    workers = _TILE_POOL_WORKERS if (partial and len(jobs) >= _TILE_PARALLEL_MIN) else 1
+    if workers <= 1:
+        return [fn(y0, y1) for _idx, y0, y1 in jobs]
+
+    def _job(y0, y1):
+        # 片内不再拆 rec 块：4 个任务挤 2 个 worker 只会互相等
+        _NESTED.no_rec_parallel = True
+        try:
+            return fn(y0, y1)
+        finally:
+            _NESTED.no_rec_parallel = False
+
+    futures = [_TILE_POOL.submit(_job, y0, y1) for _idx, y0, y1 in jobs]
+    out = []
+    for fut in futures:
+        try:
+            out.append(fut.result())
+        except OcrError as e:
+            out.append((None, e, 1.0))
+        except Exception as e:                      # 线程池/上游抛裸异常：按引擎错误收口
+            out.append((None, OcrError(REASON_ENGINE_ERROR, type(e).__name__), 1.0))
     return out
 
 
@@ -359,12 +631,17 @@ def _dedupe(boxes):
 
 
 def detect(image_bytes, *, deadline=None, allow_rotation=True,
-           max_pixels=None, max_bytes=None, max_tiles=None):
+           max_pixels=None, max_bytes=None, max_tiles=None,
+           partial=False, tile_timeout_s=None):
     """核心入口：`DetectResult`。
 
     - `deadline`：`time.monotonic()` 的绝对时刻；超了立刻 `ocr_timeout`；
     - `allow_rotation`：是否允许方向兜底（PDF 页等已知正立的图可关掉省时间）。
     - `max_pixels`/`max_bytes`/`max_tiles`：可选离线宽口径覆盖，缺省沿用实时阈值。
+    - `partial`：**按片容错**。开启后单片失败只记进 `DetectResult.failed`（条带 y 区间）
+      并继续跑其余片，不再整体抛错；只有**全部片都失败**才上抛。默认 False 时
+      行为与旧实现逐字节一致（任一片失败即抛）。
+    - `tile_timeout_s`：partial 模式下单片硬超时（默认 `TILE_TIMEOUT_S`）。
     """
     if not image_bytes:
         raise OcrError(REASON_DECODE, "empty")
@@ -400,22 +677,77 @@ def detect(image_bytes, *, deadline=None, allow_rotation=True,
             work = img.resize((max(1, int(width * scale)), max(1, int(height * scale))),
                               _Image.LANCZOS)
             downscaled = True
+    failed = []
+    tiles = len(ranges)
     if len(ranges) > 1:
         merged = []
-        for y0, y1 in ranges:
+        first_err = None
+        jobs = []
+        for idx, (y0, y1) in enumerate(ranges):
+            now = time.monotonic()
+            if partial and deadline is not None and deadline - now <= 0:
+                failed.extend(ranges[idx:])
+                break
+            jobs.append((idx, y0, y1))
+
+        def _one_tile(y0, y1):
+            """跑一片。返回 (boxes, None) 或 (None, OcrError)。"""
+            now = time.monotonic()
+            tile_deadline = deadline
+            if partial:
+                cap = TILE_TIMEOUT_S if tile_timeout_s is None else float(tile_timeout_s)
+                lim = now + max(0.05, cap)
+                tile_deadline = lim if deadline is None else min(deadline, lim)
             tile = img.crop((0, y0, width, y1))
             tw, th = tile.size
             tscale = min(1.0, MAX_SIDE_PX / float(max(tw, th)))
             twork = tile if tscale >= 1.0 else tile.resize(
                 (max(1, int(tw * tscale)), max(1, int(th * tscale))))
-            part = _run_padded(engine, twork, deadline)
+            try:
+                return _run_padded(engine, twork, tile_deadline), None, tscale
+            except OcrError as e:
+                return None, e, tscale
+
+        # 片间并行：长图 7 片串行时每片 det+rec 相加就是总耗时（实测 9600px 6.6s）。
+        # 片之间**完全独立**（各自 crop、各自坐标偏移），并行不改变任何判定；
+        # 真正的并发上限由 `_SEM`（2）把着，这里只是把"等待"变成"同时算"。
+        if partial:
+            parts = _run_tile_jobs(_one_tile, jobs, partial=True)
+        else:
+            # 非 partial 必须"第一片失败就抛"：先把 7 片全跑完再抛，等于把
+            # PDF 页/老调用路径的失败延迟了整张图的耗时（`test_partial_off_keeps_legacy_fail_fast` 锁住）。
+            parts = []
+            for _idx, y0, y1 in jobs:
+                part, err, tscale = _one_tile(y0, y1)
+                if err is not None:
+                    raise err
+                parts.append((part, None, tscale))
+
+        for (idx, y0, y1), (part, err, tscale) in zip(jobs, parts):
+            if err is not None:
+                if not partial:
+                    raise err
+                # 这一片没扫成：记下条带，继续跑后面的片。像素不会被放行——
+                # 调用方拿到 failed 后会把整条涂掉。
+                first_err = first_err or err
+                failed.append((y0, y1))
+                continue
             for box, text, score in part:
                 if tscale < 1.0:
                     box = tuple(v / tscale for v in box)
                 merged.append(((box[0], box[1] + y0, box[2], box[3] + y0), text, score))
+        # `_tile_ranges` 受 MAX_TILES 限制，超长图的尾部不会进 ranges：那一段像素
+        # 从来没被扫过，必须算作失败条带（旧实现是静默丢弃，等于放过未扫描内容）。
+        if partial and ranges and ranges[-1][1] < height:
+            failed.append((ranges[-1][1], height))
+        # 全片皆失败 = 扫描本身失败（不是"部分未扫"）：上抛让调用方按策略降级，
+        # 而不是返回一个"看起来成功、实际什么都没扫"的结果。
+        if partial and failed and len(failed) >= len(ranges) and not merged:
+            raise first_err or OcrError(REASON_TIMEOUT)
         raw = _dedupe(merged)
-        # 切片都没读到字（超长图且整页无文字/侧向长图）→ 退回单次整体识别（带方向兜底）
-        if sum(len(t) for _b, t, _s in raw) < LOW_TEXT_CHARS:
+        # 切片都没读到字（超长图且整页无文字/侧向长图）→ 退回单次整体识别（带方向兜底）。
+        # 有失败片时不回退：整图重跑大概率同样超时，而失败条带已经注定要涂掉。
+        if not failed and sum(len(t) for _b, t, _s in raw) < LOW_TEXT_CHARS:
             work = img if width * height <= DOWNSAMPLE_ABOVE_PX else img.resize(
                 (max(1, int(width * (MAX_SIDE_PX / float(max(width, height))))),
                  max(1, int(height * (MAX_SIDE_PX / float(max(width, height)))))))
@@ -435,7 +767,7 @@ def detect(image_bytes, *, deadline=None, allow_rotation=True,
     # 小于 48px 的图（图标/logo）不试方向：4× 代价换来的是噪声，且真实场景里
     # 这类图不会有可打码的正文。
     small = min(width, height) < 48
-    if allow_rotation and not small and _score(raw)[0] < LOW_TEXT_CHARS:
+    if allow_rotation and not small and not failed and _score(raw)[0] < LOW_TEXT_CHARS:
         base = work
         for angle in ORIENTATIONS[1:]:
             rotated = base.rotate(angle, expand=True)
@@ -456,7 +788,8 @@ def detect(image_bytes, *, deadline=None, allow_rotation=True,
         for box, (_b, text, score) in zip(boxes, best)
     )
     return DetectResult(blocks=blocks, orientation=orientation,
-                        ms=(time.perf_counter() - t0) * 1000.0, downscaled=downscaled)
+                        ms=(time.perf_counter() - t0) * 1000.0, downscaled=downscaled,
+                        failed=tuple(failed), tiles=tiles)
 
 
 def recognize(image_bytes, *, deadline=None):
@@ -464,6 +797,60 @@ def recognize(image_bytes, *, deadline=None):
 
     实现上仍走完整 det+rec：小图的 det 只要 30~60ms，比另开一个"只 rec"通道简单可靠
     （1.2.3 的 `use_det=False` 实际不生效，实测仍会跑检测）。
+
+    ⚠️ 2026-12-15：这条路径**不再用于热路径的复认**（见 `recognize_line`）。它现在的
+    真实耗时是 325~1000ms/次——det 会把 772×29 的裁图按"短边补到 736"放大到 6620×736，
+    一张聊天截图里有 10 个实体就要多花 3~10s。保留本函数是为了兼容旧调用与
+    "rec 读不出东西"时的兜底。
     """
     res = detect(image_bytes, deadline=deadline, allow_rotation=False)
     return res.text
+
+
+def recognize_line(image_bytes, *, deadline=None):
+    """单行裁图的**只识别**通道（跳过 det），用于实体定位的自校验。
+
+    为什么能跳过 det：复认的输入是我们**已经按 det 行框裁好的一行**（`locator._crop_png`
+    还会把不足 64px 高的裁图贴到白底画布上），不需要再检一次"文字在哪"。跳过 det 后
+    实测 36.6ms/次（旧路径 detect 1027ms，28×）。
+
+    返回识别出的文本（已去空白由调用方处理）；识别不出返回空串，由调用方决定是否
+    退回完整 `recognize`。
+    """
+    if not image_bytes:
+        return ""
+    engine, why = _load_backend()
+    if engine is None:
+        raise OcrError(why or REASON_RUNTIME_MISSING, _LOAD_ERROR)
+    img = _decode(image_bytes)
+    arr = _to_rgb_array(img)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OcrError(REASON_TIMEOUT)
+        wait_timeout = max(0.01, remaining)
+    else:
+        wait_timeout = QUEUE_WAIT_S
+    if not _SEM.acquire(timeout=wait_timeout):
+        raise OcrError(REASON_BUSY)
+    try:
+        res, _elapse = engine.text_recognizer([arr])
+    except Exception as e:
+        raise OcrError(REASON_ENGINE_ERROR, type(e).__name__)
+    finally:
+        _SEM.release()
+    parts = []
+    for item in (res or []):
+        try:
+            text, score = item[0], float(item[1])
+        except (TypeError, IndexError, ValueError):
+            continue
+        text = str(text or "").strip()
+        # 这里**不过 `MIN_SCORE` 闸**：复认的判据是"框里读出来的字里有没有这个实体"，
+        # 不是"这一行识别得漂不漂亮"。实测紧贴文字的裁图也可能只有 0.47 分（裁得松、
+        # 上下留白多），按 0.5 一刀切会把有效结果丢掉，让调用方退回 1s 的 det 老路径。
+        # 低分文本只有在**恰好包含**实体串时才会让校验通过 —— 那恰恰说明字在那儿。
+        if text:
+            parts.append(text)
+    return "".join(parts)
+

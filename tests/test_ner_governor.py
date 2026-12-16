@@ -191,7 +191,26 @@ class GovernorTests(unittest.TestCase):
         self._fill_bucket(0)
         ner._bucket_refund(10_000_000)
         with ner._BUCKET_LOCK:
-            self.assertLessEqual(ner._BUCKET["tokens"], float(ner._NER_BUDGET_MS_PER_S))
+            self.assertLessEqual(ner._BUCKET["tokens"], float(ner._NER_BUCKET_CAP_MS))
+
+    def test_burst_capacity_is_larger_than_rate(self):
+        """容量（突发额度）必须大于回血速率 —— 否则一条长请求就能把桶打穿。
+
+        2026-12-15 前的口径两者相等（都是「1 秒的量」），而单条请求额度是 10 秒，
+        结构上必然出现「一条长会话拖垮后面所有请求」。
+        """
+        self.assertGreater(ner._NER_BUCKET_CAP_MS, ner._NER_BUDGET_MS_PER_S)
+
+    def test_long_request_does_not_starve_the_next_one(self):
+        """一条长文本吃掉大量额度后，紧跟的短请求仍应拿得到额度（不被饿死）。"""
+        self._fill_bucket(ner._NER_BUCKET_CAP_MS)
+        long_text = "客户张伟在重庆市渝北区龙溪街道办理业务。" * 260      # ≈ 5.7k 字
+        est = min(len(long_text) * ner._EST_CPU_MS_PER_CHAR, ner._NER_BUCKET_CAP_MS)
+        self.assertTrue(ner._bucket_take(est), "满桶时必须能准入这条长文本")
+        ner._bucket_settle(est, est)                                    # 结算：没有超支
+        short_est = 40 * ner._EST_CPU_MS_PER_CHAR
+        self.assertTrue(ner._bucket_take(short_est),
+                        "长请求跑完后，短请求不应被预算挡下（容量未与单条额度对齐）")
 
     def test_semaphore_timeout_skips_and_refunds_budget(self):
         """槽位等不到 → 跳过 + 记 sem_timeout，并且把预支的额度还回去。"""
@@ -209,9 +228,9 @@ class GovernorTests(unittest.TestCase):
             self.assertLess(took, 1.0, "不应长时间阻塞（实测 %.2fs）" % took)
             self.assertGreaterEqual(ner._SKIP_STATS.get("sem_timeout", 0), 1)
             self.assertEqual(ner.request_metrics()["sem_timeout"], 1)
-            # 桶容量就是 _NER_BUDGET_MS_PER_S，退还后应回到接近满桶
+            # 桶容量是 `_NER_BUCKET_CAP_MS`（突发额度），退还后应回到接近满桶
             # （退款会被容量钳制，所以判"接近满"而不是"大于预支量"）
-            self.assertGreater(ner._BUCKET["tokens"], ner._NER_BUDGET_MS_PER_S * 0.9,
+            self.assertGreater(ner._BUCKET["tokens"], ner._NER_BUCKET_CAP_MS * 0.9,
                                "没跑成就必须退还预支额度")
         finally:
             for _ in extra:
@@ -324,13 +343,19 @@ class BudgetWaitTests(unittest.TestCase):
         self.assertNotIn("global_throttled", ner._SKIP_STATS)
 
     def test_zero_wait_falls_back_to_old_skip_behaviour(self):
-        """`MASKIT_NER_WAIT_MS=0`：退回“立即跳过”的旧行为（可回退开关）。"""
-        self._drain_bucket()
-        with mock.patch.object(ner, "_NER_BUDGET_WAIT_MS", 0), \
+        """`MASKIT_NER_WAIT_MS=0`：退回“立即跳过”的旧行为（可回退开关）。
+
+        速率压到 1 CPU-ms/s 再排空：否则多核机器上桶按 `并发 × 线程 × 750`
+        回血（16 核 = 12000 ms/s，0.5ms 就够一次 8 字推理），`_bucket_take`
+        会直接拿到额度，用例变成「看机器核数决定是否通过」。
+        """
+        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 1.0), \
+             mock.patch.object(ner, "_NER_BUDGET_WAIT_MS", 0), \
              mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
                                lambda: time.monotonic() + 30.0), \
              mock.patch.object(ner, "_decode_chunks", lambda text, deadline: ([], True)):
+            self._drain_bucket()
             out = ner.extract_entities("张三在北京工作")
         self.assertEqual(out, [])
         self.assertGreaterEqual(ner.request_metrics().get("global_throttled", 0), 1,
@@ -360,11 +385,14 @@ class BudgetWaitTests(unittest.TestCase):
         否则净效果是：先白等 2 秒、再因槽位窗口只剩 50ms 而 sem_timeout 跳过——
         多花时间、仍不做识别，还占住一个脱敏 worker。
         """
-        self._drain_bucket()
-        with mock.patch.object(ner, "_init_ner", lambda: True), \
+        # 速率压到 1 CPU-ms/s 再排空：多核机器上桶回血很快（16 核 = 12000 ms/s），
+        # 不在同一个 patch 里排空就等于「看机器核数决定是否通过」。
+        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 1.0), \
+             mock.patch.object(ner, "_init_ner", lambda: True), \
              mock.patch.object(ner, "_current_deadline",
                                lambda: time.monotonic() + 1.0), \
              mock.patch.object(ner, "_decode_chunks", lambda text, deadline: ([], True)):
+            self._drain_bucket()
             t0 = time.monotonic()
             out = ner.extract_entities("张三在北京工作")
             elapsed = time.monotonic() - t0

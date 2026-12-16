@@ -63,6 +63,7 @@
   "ner_backend": "builtin",
   "ner_require_complete": false,
   "ner_req_budget_s": 10,
+  "ner_context_words": [],
   "diagnostic_unmatched": false,
   "session_ttl": 600,
   "http2": false,
@@ -250,5 +251,7 @@
   "files_worker_concurrency": 1,
   "ocr_engine": "auto",
   "vision_cover_on_scan_fail": false,
+  "vision_cover_mode": "tile",
+  "vision_tile_timeout_s": 15,
   "update_include_beta": false
 }

@@ -2325,7 +2325,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
 
           {/* 图片/文档/PDF 脱敏与 OCR 组件管理：引擎级全局能力，放主设置页
               （此前误放在「浏览器扩展」卡里，不用扩展的用户找不到，2026-11-01） */}
-          <VisualMaskingCard cfg={cfg} toggle={toggle} saving={saving} />
+          <VisualMaskingCard cfg={cfg} toggle={toggle} onPatch={save} saving={saving} />
 
           <Card className="border bg-card shadow-card">
             <CardHeader>

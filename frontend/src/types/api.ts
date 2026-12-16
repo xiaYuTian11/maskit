@@ -359,6 +359,8 @@ export type EventType =
   | 'SCAN_WARN'
   | 'CANCEL'
   | 'DNS_ERROR'
+  /** 出口复检命中但按「用户第一准则」照常放行（引擎 2026-12-14 起独立成类）。 */
+  | 'EGRESS_NOTE'
 
 /** slim 列表中的 items（无 original 明文） */
 export interface SlimItem {
@@ -392,6 +394,8 @@ export interface ShieldEvent {
   ner_windows?: number
   ner_cache_hits?: number
   ner_cache_misses?: number
+  /** 批推理失败后自动逐窗重跑的次数（默认 batch=1 时恒为 0） */
+  ner_batch_fallback?: number
   id: number
   /** epoch 秒 */
   ts: number
@@ -506,6 +510,13 @@ export interface ShieldEvent {
   vision_masked?: number
   /** 其中**整图遮盖**的张数（定位不全但已确认敏感，已涂灰）：请求照常放行 */
   vision_covered?: number
+  /**
+   * 本轮有几个**条带没扫成**、只做了条带遮盖（长图按片降级的产物）。
+   * 非零 = 这张图里有内容没经过 OCR，必须让用户看得见。
+   */
+  vision_degraded_tiles?: number
+  /** 被换成"图片已省略"说明图的张数（彻底失败，像素零保留） */
+  vision_placeholder?: number
   /** 图片链路总耗时（毫秒）。与 mask_ms 区分：后者含文本脱敏，排障时要能拆开看 */
   vision_ms?: number
   first_byte_ms?: number
@@ -716,6 +727,11 @@ export interface ShieldConfig {
    * 环境变量 MASKIT_NER_REQ_BUDGET_S 存在时硬盘覆盖本项（界面会提示）。
    */
   ner_req_budget_s?: number
+  /**
+   * 自定义姓名字段标签词（U5）。命中的标签会让其后 12 字内的短名免于误报降噪。
+   * 留空 = 只用内置词表；每项 ≤12 字、最多 200 项（引擎侧同口径过滤）。
+   */
+  ner_context_words?: string[]
   diagnostic_unmatched?: boolean
   http2?: boolean
   /** 浏览器扩展链路总开关（默认关）。关闭时三个 /api/ext/* 端点 403 `ext_bridge_disabled` */
@@ -737,6 +753,16 @@ export interface ShieldConfig {
    * 代理链路与独立图片回 503 blocking，文档内嵌图换占位图或整份阻断。
    */
   multimodal_vision?: boolean
+  /**
+   * 图片扫描失败时的降级方式（2026-12-15）：
+   * - `tile`（默认）：长图逐片扫，坏的片只涂那一条带，其余照常打码；
+   * - `whole`：任一失败就整图涂灰（旧行为）；
+   * - `placeholder`：任一失败就换成"图片已省略"说明图；
+   * - `block`：任一失败就 503（最安全、最不可用，回退用）。
+   */
+  vision_cover_mode?: 'tile' | 'whole' | 'placeholder' | 'block'
+  /** 单片硬超时（秒），默认 15；一片最多等这么久，超了只把这一片涂掉。 */
+  vision_tile_timeout_s?: number
   /**
    * 本机 OCR 服务地址（空 = 内置 `http://127.0.0.1:8082/v1/chat/completions`）。
    * 环境变量 `MASKIT_OCR_ENDPOINT` 优先；**只接受环回地址**（非环回会禁用该能力）。

@@ -2395,26 +2395,37 @@ def _audit_high_count(since_ts):
 
 
 def _decision_counts(conn, since):
-    """BLOCK 事件按 `decision` 拆分：真阻断 vs 仅记录（flagged）。
+    """按处置形态拆分复检事件：真阻断（BLOCK）vs 仅记录（EGRESS_NOTE / 旧 flagged）。
 
     为什么要拆：`by_type.BLOCK` 把两者混在一起，语义却相反 —— `blocked` 是
     请求被拦下、没发出去；`flagged` 是出口复检抓到残留、但按「用户第一准则」
     照常放行。面板此前直接拿 `BLOCK.events` 当「已阻断」展示，真机实测多日
     879 条里只有 33 条是真阻断（虚高 26 倍）。
 
-    只扫 `type='BLOCK' AND ts >= since` 的行（当天几百条），不做全量当日扫描；
+    **2026-12-14 起 flagged 改记独立类型 `EGRESS_NOTE`**（用户反馈列表里整片
+    红色「阻断」）。这里同时兼容两类行：
+      · `type='EGRESS_NOTE'` —— 一律算 flagged（它按定义就是「只记录」）；
+      · `type='BLOCK'` 且 `decision='flagged'` —— 升级前写入的历史行。
+    两条口径合起来，跨版本统计不会出现「升级当天 flagged 归零」。
+
+    只扫 `type IN ('BLOCK','EGRESS_NOTE')` 的当日行（几百条），不做全量扫描；
     `decision` 缺失时按 `blocked` 计（写入侧对 `type=BLOCK` 缺省会补
     `blocked=True`，两者口径一致）。
     """
     try:
         rows = conn.execute(
-            "SELECT payload FROM events WHERE type='BLOCK' AND ts >= ?", (since,)
+            "SELECT type, payload FROM events "
+            "WHERE type IN ('BLOCK','EGRESS_NOTE') AND ts >= ?", (since,)
         ).fetchall()
     except Exception:
         return 0, 0
     blocked = flagged = 0
     for row in rows:
-        payload = row[0] if row else None
+        typ = str(row[0] or "") if row else ""
+        payload = row[1] if row else None
+        if typ == "EGRESS_NOTE":
+            flagged += 1
+            continue
         try:
             decision = json.loads(payload).get("decision") if payload else None
         except Exception:

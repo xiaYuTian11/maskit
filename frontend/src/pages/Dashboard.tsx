@@ -419,6 +419,10 @@ export default function Dashboard() {
         { label: t('dash.restoreFail'), value: stats?.restore_failed ?? 0, title: t('logs.unresolvedHint') },
         { label: t('dash.errors'), value: ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.ERR?.events ?? 0 },
         { label: t('dash.respWarn'), value: ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.SCAN_WARN?.events ?? 0 },
+        // 复检提示：出口前复检抓到残留、但按「用户第一准则」照常放行的条数。
+        // 2026-12-14 起它不再计入 alerts（改成独立事件类型），这里单独显示 ——
+        // 否则用户只会看到告警数凭空变小，却找不到那批记录去哪了。
+        { label: t('dash.egressNote'), value: stats?.flagged ?? ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.EGRESS_NOTE?.events ?? 0, title: t('dash.egressNoteHint') },
         // 外部占位符：本机从未签发过的占位符形态字符串（客户端历史携带 / 文档示例 /
         // 模型自造）。**既不计入 alerts、也不计入「还原失败」**——本机无论如何都
         // 还原不了它们，混进还原失败只会让指标长期虚高（实测当天 4 条里 0 条是

@@ -196,7 +196,15 @@ def _mask_embedded_image(content, fn, job, cfg):
         return content, 0, vr.ST_CLEAN
     if mode == vr.MODE_REDACTED:
         stats = res.get("stats") or {}
-        status = vr.ST_COVER_UNLOCALIZED if stats.get("covered") else vr.ST_MASKED
+        # 2026-12-16：说明图（扫描彻底失败、像素零保留）此前被算成「整图遮盖」。
+        # 两者对用户是不同的事 —— 一个是"图还在但盖住了"，一个是"图没了"，
+        # 状态口径必须分开（`mask_embedded_image_bytes` / `mask_data_url` 早已分开）。
+        if stats.get("placeholder"):
+            status = vr.ST_PLACEHOLDER
+        elif stats.get("covered"):
+            status = vr.ST_COVER_UNLOCALIZED
+        else:
+            status = vr.ST_MASKED
         return res.get("bytes") or content, int(res.get("hit_count") or 1), status
 
     reason = res.get("reason") or vr.BLOCK_GEOMETRY
@@ -553,7 +561,14 @@ def scan_ooxml(job, src, staged, opts, cancel):
                                 embedded_image_hits += int(img_hits or 0)
                                 content = new_img
                                 media_modified = True
-                            elif status in ("full_cover_unlocalized", "full_cover_unsupported"):
+                            elif status in ("full_cover_unlocalized", "full_cover_unsupported",
+                                            "placeholder_omitted"):
+                                # 说明图（扫描彻底失败 / 载体不支持）同样零保留原像素，
+                                # 计入「非精确处理」并带告警 —— 2026-12-16 起
+                                # `_mask_embedded_image` 会把它单独报成 placeholder，
+                                # 这里必须一起认，否则坏图会从统计里凭空消失。
+                                # （用字面量而不是 `vr.ST_*`：`scan_ooxml` 里没有
+                                #   `visual_redactor` 的局部导入，写成属性会 NameError。）
                                 covered_images += 1
                                 content = new_img
                                 media_modified = True

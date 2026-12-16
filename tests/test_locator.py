@@ -234,6 +234,43 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(stats["entities"], 0)
 
 
+class SlowChannelTests(unittest.TestCase):
+    """快通道（只识别）读错时，慢通道（det+rec）必须把它捞回来。
+
+    实测依据（2026-12-15）：同一行裁图，只识别通道 11ms 但会把 `13800138000`
+    读成 `1380038000`（少一位）；完整 det+rec 85ms 读得对。若只信快通道，
+    一张本来框得准的图会被判 `failed` → 退整行框甚至整图遮盖。
+    """
+
+    def _img(self):
+        im, _truth = _render(["手机：13800138000 姓名：张测试"])
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
+
+    def _block(self):
+        return E.Block(quad=(60.0, 40.0, 600.0, 70.0), text="手机：13800138000 姓名：张测试",
+                       score=0.9)
+
+    def test_fast_misread_is_rescued_by_slow_channel(self):
+        rects, stats = L.locate(
+            [self._block()], lambda t: _fake_mask(t), img=self._img(),
+            recognize=lambda payload, deadline=None: "手机：1380038000姓名：张测试",
+            recognize_slow=lambda payload, deadline=None: "手机：13800138000姓名：张测试")
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(stats["line_fallback"], 0)
+        self.assertGreaterEqual(stats["verified"], 1)
+        self.assertTrue(rects[0].verified)
+
+    def test_both_channels_wrong_still_fails(self):
+        rects, stats = L.locate(
+            [self._block()], lambda t: _fake_mask(t), img=self._img(),
+            recognize=lambda payload, deadline=None: "",
+            recognize_slow=lambda payload, deadline=None: "")
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(rects[0].fallback, "failed")
+
+
 class MergeTests(unittest.TestCase):
     def test_adjacent_rects_merge(self):
         a = L.EntityRect((10, 10, 100, 30), (0, 5), "PHONE", True, "")
