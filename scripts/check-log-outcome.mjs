@@ -436,6 +436,13 @@ t('G704 clean 可筛出，且与 success 互不串', () => {
   assert.equal(success[0].sid, 'a')
 })
 
+t('有告警：WS 服务端坏帧丢帧（BLOCK + ws_scope=frame）不算失败', () => {
+  const row = ev({ type: 'BLOCK', decision: 'blocked', ws_scope: 'frame', reason: 'ws_bad_server_frame' })
+  assert.equal(deriveOutcome(row, NOW), 'warn')
+  // 同形但不带 ws_scope 的 BLOCK 仍然是失败（真阻断）
+  assert.equal(deriveOutcome(ev({ type: 'BLOCK', decision: 'blocked' }), NOW), 'failed')
+})
+
 t('G704 大写回填：URL 整体 toUpperCase 后 OUTCOME:CLEAN 仍能解析', () => {
   assert.equal(outcomeFromFilter('OUTCOME:CLEAN'), 'clean')
 })

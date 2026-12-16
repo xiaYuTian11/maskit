@@ -479,11 +479,20 @@ export interface ShieldEvent {
   stream_mode?: 'stream' | 'whole'
   stream_actual?: 'stream' | 'whole' | 'stream_error'
   /**
-   * A-7：本次的 503/错误是**谁**造成的。
-   * upstream = 上游/中转返回的（Maskit 只是如实记录）；engine = 本机 fail-closed 拦的；
-   * fallback = 代理已停时兜底层占位回的。没有这个字段，用户只能靠猜。
+   * A-7：本次的 503/错误是**谁**造成的。upstream = 上游/中转返回的（Maskit 只是
+   * 如实记录）；engine = 本机 fail-closed 拦的；fallback = 代理已停时兜底层占位回的；
+   * egress = 出口前复检拦截；ocr = 图片/文档扫描未完成而阻断；
+   * ext_timeout / ext_unreachable = 浏览器扩展链路阻断（引擎可达但超时 / 引擎不可用）。
    */
-  block_source?: 'upstream' | 'engine' | 'fallback'
+  block_source?: 'upstream' | 'engine' | 'fallback' | 'egress' | 'ocr'
+    | 'ext_timeout' | 'ext_unreachable'
+  /** WebSocket（Responses 逐帧链路）的轮次、状态与丢帧记账（仅本机事件可见）。 */
+  ws_turn?: number
+  ws_status?: string
+  dropped_fragments?: number
+  ws_dropped_frames?: number
+  /** 丢帧/阻断作用域：frame = 单帧被丢弃，连接继续可用。 */
+  ws_scope?: string
   /** 队列满被拒（engine_busy）时的现场数据，用于判断"是我并发太高还是机器太小" */
   engine_busy?: boolean
   engine_queue_depth?: number

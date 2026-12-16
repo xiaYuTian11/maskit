@@ -138,12 +138,16 @@
     engine_unreachable: 'engine_unreachable',
     engine_down_window: 'engine_down_window',
     invalid_token: 'engine_unauthorized',
+    ext_bridge_disabled: 'engine_unauthorized',
   };
   const anomalyReasonOf = (err) => ANOMALY_REASON_OF[err] || 'http_error';
   // 扩展侧**自己**拦下的阻断（用户开了 `ext_block_when_engine_down`）：引擎对这次
   // 请求一无所知，不补一条就等于「拦了但无痕」。引擎明确阻断的（413/503/400）不在
   // 此列 —— 那些引擎自己已经写过 BLOCK 事件，重复上报只是噪声。
-  const EXT_SIDE_BLOCK_ERRORS = new Set(['engine_timeout', 'engine_down_window', 'engine_unreachable']);
+  // 403（invalid_token / ext_bridge_disabled）在开关打开时同样会被拦成阻断，
+  // 属于「开关拦的」而非引擎拦的，必须一并留痕（归到 engine_unauthorized）。
+  const EXT_SIDE_BLOCK_ERRORS = new Set(['engine_timeout', 'engine_down_window',
+    'engine_unreachable', 'invalid_token', 'ext_bridge_disabled']);
   const isTimeoutFailure = (r) => !r || String((r && r.error) || '') === 'engine_timeout';
   // 必须大于 SW 侧探针自己的 5s（background.js 的 ENGINE_STATE_TIMEOUT_MS）。
   const ENGINE_STATE_TIMEOUT_MS = 8000;

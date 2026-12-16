@@ -8998,10 +8998,26 @@ def api_ext_warn():
             if blocked:
                 # 真拦了必须记 BLOCK：请求**没有上行**，与「原样直通」在事件页上是
                 # 两件事，写成 PASS 会让用户以为内容已经明文发出去了。
-                _emit_ext_block(reason, "", decision="blocked", block_source="ext_timeout",
-                                report_reason=reason,
-                                msg="扩展链路打码未在预算内完成（引擎可达但未返回），"
-                                    "已在浏览器侧阻断、未上行")
+                # 归因按 reason 分（2026-12-16）：超时（引擎可达但慢）与「引擎不可用、
+                # 按用户开关阻断」是两回事，写死「超时」会把后者记成事实错误。
+                if reason in ("engine_unreachable", "engine_down_window"):
+                    _bsrc = "ext_unreachable"
+                    _msg = ("引擎不可用且已开启「引擎不可用即阻断」，"
+                            "本次请求已在浏览器侧阻断、未上行")
+                elif reason == "engine_timeout":
+                    _bsrc = "ext_timeout"
+                    _msg = ("扩展链路打码未在预算内完成（引擎可达但未返回），"
+                            "已在浏览器侧阻断、未上行")
+                elif reason == "engine_unauthorized":
+                    _bsrc = "engine"
+                    _msg = ("引擎拒绝了扩展请求（令牌失效或面板已关闭扩展桥），"
+                            "按「引擎不可用即阻断」已在浏览器侧阻断、未上行")
+                else:
+                    _bsrc = "engine"
+                    _msg = "扩展链路打码失败，已在浏览器侧阻断、未上行"
+                _emit_ext_block(reason, "", decision="blocked", block_source=_bsrc,
+                                report_reason=reason, msg=_msg,
+                                host=host, method="POST", path=path or "/ext/warn")
             else:
                 # force=True：与「已配置客户端」同一条可见性通道，保证这条不会被静默丢弃。
                 tr._emit_skip(host=host, method="POST", path=path or "/ext/warn",
@@ -9018,12 +9034,16 @@ def api_ext_warn():
 
 
 def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
-                    msg=None, block_source="egress", report_reason="pipeline_error"):
+                    msg=None, block_source="egress", report_reason="pipeline_error",
+                    host="", method="", path=""):
     """扩展链路阻断/告警事件（与代理链路的 `_emit(...)` 同口径）。
 
     为什么单独一个函数：扩展链路没有 mitmproxy 的 `flow`，`_emit` 需要的
     host/method/path/source 都得自己造；把造法集中一处，免得两个阻断点
     （egress_verify / 将来其它）各写一份、字段慢慢漂移。
+    2026-12-16 补齐：`host` / `method` / `path` 由调用方显式传入（此前三个字段
+    一直缺失，扩展阻断事件在事件页站点列为空、按站点筛不出来）。空串则不落该键，
+    避免历史调用方凭空多出空字段。
 
     `decision` 必须如实区分（2026-10-26 用户第一准则）：`blocked` = 真的没上行，
     `flagged` = 只记录、请求照常上行。写成同一个值会让用户以为请求被拦了。
@@ -9044,6 +9064,13 @@ def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
         # `TypeError: got multiple values`，被下面的 `except` 吞掉，事件根本不落库
         # （实测：改成 flagged 后 test_block_is_logged 直接红，就是因为这个）。
         _report = inspection.report_for_skip(reason=report_reason, blocked=_blocking)
+        _where = {}
+        if host:
+            _where["host"] = host
+        if method:
+            _where["method"] = method
+        if path:
+            _where["path"] = path
         tr._emit(
             _type,
             ingress="ext",
@@ -9056,6 +9083,7 @@ def _emit_ext_block(reason, sid, needles=None, decision="blocked", leaked=None,
                          if _blocking else
                          "脱敏后仍能匹配到本次登记的原文（仅记录，请求照常上行，扩展链路）")),
             **{**_report, "decision": decision},
+            **_where,
         )
     except Exception as e:
         # 阻断/复检本身已按 fail-closed 语义返回给调用方，这里丢的只是「为什么被拦」
@@ -9143,7 +9171,9 @@ def api_ext_mask():
                 masked, _needles, _sess_now.get("labels") or {})
             _emit_ext_block("egress_verify", sid, _needles,
                             decision="blocked" if _blocking else "flagged",
-                            leaked=_leaked)
+                            leaked=_leaked,
+                            host=str(data.get("host") or "")[:120],
+                            method="POST", path="/ext/mask")
             if _blocking:
                 return jsonify({
                     "ok": False,
@@ -9157,7 +9187,9 @@ def api_ext_mask():
         # 取走即清（请求级语义，见 `transparent._take_rule_block` 的注释）。
         _blk, _blocked_labels = tr._take_rule_block(sid)
         if _blk:
-            _emit_ext_block("rule_action_block", sid, _blocked_labels)
+            _emit_ext_block("rule_action_block", sid, _blocked_labels,
+                            host=str(data.get("host") or "")[:120],
+                            method="POST", path="/ext/mask")
             return jsonify({
                 "ok": False,
                 "error": "rule_blocked",
@@ -10473,7 +10505,8 @@ def api_ext_mask_image():
         if mode == visual_redactor.MODE_BLOCKED:
             reason = str(res.get("reason") or "engine_error")
             _emit_ext_block(reason, sid, block_source="ocr", report_reason=reason,
-                            msg="图片内容未能完成本机扫描，已阻断（扩展链路）")
+                            msg="图片内容未能完成本机扫描，已阻断（扩展链路）",
+                            host=host, method="POST", path="/ext/mask-image")
             return jsonify({"ok": False, "error": reason, "blocking": True,
                             "hint": _multimodal_hint(reason)}), 503
 
@@ -10522,7 +10555,8 @@ def api_ext_mask_image():
             return jsonify({"ok": False, "error": "engine_error", "blocking": True}), 503
         reason = "visual_redactor_unavailable"
         _emit_ext_block(reason, sid, block_source="ocr", report_reason=reason,
-                        msg="引擎缺少多模态脱敏模块，已阻断（扩展链路）")
+                        msg="引擎缺少多模态脱敏模块，已阻断（扩展链路）",
+                        host=host, method="POST", path="/ext/mask-image")
         return jsonify({"ok": False, "error": reason, "blocking": True,
                         "hint": _multimodal_hint(reason)}), 503
     except Exception as e:
@@ -10603,7 +10637,9 @@ def api_ext_mask_file():
         # 内嵌图没能扫描/遮盖：整份文件阻断。这里**不能**降级成"未脱敏照发"——
         # 那个语义在扩展侧就是 (B) 默认桶，用户会以为文件被保护了。
         _emit_ext_block(e.reason, sid, block_source="ocr", report_reason=e.reason,
-                        msg="文档内嵌图片未能完成本机扫描，已阻断（扩展链路）")
+                        msg="文档内嵌图片未能完成本机扫描，已阻断（扩展链路）",
+                        host=str(data.get("host") or "")[:120],
+                        method="POST", path="/ext/mask-file")
         return jsonify({"ok": False, "error": e.reason, "blocking": True,
                         "hint": _multimodal_hint(e.reason)}), 503
     except Exception as e:

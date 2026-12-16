@@ -75,8 +75,8 @@
 - Fixed background-task polling restoring by task id alone: the origin is now verified, so another app on the same machine sharing the same key can no longer read someone else's content.
 - 修复长连接里一条坏消息会让整条连接永久失效的问题：现在只丢弃这一条并提示，连接继续可用。
 - Fixed a single malformed message permanently disabling a long-lived connection: it is now dropped with a notice and the connection stays usable.
-- 修复长连接接管范围过宽的问题：只认两种标准对话路径，其它长得像的路径需要显式放行。
-- Fixed long-lived connection takeover being too broad: only the two standard conversation paths are recognized, and look-alike paths must be allowed explicitly.
+- 修复长连接接管范围过宽的问题：只认两种标准对话路径，其它长得像的路径需要显式放行（自建中转可用 `MASKIT_WS_EXTRA_PATHS` 指定）。
+- Fixed long-lived connection takeover being too broad: only the two standard conversation paths are recognized, and look-alike paths must be allowed explicitly (self-hosted relays can list theirs via `MASKIT_WS_EXTRA_PATHS`).
 - 修复打码超时后后台仍在继续处理并写入会话的问题：超时会取消这次处理并归还额度。
 - Fixed background work continuing and writing to the session after a masking timeout: the work is now cancelled and its budget returned.
 - 修复长连接链路新增的丢帧与作用域字段在面板日志和导出里都看不到的问题；仅供本机查看的轮次与状态字段仍不导出。

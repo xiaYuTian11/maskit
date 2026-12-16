@@ -44,7 +44,7 @@ import inspection
 import onboarding
 import protocol_contracts as _contracts
 import ws_protocol as _wsproto
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, parse_qs
 from shield_defaults import (
     DEFAULT_DOMAINS,
     DEFAULT_PATHS,
@@ -12490,13 +12490,18 @@ def _poll_client_fp(flow) -> str:
     连接与请求头，任一不同即判为不同来源，**不还原**（fail-safe：客户端拿到占位符
     而不是别人的明文）。本机场景下 IP 与凭据往往相同，UA 是唯一能区分「另一个应用」
     的维度，所以必须带上。
+
+    凭据来源覆盖常见头与 Gemini 的查询串：`Authorization` / `x-api-key` / `api-key` /
+    `x-goog-api-key` / `?key=`。只参与本地摘要，原文不落事件也不落日志。
     """
     try:
         ip = ""
         cc = getattr(flow, "client_conn", None)
         if cc is not None:
             ip = str(getattr(cc, "ipaddress", "") or getattr(cc, "peername", "") or "")
-        headers = getattr(getattr(flow, "request", None), "headers", None) or {}
+        req = getattr(flow, "request", None)
+        headers = getattr(req, "headers", None) or {}
+        path = str(getattr(req, "path", "") or "")
 
         def _h(name):
             try:
@@ -12504,7 +12509,15 @@ def _poll_client_fp(flow) -> str:
             except Exception:
                 return ""
 
-        auth = _h("authorization") or _h("x-api-key") or _h("api-key")
+        auth = (_h("authorization") or _h("x-api-key") or _h("api-key")
+                or _h("x-goog-api-key"))
+        # Gemini 原生接口允许把 key 放在查询串（?key=...），拿不到头时退回它。
+        if not auth and "?" in path:
+            try:
+                _qs = parse_qs(path.split("?", 1)[1])
+                auth = str((_qs.get("key") or [""])[0] or "").strip()
+            except Exception:
+                auth = ""
         ua = _h("user-agent")
         raw = "\x00".join((ip, auth, ua))
         if not raw.strip("\x00"):

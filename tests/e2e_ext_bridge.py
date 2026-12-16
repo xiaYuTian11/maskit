@@ -1281,11 +1281,16 @@ class ExtBridgeE2E(unittest.TestCase):
         self._reset_block_when_down()
         panel = self.engine.panel
         orig = panel.app.view_functions["api_ext_mask"]
+        # 用 Event 等满 17s 而不是 sleep，并在用例结束时提前放行：
+        # 这条请求早已被页面/扩展放弃，若继续调用 orig 会在后台跑完脱敏并往事件库
+        # 写记录（旧 sid 残留），串扰排在后面的用例。醒来后直接回一个阻断响应即可。
+        stop_slow = threading.Event()
 
         def slow(*a, **kw):
             # 睡过 SW→引擎的 15s 预算（页桥 18s，留 3s 余量）
-            time.sleep(17)
-            return orig(*a, **kw)
+            stop_slow.wait(17)
+            return panel.jsonify({"ok": False, "blocking": True,
+                                  "error": "engine_timeout"}), 503
 
         panel.app.view_functions["api_ext_mask"] = slow
         try:
@@ -1296,6 +1301,7 @@ class ExtBridgeE2E(unittest.TestCase):
                               "明文仍然出网了 —— 慢引擎必须 fail-closed")
         finally:
             panel.app.view_functions["api_ext_mask"] = orig
+            stop_slow.set()
 
         # 留痕：阻断必须在事件页上看得见，否则「偶发漏明文」永远无从归因。
         time.sleep(1.5)   # 上报是 fire-and-forget

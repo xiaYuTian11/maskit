@@ -1864,6 +1864,36 @@ class UnsupportedBodyWarnTests(ExtBridgeTestCase):
         rec = json.loads(rows[0][1])
         self.assertEqual(rec.get("reason"), "engine_timeout")
         self.assertEqual(rec.get("decision"), "blocked")
+        # 归因不能只剩 reason：站点列为空的事件在事件页上按站点筛不出来。
+        self.assertEqual(rec.get("host"), "chatgpt.com", "BLOCK 事件丢了 host")
+        self.assertEqual(rec.get("method"), "POST")
+        self.assertEqual(rec.get("path"), "mask")
+        self.assertEqual(rec.get("block_source"), "ext_timeout")
+        self.assertIn("预算内完成", rec.get("msg") or "")
+
+    def test_warn_blocked_unreachable_not_mislabelled_as_timeout(self):
+        """开了「引擎不可用即阻断」时的阻断，不能记成「超时且引擎可达」。
+
+        触发链路：SW 回 `blocking:true, error=engine_unreachable`（或
+        `engine_down_window`）→ 页面以 `blocked=true` 上报该 reason。此时引擎
+        明明不在、拦下它的是用户开关，归因码与文案都必须如实。
+        """
+        r = self._ext("/api/ext/warn", {
+            "host": "claude.ai", "path": "mask_file",
+            "reason": "engine_unreachable", "blocked": True,
+        })
+        self.assertEqual(r.status_code, 200)
+        self._flush_and_drain_events()
+        rows = self._events(
+            "SELECT type, payload FROM events WHERE type = 'BLOCK'"
+            " AND payload LIKE ?", ("%engine_unreachable%",))
+        self.assertEqual(len(rows), 1, f"应恰好一条 BLOCK 事件，实际 {rows}")
+        rec = json.loads(rows[0][1])
+        self.assertEqual(rec.get("host"), "claude.ai")
+        self.assertEqual(rec.get("block_source"), "ext_unreachable")
+        self.assertIn("引擎不可用", rec.get("msg") or "")
+        self.assertNotIn("引擎可达", rec.get("msg") or "",
+                         "引擎不在的阻断被记成了超时文案")
 
     def test_warn_reason_outside_whitelist_is_normalized(self):
         """白名单外的 reason 一律归 `unknown` —— 该端点对页面脚本可达，不能注入任意串。"""

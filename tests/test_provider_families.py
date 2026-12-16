@@ -245,6 +245,23 @@ class ProviderFamilyTests(unittest.TestCase):
         # 完全拿不到来源时返回空串（调用方按「无法证明」处理）。
         self.assertEqual(tr._poll_client_fp(_FakeFlow(ip="", headers={})), "")
 
+    def test_poll_client_fp_reads_gemini_header_and_query_key(self):
+        """Gemini 的凭据可能在 `x-goog-api-key` 头或 `?key=` 查询串里，两处都要认。
+
+        认不到就会退化成「IP + UA」——同机同 UA 的两个应用会被当成同一来源，
+        来源绑定在这个供应商下形同虚设。
+        """
+        hdr = tr._poll_client_fp(_FakeFlow(headers={"x-goog-api-key": "gem-key"}))
+        qs = tr._poll_client_fp(_FakeFlow(
+            headers={}, path="/v1beta/models/gemini:generateContent?key=gem-key"))
+        self.assertTrue(hdr)
+        self.assertTrue(qs)
+        self.assertEqual(hdr, qs, "同一把 key 放头里与放查询串应归为同一来源")
+        other = tr._poll_client_fp(_FakeFlow(headers={"x-goog-api-key": "other"}))
+        self.assertNotEqual(hdr, other)
+        self.assertNotIn("gem-key", qs, "查询串里的 key 不得原样进指纹")
+        self.assertNotEqual(tr._poll_client_fp(_FakeFlow(headers={"user-agent": "x"})), qs)
+
 
 class _FakeHeaders(dict):
     def get(self, key, default=""):
@@ -255,8 +272,9 @@ class _FakeHeaders(dict):
 
 
 class _FakeRequest:
-    def __init__(self, headers):
+    def __init__(self, headers, path=""):
         self.headers = headers
+        self.path = path
 
 
 class _FakeConn:
@@ -265,9 +283,9 @@ class _FakeConn:
 
 
 class _FakeFlow:
-    def __init__(self, ip="127.0.0.1", headers=None):
+    def __init__(self, ip="127.0.0.1", headers=None, path=""):
         self.client_conn = _FakeConn(ip)
-        self.request = _FakeRequest(_FakeHeaders(headers or {}))
+        self.request = _FakeRequest(_FakeHeaders(headers or {}), path=path)
 
 
 if __name__ == "__main__":

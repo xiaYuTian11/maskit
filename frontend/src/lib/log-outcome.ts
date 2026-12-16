@@ -104,6 +104,8 @@ export interface OutcomeInput {
   error_type?: string
   /** 终态归因（CANCEL）：上游连续静默秒数（reason=upstream_idle 的证据） */
   upstream_idle_s?: number
+  /** WS 阻断作用域：`frame` = 只丢了这一帧（服务端坏帧），连接继续可用，不是整条请求失败。 */
+  ws_scope?: string
 }
 
 /**
@@ -126,10 +128,14 @@ export function deriveOutcome(row: OutcomeInput, nowSec: number): OutcomeKey {
   // 折叠后的终态优先：脱敏行折进 CANCEL/ERR 时 type 仍是 MASK，必须看 terminal
   if (row.terminal === 'CANCEL' || type === 'CANCEL') return 'interrupted'
   if (row.terminal === 'ERR' || type === 'ERR') return 'failed'
-  // BLOCK 事件有两种形态（2026-10-26 用户第一准则）：
+  // BLOCK 事件有三种形态：
   //   · decision='blocked' —— 真拦截，请求没上行 → 失败
   //   · decision='flagged' —— 出口复检**只记录**（请求照常上行）→ 告警而非失败
-  if (type === 'BLOCK') return row.decision === 'flagged' ? 'warn' : 'failed'
+  //   · ws_scope='frame' —— 长连接里只丢了服务端这一坏帧，连接与请求继续可用
+  //     → 告警而非失败（否则一次二进制回包会在列表里刷出一排红色「失败」）
+  if (type === 'BLOCK') {
+    return (row.decision === 'flagged' || row.ws_scope === 'frame') ? 'warn' : 'failed'
+  }
 
   // 没有走脱敏管线的事件（透传 / 控制面绕过 / 未命中路由）并入「无需脱敏」，具体原因见摘要列
   if (type === 'PASS' || type === 'BYPASS' || type === 'SKIP') return 'clean'
