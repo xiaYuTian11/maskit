@@ -127,7 +127,9 @@ def _on_stream_cancel(flow, reason):
     owned = token.session_ref if token is not None else None
     _aux_abandon(flow)
     if (owned is not None and not token.submitted
-            and not flow.metadata.get("shield_mask_pending")):
+            and not flow.metadata.get("shield_mask_pending")
+            and not flow.metadata.get("shield_poll_response")
+            and not owned.get("poll_live")):
         _drop(flow.metadata.get("session_id"), expect=owned)
 
 
@@ -10204,6 +10206,8 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
                 if _vision_status == "masked" and "," in _vision_value:
                     if flag is not None:
                         flag[0] = True
+                    if _vision_value.startswith("data:") and ";" in _vision_value:
+                        _VISION_TLS.inline_out_mime = _vision_value[5:_vision_value.index(";")].lower()
                     return _vision_value.split(",", 1)[1]
                 if _vision_status == "clean":
                     return obj
@@ -10306,6 +10310,12 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
         # 角色下传：契约表的角色判据要看「所在 message 的 role」，而 role 是 message
         # 的兄弟字段，只能在往下递归时带上下文（见 `_state_carrier_match`）。
         branch_role = obj.get("role") if isinstance(obj.get("role"), str) else role
+        _inline_mime_key = next(
+            (mk for mk in ("mimeType", "mime_type", "media_type", "mediaType")
+             if isinstance(obj.get(mk), str) and obj.get(mk)),
+            None,
+        ) if key in ("inlineData", "inline_data", "source") else None
+        _inline_out_mime = ""
         for k, v in obj.items():
             if k in locked:
                 # 不可改写字段原样保留（键名也不动）：签名/密文串被改写就等于把状态打烂。
@@ -10327,9 +10337,19 @@ def _mask_tree(obj, sid, key=None, parent=None, path=(), depth=0, flag=None, rol
                 if (k == "data" and key == "source" and isinstance(obj.get("type"), str))
                 else None
             )
+            if k == "data" and key in ("inlineData", "inline_data", "source"):
+                _VISION_TLS.inline_out_mime = ""
             masked_obj[new_key] = _mask_tree(
                 v, sid, k, key, path + (k,), depth + 1, flag,
                 branch_role, ccpa, media_mime=_child_mime, source_type=_child_src_type)
+            if k == "data" and key in ("inlineData", "inline_data", "source"):
+                _inline_out_mime = getattr(_VISION_TLS, "inline_out_mime", "") or ""
+                _VISION_TLS.inline_out_mime = ""
+        if _inline_out_mime and _inline_mime_key and _inline_mime_key in masked_obj:
+            if str(masked_obj[_inline_mime_key]).split(";", 1)[0].strip().lower() != _inline_out_mime:
+                masked_obj[_inline_mime_key] = _inline_out_mime
+                if flag is not None:
+                    flag[0] = True
         return masked_obj
     return obj
 
@@ -11101,11 +11121,13 @@ def error(flow):
                       upstream=up_name, model=model, **source)
     except Exception:
         pass
-    if sid and not flow.metadata.get("shield_mask_pending"):
+    if (sid and not flow.metadata.get("shield_mask_pending")
+            and not flow.metadata.get("shield_poll_response")):
         token = _aux_token(flow)
         if token is None:
-            _drop(sid)
-        elif not token.submitted and owned_session is not None:
+            if not (_session_get(sid) or {}).get("poll_live"):
+                _drop(sid)
+        elif not token.submitted and owned_session is not None and not owned_session.get("poll_live"):
             _drop(sid, expect=owned_session)
 
 
@@ -12198,6 +12220,13 @@ async def _ws_on_client_message(flow, conn, message):
         _ws_clear_channels(conn.conn_sid)
         _ws_block_frame(flow, conn, message, error or "ws_mask_failed")
         return
+    # 严格模式闸门（§B3，与 HTTP 链路同口径）：开启「语义检测必须完整」后，
+    # 本帧出现 degraded 类降级即阻断、不放行出网。
+    _ws_ner_skips = result.get("ner_skips") or {}
+    if NER_REQUIRE_COMPLETE and inspection.has_blocking_reason(_ws_ner_skips):
+        _ws_clear_channels(conn.conn_sid)
+        _ws_block_frame(flow, conn, message, "semantic_incomplete")
+        return
     # ── 出口前复检（2026-12-16 补齐，与 HTTP 链路同口径）──────────────────
     # HTTP 侧在 `_request_impl` 里有「脱敏后回头再扫一遍」的最后一道网，WS 侧原先
     # **完全没有**：规则漏了 / 覆盖项算错了的值会在长连接上逐帧出网，而长连接正是
@@ -12314,7 +12343,7 @@ def _ws_on_server_message(flow, conn, message):
                           final_prefixes=_WS_NO_FINAL_PREFIXES)
     except Exception as exc:
         _log("[ws] restore failed: %s: %s" % (type(exc).__name__, exc))
-        _ws_block_frame(flow, conn, message, "ws_restore_failed")
+        _ws_drop_server_frame(flow, conn, message, "ws_restore_failed")
         return
     s = _session_get(conn.conn_sid) or {}
     after = (int(s.get("restored", 0) or 0),
@@ -12334,7 +12363,7 @@ def _ws_on_server_message(flow, conn, message):
             message.content = json.dumps(
                 payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         except Exception:
-            _ws_block_frame(flow, conn, message, "ws_reserialize_failed")
+            _ws_drop_server_frame(flow, conn, message, "ws_reserialize_failed")
             return
 
     # ── 响应侧扫描（2026-12-16 补齐，与 HTTP 链路同口径）──────────────────
@@ -12478,6 +12507,33 @@ def _poll_ids_of(body) -> set[str]:
     return ids
 
 
+def _poll_client_ip(cc) -> str:
+    """提取客户端 IP（去掉临时源端口）：mitmproxy 12 Client 没有 ipaddress 属性，只有 peername。"""
+    if cc is None:
+        return ""
+    ip_attr = getattr(cc, "ipaddress", None)
+    if isinstance(ip_attr, str) and ip_attr.strip():
+        return ip_attr.strip()
+    for attr in ("peername", "address"):
+        val = getattr(cc, attr, None)
+        if callable(val):
+            try:
+                val = val()
+            except Exception:
+                val = None
+        if not val:
+            continue
+        if isinstance(val, (list, tuple)):
+            return str(val[0] or "").strip()
+        text = str(val).strip()
+        if text.startswith("[") and "]" in text:
+            return text[1:text.index("]")]
+        if text.count(":") == 1:
+            return text.rsplit(":", 1)[0].strip()
+        return text
+    return ""
+
+
 def _poll_client_fp(flow) -> str:
     """轮询映射的「来源指纹」。
 
@@ -12495,10 +12551,12 @@ def _poll_client_fp(flow) -> str:
     `x-goog-api-key` / `?key=`。只参与本地摘要，原文不落事件也不落日志。
     """
     try:
-        ip = ""
-        cc = getattr(flow, "client_conn", None)
-        if cc is not None:
-            ip = str(getattr(cc, "ipaddress", "") or getattr(cc, "peername", "") or "")
+        meta = getattr(flow, "metadata", None)
+        if isinstance(meta, dict):
+            snap_fp = meta.get("shield_poll_fp")
+            if isinstance(snap_fp, str) and snap_fp:
+                return snap_fp
+        ip = _poll_client_ip(getattr(flow, "client_conn", None))
         req = getattr(flow, "request", None)
         headers = getattr(req, "headers", None) or {}
         path = str(getattr(req, "path", "") or "")
@@ -12628,6 +12686,25 @@ def _poll_sid_for_path(path: str, client_fp: str = "", host: str = ""):
                 _POLL_SESSIONS.move_to_end(rid)
             return sid
     return None
+
+
+def _poll_sid_for_flow(flow):
+    """在 GET 轮询响应阶段查找原会话 sid；同时兼容原路径与反代改写后路径。"""
+    req = getattr(flow, "request", None)
+    req_path = getattr(req, "path", "") or ""
+    host = _upstream_host_of(flow)
+    if not _is_flow_intercepted(flow, host, req_path):
+        return None
+    meta = getattr(flow, "metadata", None) or {}
+    orig_path = meta.get("shield_orig_path") or ""
+    fp = _poll_client_fp(flow)
+    primary = orig_path if (orig_path and _is_pollable_path(orig_path)) else req_path
+    sid = _poll_sid_for_path(primary, client_fp=fp, host=host)
+    if not sid and orig_path and orig_path != primary:
+        sid = _poll_sid_for_path(orig_path, client_fp=fp, host=host)
+    if not sid and req_path and req_path != primary:
+        sid = _poll_sid_for_path(req_path, client_fp=fp, host=host)
+    return sid
 
 
 def _poll_cleanup(now=None):
@@ -12974,14 +13051,23 @@ def _aux_snapshot(flow):
     resp = getattr(flow, "response", None)
     token = _aux_token(flow)
     _, request_limit = _aux_request_size(flow)
+    snap_meta = copy.deepcopy({k: flow.metadata[k] for k in (
+        "session_id", "shield_model", "shield_upstream", "probe_id",
+        "audit_canaries", "shield_reasoning_effort", "shield_stream_degraded",
+        "shield_stream_requested", "shield_streamed", "transport") if k in flow.metadata})
+    # `_response_offload_locked` 在 aux 线程拿不到实时 `client_conn` 与剥除前的请求头，
+    # 在进入工作线程前先计算不可变的来源指纹（24 位摘要，不含明文）与路由后路径快照。
+    poll_fp = _poll_client_fp(flow)
+    if poll_fp:
+        snap_meta["shield_poll_fp"] = poll_fp
+    req_path = getattr(getattr(flow, "request", None), "path", "") or ""
+    if req_path:
+        snap_meta["shield_request_path"] = req_path
     return SimpleNamespace(
         request=_AuxBody(getattr(flow, "request", None), request=True,
                          limit=request_limit),
         response=_AuxBody(resp, token=token) if resp else None,
-        metadata=copy.deepcopy({k: flow.metadata[k] for k in (
-            "session_id", "shield_model", "shield_upstream", "probe_id",
-            "audit_canaries", "shield_reasoning_effort", "shield_stream_degraded",
-            "shield_stream_requested", "shield_streamed", "transport") if k in flow.metadata}))
+        metadata=snap_meta)
 
 
 def _aux_submit(token, sid, session_ref, fn, *args):
@@ -13006,7 +13092,7 @@ def _aux_submit(token, sid, session_ref, fn, *args):
                 future.exception()
         finally:
             try:
-                if session_ref is not None:
+                if session_ref is not None and not session_ref.get("poll_live"):
                     _drop(sid, expect=session_ref)
             finally:
                 # Futures retain done callbacks after execution. Clear closure
@@ -14402,6 +14488,9 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
     # 登记轮询映射要带来源指纹（见 `_poll_client_fp`）：同一台机器上共用同一把
     # 上游 key 的另一个应用，不能只凭资源 ID 命中就把别人的占位符还原成明文。
     _poll_fp = _poll_client_fp(flow)
+    _req_path = ((getattr(flow, "metadata", None) or {}).get("shield_request_path")
+                 or getattr(getattr(flow, "request", None), "path", "") or "")
+    _poll_reg_path = emit_path if _is_pollable_path(emit_path) else (_req_path or emit_path)
     try:
         if "text/event-stream" in ct:
             if raw.lstrip().startswith((b"{", b"[")):
@@ -14409,7 +14498,7 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
                     new_content = _restore_json_body(
                         raw, sid, host, method, emit_path,
                         flow.response.headers.get("content-type", "") or "",
-                        client_fp=_poll_fp)
+                        client_fp=_poll_fp, poll_path=_poll_reg_path)
                 except Exception:
                     new_content = _restore_sse_body(raw, sid)
             else:
@@ -14420,7 +14509,7 @@ def _response_offload_locked(flow, sid, host, method, emit_path, ct, source):
             new_content = _restore_json_body(
                 raw, sid, host, method, emit_path,
                 flow.response.headers.get("content-type", "") or "",
-                client_fp=_poll_fp)
+                client_fp=_poll_fp, poll_path=_poll_reg_path)
     except Exception as e:
         # ⚠️ 这里**不能 return**（0.6.0 修 A-3 重构引入的 fail-open 回归）：
         # 0.5.0 的等价分支只置 ok = False，紧接着的审计与响应扫描**无条件执行**；
@@ -14503,11 +14592,8 @@ async def response(flow: http.HTTPFlow):
         # GET 轮询没有请求体，但创建响应登记过资源 ID；命中后沿用同一个会话，
         # 这样 /v1/responses/{id} 这类轮询结果里的占位符也能还原。
         method0 = getattr(flow.request, "method", "") or ""
-        if method0 == "GET" and _is_flow_intercepted(
-                flow, _upstream_host_of(flow), flow.request.path):
-            sid = _poll_sid_for_path(flow.request.path,
-                                     client_fp=_poll_client_fp(flow),
-                                     host=_upstream_host_of(flow))
+        if method0 == "GET":
+            sid = _poll_sid_for_flow(flow)
             if sid:
                 flow.metadata["session_id"] = sid
                 flow.metadata["shield_poll_response"] = True
@@ -14587,7 +14673,9 @@ async def response(flow: http.HTTPFlow):
                 isinstance(exc, asyncio.TimeoutError) else "shield_offload_failed",
                 "upstream_may_have_executed": True}}).encode(),
             {"Content-Type": "application/json", "x-should-retry": "false"})
-        if future is None and s_cur is not None:
+        if (future is None and s_cur is not None
+                and not flow.metadata.get("shield_poll_response")
+                and not s_cur.get("poll_live")):
             _drop(sid, expect=s_cur)
         return
     # 等待留痕（阈值与硬上限的分工见 _AUX_WAIT_TRACE_S 的注释）
@@ -16015,7 +16103,9 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
             _aux_stat_add("stream_finish_failed")
             _emit("ERR", host=host, method=method, path=emit_path, sid=sid,
                   reason="stream_finish_failed", failure_phase="local_response", **source)
-            if _session_ref is not None:
+            if (_session_ref is not None
+                    and not flow.metadata.get("shield_poll_response")
+                    and not _session_ref.get("poll_live")):
                 _drop(sid, expect=_session_ref)
 
     def _dispose():
@@ -16246,7 +16336,9 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
                 pass
             try:
                 _aux_abandon(flow)
-                if session_ref is not None:
+                if (session_ref is not None
+                        and not flow.metadata.get("shield_poll_response")
+                        and not session_ref.get("poll_live")):
                     _drop(sid, expect=session_ref)
             except Exception:
                 pass
@@ -16748,11 +16840,8 @@ def responseheaders(flow: http.HTTPFlow):
     if not STREAM_RESPONSE:
         return
     sid = flow.metadata.get("session_id")
-    if not sid and (getattr(flow.request, "method", "") or "") == "GET" \
-            and _is_flow_intercepted(flow, _upstream_host_of(flow), flow.request.path):
-        sid = _poll_sid_for_path(flow.request.path,
-                                 client_fp=_poll_client_fp(flow),
-                                 host=_upstream_host_of(flow))
+    if not sid and (getattr(flow.request, "method", "") or "") == "GET":
+        sid = _poll_sid_for_flow(flow)
         if sid:
             flow.metadata["session_id"] = sid
             flow.metadata["shield_poll_response"] = True
@@ -16849,7 +16938,8 @@ def _note_stream_degraded(flow, reason):
         pass
 
 
-def _restore_json_body(raw, sid, host, method, path, content_type="", client_fp=""):
+def _restore_json_body(raw, sid, host, method, path, content_type="", client_fp="",
+                       poll_path=""):
     """整包 JSON 还原（纯函数，A-3：由 aux 线程调用，返回新字节）。
 
     返回 None 表示"不还原"（体积超限等），调用方保持原文并已留痕。
@@ -16866,7 +16956,7 @@ def _restore_json_body(raw, sid, host, method, path, content_type="", client_fp=
         )
         return None
     body = json.loads(raw)
-    _register_poll_ids(body, sid, path, client_fp=client_fp)
+    _register_poll_ids(body, sid, poll_path or path, client_fp=client_fp)
     body = _restore_tree(body, sid)
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
@@ -16886,11 +16976,15 @@ def _restore_sse_body(raw, sid):
 def _handle_json(flow, sid):
     """薄包装（保留给单测与其他调用点）：纯函数 + 回写。"""
     raw = flow.response.content or b""
+    orig_path = flow.metadata.get("shield_orig_path") or flow.request.path
+    req_path = getattr(flow.request, "path", "") or ""
+    poll_path = orig_path if _is_pollable_path(orig_path) else (req_path or orig_path)
     out = _restore_json_body(raw, sid, _upstream_host_of(flow),
                              getattr(flow.request, "method", "") or "",
-                             flow.metadata.get("shield_orig_path") or flow.request.path,
+                             orig_path,
                              flow.response.headers.get("content-type", "") or "",
-                             client_fp=_poll_client_fp(flow))
+                             client_fp=_poll_client_fp(flow),
+                             poll_path=poll_path)
     if out is not None:
         flow.response.content = out
 

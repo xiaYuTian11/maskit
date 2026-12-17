@@ -129,7 +129,7 @@
   //       unauthorized（401/403）→ 用户配置错 → 维持既有 (B) + 红标
   //       bridge_down（SW 不应答）→ 扩展自身已失效，阻断等于整站瘫痪 → (B)
   //   · 任何一次失败都**留痕**（mask_anomaly → 引擎事件），不再无声。
-  const DELIBERATE_PASSTHROUGH = new Set(['ext_disabled', 'site_disabled', 'ext_bridge_disabled']);
+  const DELIBERATE_PASSTHROUGH = new Set(['ext_disabled', 'site_disabled', 'ext_bridge_disabled', 'vision_off']);
   // 上报用的归因码：页面拿不到 HTTP 状态，只能把 SW 回的 error 归到白名单里的几类。
   // 归不上的（引擎回了没见过的错误体）一律记 `http_error` —— 宁可归因粗一点，
   // 也不能因为「不在白名单」就不留痕。

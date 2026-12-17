@@ -476,7 +476,7 @@ export interface ShieldEvent {
   dialog_resp?: string
   req_preview?: string
   resp_preview?: string
-  stream_mode?: 'stream' | 'whole'
+  stream_mode?: 'stream' | 'whole' | 'ws'
   stream_actual?: 'stream' | 'whole' | 'stream_error'
   /**
    * A-7：本次的 503/错误是**谁**造成的。upstream = 上游/中转返回的（Maskit 只是

@@ -226,6 +226,7 @@ function UpstreamForm({
   onGoToEgress,
   http2,
   transportCapabilities,
+  usedPorts,
 }: {
   initial: UpstreamConfig
   onSave: (u: UpstreamConfig) => void
@@ -235,6 +236,7 @@ function UpstreamForm({
   onGoToEgress?: () => void
   http2: boolean
   transportCapabilities?: TransportCapabilities
+  usedPorts?: Set<number>
 }) {
   const [form, setForm] = useState<UpstreamConfig>({ ...initial })
   const set = (k: keyof UpstreamConfig, v: unknown) => setForm((f) => ({ ...f, [k]: v }))
@@ -278,7 +280,8 @@ function UpstreamForm({
       ...f,
       name: p.name,
       target: p.target,
-      port: p.port,
+      // 避开已被其它客户端占用的端口（保留当前空闲端口 f.port），避免新增国内供应商模板时撞端口。
+      port: usedPorts?.has(p.port) ? f.port : p.port,
       base_path: p.basePath,
       paths: [...p.paths],
     }))
@@ -3193,6 +3196,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           http2={cfg?.http2 === true}
           transportCapabilities={cfg?._meta?.transport_capabilities}
           initial={editing ?? { name: '', port: nextPort, target: '', use_proxy: false, takeover: false, paths: ['/v1'], base_path: '' }}
+          usedPorts={new Set(upstreams.filter((u) => u.name !== editing?.name).map((u) => u.port))}
           onSave={onSaveUpstream}
           onClose={() => { setEditing(null); setAdding(false) }}
           captureMode={cfg?.capture_mode ?? 'reverse'}

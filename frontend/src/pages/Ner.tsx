@@ -334,10 +334,25 @@ export default function NerPage() {
                 defaultValue={(cfg?.ner_context_words ?? []).join('，')}
                 disabled={!!busyKey}
                 onBlur={(e) => {
-                  const words = e.target.value
+                  const rawTokens = e.target.value
                     .split(/[,，;；\s]+/)
                     .map((w) => w.trim())
-                    .filter((w) => w.length > 0 && w.length <= 12)
+                    .filter(Boolean)
+                  const words: string[] = []
+                  let ignored = 0
+                  for (const tok of rawTokens) {
+                    if (!/^[A-Za-z\u4e00-\u9fff]{1,12}$/.test(tok)) {
+                      ignored += 1
+                      continue
+                    }
+                    if (!words.includes(tok) && words.length < 200) {
+                      words.push(tok)
+                    }
+                  }
+                  e.target.value = words.join('，')
+                  if (ignored > 0) {
+                    toast(tf('settings.toast.nerContextFiltered', { n: String(ignored) }), 'default')
+                  }
                   const current = cfg?.ner_context_words ?? []
                   if (JSON.stringify(words) !== JSON.stringify(current)) {
                     void save({ ner_context_words: words }, 'ner-context-words', t('settings.toast.nerContextUpdated'))

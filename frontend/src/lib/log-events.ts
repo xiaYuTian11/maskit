@@ -194,6 +194,8 @@ export function mergeMaskRestore(events: readonly ShieldEvent[], opts: MergeOpti
       ner_cache_hits: r.ner_cache_hits ?? m.ner_cache_hits,
       ner_cache_misses: r.ner_cache_misses ?? m.ner_cache_misses,
       ner_batch_fallback: r.ner_batch_fallback ?? m.ner_batch_fallback,
+      vision_degraded_tiles: r.vision_degraded_tiles ?? m.vision_degraded_tiles,
+      vision_placeholder: r.vision_placeholder ?? m.vision_placeholder,
       cost_usd: r.cost_usd ?? m.cost_usd,
       model: r.model || m.model || '',
       upstream: r.upstream || m.upstream || '',

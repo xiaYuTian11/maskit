@@ -670,7 +670,7 @@ try {
     `let downUntil = 0, authHoldUntil = 0, authProbeAt = 0, authHoldErr = '';
      let blockRestorePromise = null, cacheFromPing = false;
      let cache = { at: Date.now(), blockWhenDown: false };
-     globalThis.maskTiming = { callMask, handleMask, isLargeText,
+     globalThis.maskTiming = { callMask, callMaskImage, handleMask, isLargeText,
        downUntil: () => downUntil, defaultMs: CALL_TIMEOUT_MS, maxMs: CALL_TIMEOUT_MS_MAX };`,
   ].join('\n')
 
@@ -866,6 +866,15 @@ try {
       assert.equal(f.engineCalls[0].timeoutMs, f.api.defaultMs)
     })
   }
+  await check('SW 回 vision_off → 故意直通不报 http_error', async () => {
+    const f = fixture({ bridgeResults: [{ ok: false, passthrough: true, error: 'vision_off' }] })
+    const result = await f.api.callMaskImage({ base64: 'AAAA', sid: 's1' })
+    assert.equal(result.passthrough, true)
+    assert.equal(result.error, 'vision_off')
+    assert.equal(result.blocking, undefined)
+    assert.equal(f.probeCalls.length, 0, '故意放行不该触发探针')
+    assert.equal(f.notifies.length, 0, 'multimodal_vision 关闭时的直通不得误报为 http_error')
+  })
   await check('文件图片原有两层预算不变', () => {
     const ctx = vm.runInNewContext(`${constDecl(mainSrc, 'HEAVY_CALL_TIMEOUT_MS')};
       ({ pageMs: HEAVY_CALL_TIMEOUT_MS })`, {}, { timeout: 1000 })

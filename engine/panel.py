@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.23.6'
+__version__ = '0.24.0'
 import ipaddress
 import json
 import codecs
@@ -8613,7 +8613,7 @@ _EXPORT_KEEP_FIELDS = {
     # 拿导出复盘时缺了它，就只能看到命中 0 条而看不出“图里扫过或整图涂了”。
     # 全是计数与毫秒，不含图片内容与任何原文。
     "vision_masked", "vision_verified", "vision_lines_masked",
-    "vision_covered", "vision_ms",
+    "vision_covered", "vision_degraded_tiles", "vision_placeholder", "vision_ms",
     # ---- 审计结果（计数/枚举，不含正文）----
     # `audit_scan_truncated` 是审计结论本身（“没扫完整包”），与 NER 的 truncated 同理。
     "audit_ms", "audit_scan_bytes", "audit_scan_truncated",
@@ -9201,6 +9201,32 @@ def api_ext_mask():
             }), 503
         # 本轮降级（有空叶子没走 NER）：随响应回给扩展，并写进下面的 MASK 事件
         ner_skips = tr._ner_skips_of_this_round()
+        # 严格模式闸门（§B3，与代理链路同口径）：本轮出现 degraded 类降级即阻断、不放行。
+        if getattr(tr, "NER_REQUIRE_COMPLETE", False) and inspection.has_blocking_reason(ner_skips):
+            _strict_codes = sorted(c for c in ner_skips if ner_skips.get(c))
+            _strict_report = inspection.build_report(
+                decision=inspection.DECISION_BLOCKED,
+                reasons=dict(ner_skips, semantic_incomplete=1),
+                failed=True,
+            )
+            _emit_ext_block(
+                "semantic_incomplete", sid,
+                decision="blocked", block_source="engine",
+                report_reason="semantic_incomplete",
+                msg=("严格模式：本次语义检测未完整执行（%s），已阻断，未上行（扩展链路）"
+                     % ", ".join(_strict_codes)),
+                host=str(data.get("host") or "")[:120],
+                method="POST", path="/ext/mask",
+            )
+            with _EXT_LOCK:
+                tr._drop(sid)
+            return jsonify({
+                "ok": False,
+                "error": "semantic_incomplete",
+                "blocking": True,
+                "hint": "已开启「语义检测必须完整」，本条未上行。请稍后重试，或在面板关掉该开关。",
+                **_strict_report,
+            }), 503
         with _EXT_LOCK:
             s = tr.sessions[sid]
             items = tr._mask_event_items(sid)

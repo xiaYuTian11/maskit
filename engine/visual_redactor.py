@@ -158,6 +158,15 @@ _RASTER_MIMES = frozenset({
     "image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp",
     "image/tiff", "image/x-tiff",
 })
+_MIME_TO_EXT = {
+    "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg",
+    "image/webp": "webp", "image/bmp": "bmp",
+    "image/tiff": "tiff", "image/x-tiff": "tiff",
+}
+_FORMAT_TO_MIME = {
+    "PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp",
+    "BMP": "image/bmp", "TIFF": "image/tiff",
+}
 MAX_DATA_URL_IMAGE_BYTES = 8 * 1024 * 1024
 
 
@@ -1097,7 +1106,9 @@ def _scan_fail_result(reason, cover, image_bytes, sid, tr, *, hint_name="", extr
     if where == _COVER_MODE_PLACEHOLDER:
         img, _why, _meta, _frames = _load_image_ex(image_bytes)
         width, height = img.size if img is not None else (1024, 640)
-        fmt = _output_format(img, hint_name) if img is not None else "PNG"
+        # 损坏图（img is None）也要遵循调用方 hint_name：否则 data:image/jpeg;base64,<PNG字节>
+        # 会直接触发 Anthropic 400（声明 MIME 与文件头魔数不符）。
+        fmt = _output_format(img, hint_name)
         placeholder = _placeholder_image(width, height, reason)
         if placeholder is not None:
             # 元数据一律不带：扫描都没跑完，没资格假设里面的文字是干净的。
@@ -1135,8 +1146,10 @@ def redact_image_bytes(image_bytes, sid, tr, *, deadline=None, hint_name="",
     if not image_bytes:
         return {"mode": MODE_BLOCKED, "reason": BLOCK_DECODE, "stats": {},
                 "hit_count": 0, "bytes": b""}
+    _hint_fmt = _EXT_TO_FORMAT.get(
+        os.path.splitext(hint_name or "")[1].lower().lstrip("."), "")
     cache_key = (hashlib.sha256(image_bytes).hexdigest(), bool(allow_cover),
-                 effective_mode(cover_on_scan_fail))
+                 effective_mode(cover_on_scan_fail), _hint_fmt)
     if use_cache:
         cached = _get_image_cache(cache_key)
         if cached is not None:
@@ -1511,9 +1524,10 @@ def mask_data_url(value, sid, tr, deadline=None, max_bytes=None, stats_out=None,
     if len(raw) > limit:
         return value, 0, BLOCK_TOO_LARGE
 
-    res = redact_image_bytes(raw, sid, tr, deadline=deadline,
-                              allow_cover=allow_cover,
-                              cover_on_scan_fail=cover_on_scan_fail)
+    _hint = ("image." + _MIME_TO_EXT[mime]) if mime in _MIME_TO_EXT else ""
+    res = redact_image_bytes(raw, sid, tr, deadline=deadline, hint_name=_hint,
+                             allow_cover=allow_cover,
+                             cover_on_scan_fail=cover_on_scan_fail)
     mode = res.get("mode")
     if mode == MODE_BLOCKED:
         return value, 0, res.get("reason") or BLOCK_GEOMETRY
@@ -1535,7 +1549,8 @@ def mask_data_url(value, sid, tr, deadline=None, max_bytes=None, stats_out=None,
         _status = ST_COVER_UNLOCALIZED
     else:
         _status = ST_MASKED
-    return "data:%s;base64,%s" % (mime, base64.b64encode(out).decode("ascii")), \
+    out_mime = _FORMAT_TO_MIME.get(str(res.get("format") or "").upper(), mime)
+    return "data:%s;base64,%s" % (out_mime, base64.b64encode(out).decode("ascii")), \
         int(res.get("hit_count") or 1), _status
 
 

@@ -470,6 +470,19 @@ class DataUrlTests(unittest.TestCase):
         self.assertIn(status, vr._OK_STATUSES, "占位图是成功处置，不能被当成失败")
         self.assertNotEqual(out, self._url(_png()), "原图不得原样回写")
 
+    def test_corrupt_jpeg_and_webp_placeholder_matches_declared_mime(self):
+        """损坏 JPEG/WebP 降级为说明图时，编码字节格式必须与 data URL / media_type 一致。"""
+        corrupt = b"not-a-valid-image-payload-at-all"
+        for mime, expected_fmt in (("image/jpeg", "JPEG"), ("image/webp", "WEBP")):
+            url = self._url(corrupt, mime=mime)
+            out, hits, status = vr.mask_data_url(url, SID, tr)
+            self.assertEqual(status, vr.ST_PLACEHOLDER)
+            self.assertGreaterEqual(hits, 1)
+            self.assertTrue(out.startswith(f"data:{mime};base64,"), out[:40])
+            raw_out = base64.b64decode(out.split(",", 1)[1])
+            with Image.open(io.BytesIO(raw_out)) as im:
+                self.assertEqual(im.format, expected_fmt)
+
 
 class ProxyVisionStatusTests(unittest.TestCase):
     """代理层状态映射：**整图遮盖是成功**，扫描失败仍然是失败。
@@ -535,6 +548,37 @@ class ProxyVisionStatusTests(unittest.TestCase):
         self.assertNotEqual(out, self._url(_png()))
         _masked, _verified, _lines, _covered, _ms, _tiles, ph = tr._take_vision_masks(SID)
         self.assertGreaterEqual(ph, 1, "事件里必须能看出这张图是「已省略」")
+
+    def test_inline_source_syncs_media_type_when_actual_bytes_differ(self):
+        """Anthropic/Gemini 内联图片声明 MIME 与实际图字节不同时，兄弟字段也必须同步。"""
+        png_b64 = base64.b64encode(_png((120, 80))).decode("ascii")
+        body = json.dumps({
+            "model": "claude-sonnet-4",
+            "messages": [{"role": "user", "content": [{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": png_b64},
+            }]}],
+        })
+
+        def boom(image_bytes, *, deadline=None, max_tokens=None):
+            raise vr._Blocked(vr.BLOCK_TIMEOUT)
+
+        real_detect = vr.detect_blocks
+        vr.detect_blocks = boom
+        self.addCleanup(setattr, vr, "detect_blocks", real_detect)
+        old_vis = tr.VISION_OCR_ENABLED
+        tr.VISION_OCR_ENABLED = True
+        self.addCleanup(setattr, tr, "VISION_OCR_ENABLED", old_vis)
+        vr.configure(cover_mode="placeholder")
+        self.addCleanup(vr.configure, "", False, "auto", False, "tile")
+
+        res = tr.mask_body(body, SID)
+        parsed = json.loads(res)
+        src = parsed["messages"][0]["content"][0]["source"]
+        raw_out = base64.b64decode(src["data"])
+        with Image.open(io.BytesIO(raw_out)) as im:
+            self.assertEqual(im.format, "PNG")
+        self.assertEqual(src["media_type"], "image/png")
 
     def test_scan_failure_blocks_when_mode_is_block(self):
         """显式 cover_mode=block 时，扫描失败仍必须 raise（fail-closed 保住）。"""

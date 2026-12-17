@@ -262,6 +262,110 @@ class ProviderFamilyTests(unittest.TestCase):
         self.assertNotIn("gem-key", qs, "查询串里的 key 不得原样进指纹")
         self.assertNotEqual(tr._poll_client_fp(_FakeFlow(headers={"user-agent": "x"})), qs)
 
+    def test_poll_client_fp_ignores_ephemeral_peername_port(self):
+        """mitmproxy 12 Client 没有 ipaddress 属性，只有 (ip, port) 的 peername：不同源端口必须归为同一来源。"""
+        base = {"authorization": "Bearer shared-key", "user-agent": "codex/1.0"}
+        flow1 = _PeerFlow(peername=("127.0.0.1", 54321), headers=base)
+        flow2 = _PeerFlow(peername=("127.0.0.1", 54322), headers=base)
+        flow_other_ip = _PeerFlow(peername=("10.0.0.9", 54321), headers=base)
+        fp1 = tr._poll_client_fp(flow1)
+        fp2 = tr._poll_client_fp(flow2)
+        self.assertTrue(fp1)
+        self.assertEqual(fp1, fp2, "同一本机客户端换新 TCP 连接后，源端口变化不应打断轮询还原")
+        self.assertNotEqual(fp1, tr._poll_client_fp(flow_other_ip))
+
+    def test_poll_prefixed_reverse_path_and_aux_offload_round_trip(self):
+        """反向代理路径改写 + _aux_snapshot offload 后，跨连接 GET 轮询仍能命中并还原。"""
+        import asyncio
+        from types import SimpleNamespace
+
+        sid = "poll-offload-rt"
+        tr._new_session(sid)
+        tok = "{{" + "NAME_qzxtmv}}"
+        s = tr._session_get(sid)
+        s["fwd"]["测试用户"] = tok
+        s["rev"][tok] = "测试用户"
+        s["labels"]["测试用户"] = "NAME"
+
+        post_flow = SimpleNamespace(
+            client_conn=SimpleNamespace(peername=("127.0.0.1", 50001)),
+            request=SimpleNamespace(
+                method="POST",
+                host="relay.example.com",
+                pretty_host="relay.example.com",
+                port=443,
+                path="/openai/v1/responses",
+                headers=_FakeHeaders({"authorization": "Bearer k1", "user-agent": "sdk/1.0"}),
+                raw_content=b"{}",
+            ),
+            response=SimpleNamespace(
+                status_code=200,
+                headers=_FakeHeaders({"content-type": "application/json"}),
+                raw_content=json.dumps({
+                    "id": "resp_prefixed_1",
+                    "status": "in_progress",
+                }).encode("utf-8"),
+                content=json.dumps({
+                    "id": "resp_prefixed_1",
+                    "status": "in_progress",
+                }).encode("utf-8"),
+            ),
+            metadata={
+                "session_id": sid,
+                "shield_orig_path": "/v1/responses",
+                "shield_upstream": "relay",
+                "shield_upstream_host": "relay.example.com",
+            },
+        )
+        get_body = json.dumps({
+            "id": "resp_prefixed_1",
+            "status": "completed",
+            "output_text": f"联系人：{tok}",
+        }).encode("utf-8")
+        get_flow = SimpleNamespace(
+            client_conn=SimpleNamespace(peername=("127.0.0.1", 50002)),
+            request=SimpleNamespace(
+                method="GET",
+                host="relay.example.com",
+                pretty_host="relay.example.com",
+                port=443,
+                path="/openai/v1/responses/resp_prefixed_1",
+                headers=_FakeHeaders({"authorization": "Bearer k1", "user-agent": "sdk/1.0"}),
+            ),
+            response=SimpleNamespace(
+                status_code=200,
+                headers=_FakeHeaders({"content-type": "application/json"}),
+                raw_content=get_body,
+                content=get_body,
+            ),
+            metadata={
+                "shield_orig_path": "/v1/responses/resp_prefixed_1",
+                "shield_upstream": "relay",
+                "shield_upstream_host": "relay.example.com",
+            },
+        )
+        with mock.patch.object(tr, "_POLL_SESSIONS", {}), \
+             mock.patch.object(tr, "_POLL_DENY_SEEN", {}), \
+             mock.patch.object(tr, "CAPTURE_MODE", "reverse"), \
+             mock.patch.object(tr, "_emit"):
+            asyncio.run(tr.response(post_flow))
+            self.assertTrue(tr.aux_drain(5.0))
+            self.assertIsNotNone(tr._session_get(sid), "poll_live 会话不得被 aux done 回调提前清理")
+            self.assertEqual(tr._poll_sid_for_flow(get_flow), sid)
+            asyncio.run(tr.response(get_flow))
+            self.assertTrue(tr.aux_drain(5.0))
+            restored = json.loads(get_flow.response.content.decode("utf-8"))
+            self.assertEqual(restored["output_text"], "联系人：测试用户")
+
+
+class _PeerFlow:
+    def __init__(self, peername, headers=None, path=""):
+        class _PeerConn:
+            def __init__(self, p):
+                self.peername = p
+        self.client_conn = _PeerConn(peername)
+        self.request = _FakeRequest(_FakeHeaders(headers or {}), path=path)
+
 
 class _FakeHeaders(dict):
     def get(self, key, default=""):

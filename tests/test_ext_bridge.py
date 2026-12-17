@@ -1934,6 +1934,24 @@ class UnsupportedBodyWarnTests(ExtBridgeTestCase):
         self.assertEqual(m, 1, f"不同 reason 应各记一条，实际 {m}")
 
 
+class StrictModeExtMaskTests(ExtBridgeTestCase):
+    """扩展链路同样遵守「语义检测必须完整」严格模式（§B3）。"""
+
+    def test_ner_require_complete_blocks_ext_mask_when_degraded(self):
+        self._save_cfg({"ner_require_complete": True})
+        with mock.patch.object(tr, "_ner_skips_of_this_round", return_value={"budget_exhausted": 1}):
+            r = self._mask('{"messages":[{"role":"user","content":"普通文本"}]}')
+        self.assertEqual(r.status_code, 503)
+        body = r.get_json() or {}
+        self.assertIs(body.get("blocking"), True)
+        self.assertEqual(body.get("error"), "semantic_incomplete")
+        self._flush_and_drain_events()
+        evs = [e for e in event_store.fetch_events(limit=20)
+               if e.get("type") == "BLOCK" and e.get("reason") == "semantic_incomplete"]
+        self.assertEqual(len(evs), 1, f"扩展严格模式阻断必须落 BLOCK 事件：{evs}")
+        self.assertEqual(evs[0].get("ingress"), "ext")
+
+
 if __name__ == "__main__":
     unittest.main()
 

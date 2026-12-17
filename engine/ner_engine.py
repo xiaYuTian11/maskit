@@ -1696,8 +1696,8 @@ def _run_window_logits(session, windows, np):
         }
         return [session.run(None, inputs)[0][0]]
     maxlen = max(len(w["ids"]) for w in windows)
-    ids = np.zeros_like([[0] * maxlen for _ in windows])
-    mask = np.zeros_like([[0] * maxlen for _ in windows])
+    ids = np.zeros_like([[0] * maxlen for _ in windows], dtype=np.int64)
+    mask = np.zeros_like([[0] * maxlen for _ in windows], dtype=np.int64)
     for i, w in enumerate(windows):
         n = len(w["ids"])
         ids[i, :n] = w["ids"]
@@ -1705,7 +1705,7 @@ def _run_window_logits(session, windows, np):
     inputs = {
         "input_ids": ids,
         "attention_mask": mask,
-        "token_type_ids": np.zeros_like(ids),
+        "token_type_ids": np.zeros_like(ids, dtype=np.int64),
     }
     out = session.run(None, inputs)[0]
     return [out[i] for i in range(len(windows))]
@@ -2302,8 +2302,8 @@ def _extract_entities_raw(text: str) -> List[Dict]:
         #
         # 但「模型什么都没给」不等于「这段没有敏感信息」：长上下文里模型整段放弃
         # 是常态（实测 1200 字重复文本全 O）。规则层的机构名兜底必须照跑，
-        # 否则恰恰在最该兜底的场景下放弃兜底。
-        fallback = _merge_structural_orgs([], text)
+        # 并与主路径同口径做相邻缝合（否则相邻机构+分支会被拆成两条 ORG 占位符）。
+        fallback = _stitch_adjacent(_merge_structural_orgs([], text), text)
         if complete and not _stopped(deadline):
             _cache_put(_fp, fallback, len(text))
         return [dict(e) for e in fallback]

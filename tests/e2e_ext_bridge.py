@@ -392,7 +392,7 @@ class ExtBridgeE2E(unittest.TestCase):
             extension_page.close()
 
     @classmethod
-    def _wait_sw(cls, timeout=20):
+    def _wait_sw(cls, timeout=35):
         """取 SW 句柄（**只能用来确认它存在**，不要 `evaluate`）。
 
         ⚠️ 实测结论（一次性探针，2026-09-15）：
@@ -416,7 +416,7 @@ class ExtBridgeE2E(unittest.TestCase):
                 cls.ctx.wait_for_event("serviceworker", timeout=2000)
             except Exception:
                 pass
-        raise unittest.SkipTest("等了 20s 没等到扩展 service worker")
+        raise unittest.SkipTest(f"等了 {timeout}s 没等到扩展 service worker（workers=0）")
 
     def _ext_id(self):
         """扩展 ID：从 CDP 的 target 列表里取。

@@ -8,6 +8,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine"))
@@ -169,6 +170,21 @@ class StructuralOrgMergeTests(unittest.TestCase):
         merged = ner._merge_structural_orgs(existing, text)
         stitched = ner._stitch_adjacent(merged, text)
         self.assertEqual([e["text"] for e in stitched], ["中国工商银行重庆渝北支行"])
+
+    def test_empty_model_fallback_stitches_adjacent_structural_orgs(self):
+        """模型全 O 返回空时，结构性兜底召回的相邻机构段必须同样缝合成一条。"""
+        text = "北方科技集团华东地区分公司"
+        raw_merged = ner._merge_structural_orgs([], text)
+        self.assertEqual(len(raw_merged), 2, "基线：未缝合前应拆为两段相邻 ORG：%r" % raw_merged)
+        ner.begin_budget(30.0)
+        try:
+            with mock.patch.object(ner, "_CACHE", {}), \
+                 mock.patch.object(ner, "_init_ner", return_value=True), \
+                 mock.patch.object(ner, "_decode_chunks", return_value=([], True)):
+                ents = ner._extract_entities_raw(text)
+        finally:
+            ner.end_budget()
+        self.assertEqual([(e["type"], e["text"]) for e in ents], [("ORG", text)])
 
 
 if __name__ == "__main__":

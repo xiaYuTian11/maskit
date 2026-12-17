@@ -85,7 +85,16 @@ QUEUE_WAIT_S = 10.0                # 等 worker 的上限；等不到 = 忙（�
 #    且 30px/24px/14px 三档字号的检出块数**与旧策略逐项相同**（49/59/99），
 #    即"只省算力、不丢召回"。`max 736` 会把 14px 小字从 99 块打到 8 块（实测），
 #    绝不能用作默认。
-OCR_THREADS = max(2, min(4, (os.cpu_count() or 4) // 4))
+def _effective_cpu_count():
+    """优先复用 `ner_engine.effective_cpu_count()`（亲和性掩码 ∩ cgroup 配额），不可用时退回 `os.cpu_count()`。"""
+    try:
+        from ner_engine import effective_cpu_count
+        return max(1, int(effective_cpu_count()))
+    except Exception:
+        return max(1, int(os.cpu_count() or 4))
+
+
+OCR_THREADS = max(2, min(4, _effective_cpu_count() // 4))
 _OCR_THREADS_ENV = os.environ.get("MASKIT_OCR_THREADS", "").strip()
 if _OCR_THREADS_ENV:
     try:
@@ -160,7 +169,7 @@ _ENGINE_LOCK = threading.Lock()
 # 图片全占住，文字请求排队（用户体感就是"一发图就卡"）。
 # 现在：每次推理 4 线程（见 `OCR_THREADS`）+ 全局最多 2 路并发 = 8 线程，
 # 给代理/面板/NER 留出余量。吞吐靠"单次更快"拿，而不是靠更多并发互相踩。
-WORKERS = max(1, min(2, (os.cpu_count() or 2) // 8))
+WORKERS = max(1, min(2, _effective_cpu_count() // 8))
 _CONCURRENCY_ENV = os.environ.get("MASKIT_OCR_CONCURRENCY", "").strip()
 if _CONCURRENCY_ENV:
     try:
@@ -172,7 +181,7 @@ _SEM = threading.Semaphore(WORKERS)
 # rec 分块并行（见 `_rec_chunks`）：池宽 2 就够 —— 每块内部本身还有 4 个 ORT 线程，
 # 2×4 = 8 线程，和"2 路图片并发"（WORKERS=2）是同一个预算上限，不会叠加爆掉。
 # 行数少于 8 不拆：调度开销（~1ms）+ 线程唤醒比省的还多。
-_REC_POOL_WORKERS = 2 if (os.cpu_count() or 2) >= 8 else 1
+_REC_POOL_WORKERS = 2 if _effective_cpu_count() >= 8 else 1
 _REC_PARALLEL_MIN_LINES = 8
 _REC_POOL = concurrent.futures.ThreadPoolExecutor(
     max_workers=max(1, _REC_POOL_WORKERS), thread_name_prefix="maskit-ocr-rec")
@@ -466,12 +475,29 @@ def _rec_chunks(engine, crops, deadline=None):
     for a, _b, fut in futures:
         timeout = None
         if deadline is not None:
-            timeout = max(0.01, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                for _fa, _fb, f in futures:
+                    f.cancel()
+                raise OcrError(REASON_TIMEOUT)
+            timeout = rem
         try:
             res, _el = fut.result(timeout=timeout)
         except OcrError:
+            for _fa, _fb, f in futures:
+                f.cancel()
             raise
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            # 超时必须立即向上抛 `REASON_TIMEOUT`：绝不能落进下方的异常兜底
+            # 再无超时地串行重跑整批，否则单片硬超时闸（`TILE_TIMEOUT_S`）会完全失效。
+            for _fa, _fb, f in futures:
+                f.cancel()
+            raise OcrError(REASON_TIMEOUT)
         except Exception as e:
+            for _fa, _fb, f in futures:
+                f.cancel()
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                raise OcrError(REASON_TIMEOUT)
             # 分块失败退回串行整批：并行只是提速手段，不能因为线程池异常丢掉识别结果
             try:
                 res, _el = engine.text_recognizer(crops)

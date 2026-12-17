@@ -216,6 +216,27 @@ class RecChunkTests(unittest.TestCase):
         self.assertEqual(out[0][1], "line0")
         self.assertEqual(float(out[0][2]), 0.99)
 
+    def test_rec_chunks_timeout_raises_ocr_timeout_without_serial_fallback(self):
+        """分块识别超时必须立即抛 REASON_TIMEOUT，绝不退回无超时串行重跑。"""
+        import time
+        from unittest import mock
+        import numpy as np
+
+        class SlowEngine(FakeEngine):
+            def text_recognizer(self, crops):
+                self.calls.append(len(crops))
+                time.sleep(0.25)
+                return super().text_recognizer(crops)
+
+        eng = SlowEngine(10)
+        crops = [np.array([i]) for i in range(10)]
+        with mock.patch.object(E, "_REC_POOL_WORKERS", 2):
+            with self.assertRaises(E.OcrError) as ctx:
+                E._rec_chunks(eng, crops, deadline=time.monotonic() + 0.05)
+        self.assertEqual(ctx.exception.reason, E.REASON_TIMEOUT)
+        # 2 个并行分块各 5 行；不得出现第 3 次长度 10 的串行兜底调用。
+        self.assertNotIn(10, eng.calls, "超时后不得触发全量串行重跑：%r" % eng.calls)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -571,6 +571,17 @@ class EmittedFieldRegistrationTests(unittest.TestCase):
             self.assertRegex(types, rf"\b{field}\?:\s*number")
             self.assertRegex(merge, rf"\b{field}:\s*r\.{field}\s*\?\?\s*m\.{field}")
 
+    def test_vision_degrade_fields_reach_summary_export_and_frontend_merge(self):
+        """图片按片降级与说明图计数必须同时进入库白名单、导出白名单与前端合并行。"""
+        export, _diag = self._whitelists()
+        types = (ROOT / "frontend/src/types/api.ts").read_text(encoding="utf-8")
+        merge = (ROOT / "frontend/src/lib/log-events.ts").read_text(encoding="utf-8")
+        for field in ("vision_degraded_tiles", "vision_placeholder"):
+            self.assertIn(field, event_store._SUMMARY_KEEP_FIELDS)
+            self.assertIn(field, export)
+            self.assertRegex(types, rf"\b{field}\?:\s*number")
+            self.assertRegex(merge, rf"\b{field}:\s*r\.{field}\s*\?\?\s*m\.{field}")
+
     def test_not_exported_list_has_no_rot(self):
         """NOT_EXPORTED 不许留腐烂条目：字段改名/删掉后，这里必须同步（否则它会
         悄悄把"新字段"也算成已登记 —— 名字相同但语义已变）。"""

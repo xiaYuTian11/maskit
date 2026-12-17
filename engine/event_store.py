@@ -590,7 +590,7 @@ _SUMMARY_KEEP_FIELDS = frozenset({
     # 全是计数与毫秒，不含图片内容；不进白名单的话默认上就是 summary 模式，
     # 这些字段直接不落库——用户报「图片请求为什么被拦 / 为什么这么慢」时日志里什么都查不到。
     "vision_masked", "vision_verified", "vision_lines_masked",
-    "vision_covered", "vision_ms",
+    "vision_covered", "vision_degraded_tiles", "vision_placeholder", "vision_ms",
     "body_rewritten", "first_diff_byte", "suffix_reused", "short_hits", "scan_scope",
     # 语义识别/审计阶段计数
     "ner_init_ms", "ner_infer_ms", "ner_budget_wait_ms", "ner_calls", "ner_windows",

@@ -320,6 +320,54 @@ class WebSocketTransparentTests(unittest.TestCase):
         with mock.patch.object(tr, "_WS_EXTRA_PATHS", ("/foo/responses",)):
             self.assertEqual(tr._ws_mode_for_path("/foo/responses"), "responses")
 
+    def test_ws_strict_mode_blocks_on_ner_degraded(self):
+        """开启严格模式后，WS 帧的 NER 降级必须阻断（与 HTTP 链路同口径）。"""
+        flow = self._handshake()
+        frame = FakeMessage({"type": "response.create", "input": "hello"}, from_client=True)
+        flow.websocket.messages.append(frame)
+        fake_res = {
+            "masked": b'{"type":"response.create","input":"hello"}',
+            "changed": False,
+            "new_origs": set(),
+            "hit_origs": set(),
+            "count": 0,
+            "new_count": 0,
+            "scan_scope": {},
+            "role_texts": {},
+            "ner_skips": {"budget_exhausted": 1},
+            "ner_metrics": {},
+        }
+        with mock.patch.object(tr, "NER_REQUIRE_COMPLETE", True), \
+             mock.patch.object(tr, "_ws_mask_payload", return_value=(fake_res, "")):
+            asyncio.run(tr.websocket_message(flow))
+        conn = tr._WS_CONNS[flow.id]
+        self.assertTrue(frame.dropped)
+        self.assertTrue(conn.blocked)
+        blocks = [kw for t, kw in self.events if t == "BLOCK"]
+        self.assertEqual(blocks[-1]["reason"], "semantic_incomplete")
+
+    def test_ws_server_restore_error_drops_single_frame_only(self):
+        """服务端还原/重序列化异常只丢当前帧，不能把整条长连接置为 blocked。"""
+        flow = self._handshake()
+        bad = FakeMessage({"type": "response.output_text.delta", "output_index": 0,
+                           "delta": "oops"}, from_client=False)
+        flow.websocket.messages.append(bad)
+        with mock.patch.object(tr, "_restore_sse_data", side_effect=RuntimeError("boom")):
+            asyncio.run(tr.websocket_message(flow))
+        conn = tr._WS_CONNS[flow.id]
+        self.assertTrue(bad.dropped)
+        self.assertFalse(conn.blocked, "服务端还原失败不应永久废弃连接")
+        self.assertEqual(conn.dropped_server, 1)
+        blocks = [kw for t, kw in self.events if t == "BLOCK"]
+        self.assertEqual(blocks[-1]["reason"], "ws_restore_failed")
+        self.assertEqual(blocks[-1]["ws_scope"], "frame")
+
+        good = FakeMessage({"type": "response.output_text.delta", "output_index": 0,
+                            "delta": "recovered"}, from_client=False)
+        flow.websocket.messages.append(good)
+        asyncio.run(tr.websocket_message(flow))
+        self.assertFalse(good.dropped, "后续有效帧仍应正常还原通过")
+
 
 if __name__ == "__main__":
     unittest.main()
