@@ -4,6 +4,18 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [0.24.1] - 2026-12-17
+
+### 更新摘要 / Summary
+
+- 完成 0.24.0 全部更新并补齐多平台发布校验：长连接对话逐条脱敏与还原、截图按片降级与加速、机构名半遮与误遮修正，以及日志结论显示优化。
+- Follows up v0.24.0 with multi-platform CI verification and includes per-frame long-connection masking/restoration, tile-level image degradation, org/name fixes, and accurate log outcomes.
+
+### 修复 / Fixed
+
+- 修复 `tests/test_ner_governor.py::test_long_leaf_still_reaches_inference_on_a_full_bucket` 在 4 核 Linux CI 下因未同步 mock `_NER_BUCKET_CAP_MS` 与按单倍速率充桶导致的失败，并补齐 `GovernorTests` 的令牌桶状态隔离。
+- Fixed `test_long_leaf_still_reaches_inference_on_a_full_bucket` failing on 4-core Linux CI runners due to unmocked `_NER_BUCKET_CAP_MS` and under-filled bucket setup, and added bucket state cleanup to `GovernorTests`.
+
 ## [0.24.0] - 2026-12-17
 
 ### 更新摘要 / Summary

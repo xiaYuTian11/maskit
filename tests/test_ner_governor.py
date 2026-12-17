@@ -151,6 +151,8 @@ class _AlwaysAcquire:
 
 class GovernorTests(unittest.TestCase):
     def setUp(self):
+        with ner._BUCKET_LOCK:
+            self._saved_bucket = dict(ner._BUCKET)
         ner.request_metrics(reset=True)
         ner._SKIP_STATS.pop("global_throttled", None)
         ner._SKIP_STATS.pop("sem_timeout", None)
@@ -159,6 +161,8 @@ class GovernorTests(unittest.TestCase):
 
     def tearDown(self):
         self._deadline_patch.stop()
+        with ner._BUCKET_LOCK:
+            ner._BUCKET.update(self._saved_bucket)
         ner.request_metrics(reset=True)
 
     def _fill_bucket(self, tokens):
@@ -205,6 +209,7 @@ class GovernorTests(unittest.TestCase):
         """一条长文本吃掉大量额度后，紧跟的短请求仍应拿得到额度（不被饿死）。"""
         self._fill_bucket(ner._NER_BUCKET_CAP_MS)
         long_text = "客户张伟在重庆市渝北区龙溪街道办理业务。" * 260      # ≈ 5.7k 字
+        long_text = long_text[: ner.MAX_TEXT_CHARS]  # 单片推理上限 MAX_TEXT_CHARS=4000，2 核容器也能留出后续短请求余量
         est = min(len(long_text) * ner._EST_CPU_MS_PER_CHAR, ner._NER_BUCKET_CAP_MS)
         self.assertTrue(ner._bucket_take(est), "满桶时必须能准入这条长文本")
         ner._bucket_settle(est, est)                                    # 结算：没有超支
@@ -241,21 +246,22 @@ class GovernorTests(unittest.TestCase):
     def test_long_leaf_still_reaches_inference_on_a_full_bucket(self):
         """长文本叶子**必须**能进入推理（0.6.0 修的关键回归点）。
 
-        背景：单条估价 = 字数 × `_EST_CPU_MS_PER_CHAR`（CPU 毫秒/字），而桶容量 = 每秒
-        补充量。若拿**未夹的**估价去 `_bucket_take`，那么超过容量/单价的叶子**永远**
-        拿不到额度 —— 不是"负载降级"，而是"这些文本永久不做语义识别"，用户只看到
+        背景：单条估价 = 字数 × `_EST_CPU_MS_PER_CHAR`（CPU 毫秒/字），而桶容量 = 突发
+        额度 `_NER_BUCKET_CAP_MS`。若拿**未夹的**估价去 `_bucket_take`，那么超过容量/单价的叶子
+        **永远**拿不到额度 —— 不是"负载降级"，而是"这些文本永久不做语义识别"，用户只看到
         计数上涨。
 
         用例刻意不绑定 `MAX_TEXT_CHARS` 与桶容量这两个常量的具体取值（2026-09-30
         分段粒度从 20000 收到 4000 时，旧写法靠"18000 字"同时满足两个前提，一改就红）：
-        改为①文本取满一个段，②把每秒额度压到"估价必然超过容量"的水位。
+        改为①文本取满一个段，②把速率与桶容量都压到"估价必然超过容量"的水位后再充至满桶。
         """
-        self._fill_bucket(ner._NER_BUDGET_MS_PER_S)          # 满桶
         text = "项目进度记录与联系人信息说明，含机构名称、详细地址与业务备注等内容。" * 200
         text = text[: ner.MAX_TEXT_CHARS]
-        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 300):
-            self.assertGreater(len(text) * ner._EST_CPU_MS_PER_CHAR,
-                               ner._NER_BUDGET_MS_PER_S, "用例前提：估价必须超过桶容量")
+        with mock.patch.object(ner, "_NER_BUDGET_MS_PER_S", 300), \
+                mock.patch.object(ner, "_NER_BUCKET_CAP_MS", 300):
+            self._fill_bucket(ner._NER_BUCKET_CAP_MS)  # 满桶（与容量同口径）
+            self.assertGreater(len(text) * ner._est_cpu_ms_per_char(),
+                               ner._NER_BUCKET_CAP_MS, "用例前提：估价必须超过桶容量")
             reached = []
             # 注意：`_decode_chunks` 返回二元组 (entities, complete)，桩必须同形状
             # （第一版只回列表，用例自己报 ValueError，等于白测）。
