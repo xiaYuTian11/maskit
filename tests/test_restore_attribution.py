@@ -210,6 +210,77 @@ class RestoreStatusTests(unittest.TestCase):
         self.assertEqual(restore[0]["restore_status"], "placeholder_rewritten")
 
 
+class OddAlphabetPlaceholderTests(unittest.TestCase):
+    """模型自造 / 抄错后缀的占位符（2026-12-21 真机）。
+
+    真机样本：Gemini 回复里出现 `{{ORGNAME_ykhxjk}}`（后缀带 `y`，不在签发
+    字母表 `bcdfghjkmnpqrstvwxz` 里）和 `{{ORGNAME_mhtpjj}}`（字母表合法但
+    从未签发）。旧行为：`y` 过不了 `_SUFFIX_PAT`，严格/宽松/归因正则全不认 →
+    `placeholder_seen=False`，状态被错记成 `not_mentioned`（「模型没提占位符」），
+    `foreign=0`——真实发生的事（模型自造占位符）在归因里完全消失。
+
+    新契约：
+      1. 归因认得它（placeholder_seen=True → placeholder_rewritten）；
+      2. 计数记进 `foreign`（不是本机签发、绝不还原），且合法后缀不重复计；
+      3. 绝不还原（没有映射可查，原文照旧透传）。
+    """
+
+    def test_shape_detects_odd_alphabet_braced_placeholder(self):
+        self.assertTrue(tr._response_has_placeholder_shape("在 {{ORGNAME_ykhxjk}} 银企互联客户端"))
+        self.assertTrue(tr._response_has_placeholder_shape("{{ORGNAME_ykhxjk}}"))
+        # 合法后缀的本来就认
+        self.assertTrue(tr._response_has_placeholder_shape("{{ORGNAME_mhtpjj}}"))
+
+    def test_odd_alphabet_yields_placeholder_rewritten_status(self):
+        seen = tr._response_has_placeholder_shape("本次在 {{ORGNAME_ykhxjk}} 银企互联客户端")
+        self.assertTrue(seen)
+        self.assertEqual(
+            tr._restore_status_of(masked_count=5, restored_count=0, placeholder_seen=seen),
+            "placeholder_rewritten",
+            "字母表外后缀的模型自造占位符被错归因为 not_mentioned",
+        )
+
+    def test_templates_are_not_placeholder_shape(self):
+        """Jinja 模板 / 单花括号 / 全大写后缀不算占位符（避免重蹈 10-27 假阳性覆辙）。"""
+        for text in ("{{ app_config }}", "{{ user_secret }}", "{{APP_CONFIG}}",
+                     "{ORGNAME_ykhxjk}", "{{ORGNAME_ykhxjk"):
+            self.assertFalse(
+                tr._response_has_placeholder_shape(text),
+                "模板/普通文本被误判成占位符：%r" % text,
+            )
+
+    def test_restore_counts_odd_alphabet_as_foreign_and_never_restores(self):
+        sid = "odd-shape-foreign"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+        text = "在 {{ORGNAME_ykhxjk}} 银企互联客户端，另见 {{ORGNAME_mhtpjj}}。"
+        out = tr.restore(text, sid, final=True)
+        self.assertEqual(out, text, "无映射的占位符必须原样透传，不能猜原文")
+        s = tr._session_get(sid)
+        self.assertEqual(int(s.get("unresolved") or 0), 0,
+                         "字母表外后缀不能被算成「本机签发过、映射丢了」")
+        self.assertEqual(int(s.get("foreign") or 0), 2)
+        self.assertIn("{{ORGNAME_ykhxjk}}", s.get("foreign_samples") or [])
+        self.assertIn("{{ORGNAME_mhtpjj}}", s.get("foreign_samples") or [])
+
+    def test_valid_suffix_foreign_not_double_counted(self):
+        """合法后缀（纯辅音/hex6）第一遍已计数，第五遍不得再计一次。"""
+        sid = "odd-shape-dedup"
+        tr._new_session(sid)
+        self.addCleanup(lambda: tr._drop(sid))
+        tr.restore("见 {{ORGNAME_mhtpjj}}", sid, final=True)
+        s = tr._session_get(sid)
+        self.assertEqual(int(s.get("foreign") or 0), 1, "合法自造占位符被重复计数")
+
+    def test_no_session_orphans_count_odd_alphabet_as_foreign(self):
+        """会话不存在（只计数不还原）的兜底路径同样认字母表外后缀。"""
+        sid = "odd-shape-nosess"
+        tr._count_orphans_without_session(sid, "在 {{ORGNAME_ykhxjk}} 这里")
+        n, _us, f, fsamples = tr._take_orphans_without_session(sid)
+        self.assertEqual((n, f), (0, 1))
+        self.assertIn("{{ORGNAME_ykhxjk}}", fsamples)
+
+
 class EventFieldTests(unittest.TestCase):
     """归因字段必须真的进事件、且进白名单。"""
 

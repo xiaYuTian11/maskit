@@ -7,7 +7,7 @@
 <h1 align="center">Data Maskit</h1>
 
 <p align="center">
-  <strong>Local Privacy Masking & Real-Time Restoration Gateway for LLMs · Physical Redaction + Seamless Stream Restoration · 100% Local & Zero Telemetry</strong>
+  <strong>Local Privacy Masking & Real-Time Restoration Gateway for LLMs · Multi-Protocol & Multi-Entry · OCR Image/Document Redaction · Local NER · Security Audit · 100% Local & Zero Telemetry</strong>
 </p>
 
 <p align="center">
@@ -128,13 +128,38 @@ python engine/panel.py     # default port 5801
 
 ## ✨ Key Highlights
 
-### 🛡️ 1. Deep Text Masking & Multi-turn Consistency
-- **21 Built-in Scanner Rules**: Core privacy & credentials (API Key, bank card, DB connection string, email, ID card, landline, phone) enabled by default; 14 additional rules (PEM keys, JWT, cloud AccessKeys, IP addresses) available with one click;
-- **Custom Wordlists & Regex**: Categorized dictionary management for proprietary terms, codenames, and custom regex;
-- **Sliding-window Placeholder Reuse**: Placeholders stay identical across long conversations. "Alice" receives the same token in turn 1 and turn 20, preserving model reasoning consistency;
-- **Local AI Entity Recognition (NER)**: Lightweight on-device ONNX model detects unstructured Chinese names, organizations, and addresses.
+### 🛡️ 1. Text Masking: 22 Built-in Rules + Custom Wordlists
+- **22 built-in rules, low false positives out of the box**: API Key, bank card, DB connection string, email, ID card, landline, mobile phone, and organization names are on by default; 14 additional rules (PEM private keys, JWT, cloud AccessKeys, private/public IPs, license plates, MAC, IBAN, unified social credit codes, and more) can be enabled with one click;
+- **Custom wordlists & `re:` regex**: tag-grouped dictionary for proprietary terms, names, and codenames with per-entry toggles, whole-word matching, and `re:` regex words; Secret prefixes (`sk-`, `ghp_`, `hf_`…) are configurable, and each built-in rule can be toggled individually to keep directory names and version numbers intact;
+- **Three actions per built-in rule**: Mask (default — replace with a placeholder) / Warn only (leave the text as written — unsafe, for observing false positives) / Block (mask and reject the request);
+- **Stable across turns**: the same value reuses the same placeholder throughout a conversation (e.g. `{{PHONE_bcdfgh}}`), preserving model reasoning and prompt cache; 6-consonant random suffixes discourage arithmetic rewriting of placeholders;
+- **Local playground**: paste any text in the panel to see the masked output, placeholder map, and round-trip restoration — no upstream call, no API key needed.
 
-### Official subscription access (Beta, disabled by default)
+### 🧠 2. Local Semantic Recognition (NER)
+- **Two offline models**: built-in Chinese NER (~98 MB, names, organizations, addresses — ready out of the box) and AstrLink Guard (~36 MB, mixed EN/ZH text, code snippets, English addresses — download on demand), both running locally on CPU via ONNX Runtime;
+- **Dedicated Semantic NER page**: compare, switch and download models; inspect runtime status, degradation counters, cache hit rate, and the effective budget in one place;
+- **Controllable boundaries**: per-request budget, strict mode (block when semantic detection is incomplete), and custom “name field labels” (e.g. tenant / insured / cardholder — short names right after them are no longer skipped); timeouts, skips, and degradations are always counted, never silent.
+
+### 🔌 3. Full-Protocol, Streaming & Long-Lived Connection Takeover
+- **Broad protocol coverage**: OpenAI Chat / Completions / Responses / Assistants, Anthropic Messages (including `count_tokens`), Google Gemini, plus native streams from DashScope, iFlytek Spark, ERNIE, Cohere and more;
+- **Millisecond SSE stream restoration**: event-by-event incremental restoration with cross-chunk buffering keeps the native typewriter feel; tool call arguments are restored too, so agents execute with real values;
+- **Per-frame WebSocket takeover**: Responses long-lived connections (`response.create` / `response.steer` / `response.cancel`) are masked and restored frame by frame; background task polling results are restored as well;
+- **Read-only signed thinking blocks**: Anthropic signed thinking / redacted_thinking blocks are neither scanned nor restored, keeping signatures intact; other reasoning content, body text and tool arguments are processed as usual.
+
+### 🧭 4. Multiple Access Paths — Pick What Fits
+| Access path | Best for | How it works |
+|---|---|---|
+| **Multi-port reverse proxy (default)** | Any client with a configurable Base URL: Cursor, Claude Code, Codex, Pi, OpenCode… | Create one local-port card per upstream in Clients and copy its Base URL; 11 provider presets built in (OpenAI, Anthropic, Gemini, DeepSeek, Qwen, Kimi, GLM, Volcengine Ark, Hunyuan, Qianfan, SiliconFlow) |
+| **Explicit proxy / local capture** | Tools that cannot change their Base URL | Switch capture mode under Settings → Advanced between reverse proxy, explicit proxy, and local capture |
+| **Official subscription channel (Beta)** | Official-subscription CLIs that cannot change Base URL (e.g. Antigravity / agy) | One click on Subscriptions generates a scoped CLI wrapper and combined CA bundle; affects only that tool, leaves the system proxy untouched, and restores on disable |
+| **Browser extension (Chrome / Edge)** | ChatGPT, Claude, DeepSeek web apps | The extension routes web requests through the local engine; chats and uploaded documents are masked and restored in stream |
+| **File Workbench** | Word / PPT / Excel / text / PDF / image files | Scan locally → confirm replacements one by one → download masked copies (see item 5) |
+| **Docker / LAN** | Team, NAS, or server-shared gateways | Embedded Web Console, multi-arch images, access-token protection, and LAN binding |
+| **Placeholder Skill bundle** | Coding assistants such as Claude Code / Cursor / Codex | Download from the Clients page so models treat placeholders as opaque markers: never invent, split, or replace them |
+
+<details>
+<summary><b>📡 Click to expand: Official subscription channel (Beta, off by default)</b></summary>
+<br />
 
 - For official subscription clients that cannot change their Base URL. Enabling the feature on the subscription page only configures access; **the top-right switch starts or pauses all proxy channels together**. There is no second start/stop entry point.
 - The dedicated listener defaults to `127.0.0.1:5803` (an unused high port can be configured through `subscription_proxy.port`). The existing explicit `5802`, reverse ports, LAN binding, and egress are unchanged. Port or egress failures affect only the subscription channel and have separate error reporting.
@@ -142,27 +167,35 @@ python engine/panel.py     # default port 5801
 - Settings persist across restarts. App restarts follow Auto-start Proxy; automatic access after a computer reboot also requires Launch at Startup. No separate subscription start is needed. Pausing explicitly rejects requests; quitting leaves no background proxy, and disabling restores backed-up CLI files.
 - Local engines on Windows, Linux, and macOS can use this channel in reverse or explicit mode. Beta does not enable it alongside local transparent capture, avoiding re-interception of the new child process and global-network side effects. **One-click subscription access is not yet supported for Docker or remote panels**: container loopback addresses and certificate paths are not host paths. Do not publish this listener or expose it publicly. Existing reverse-proxy and browser-extension access remain available there.
 - Users of the experimental shared `5802` wrappers must first disable and restore them, then enable again to generate fresh wrappers. See `SECURITY.md` for signed reasoning, images, and protocol limits. Beta does not imply every client/platform has passed real-device certification.
+</details>
 
-### 🖼️ 2. On-Device Multimodal Masking (OCR Entity-Level Redaction)
-- **Universal Multi-Format Coverage**: Chat screenshots, browser extension uploads, Word (`.docx`) embedded pictures, and scanned/vector PDF pages;
-- **Entity-Level Precise Redaction**: Targets only sensitive strings with physical blacked-out pixel masking, **leaving structural labels (e.g. "Name:", "Phone:", "Dept:") intact** so models understand layouts;
-- **PDF Text Layer Sanitization**: Sensitive PDF pages are rasterized and masked, while underlying invisible text layers are stripped (preventing copy-paste leaks). Clean pages retain crisp vector text;
-- **Physical & Non-Restorable by Design**: Images are permanently masked before upload (models cannot answer with secrets they never saw); uses an optional, on-demand **RapidOCR + ONNX Runtime** local engine with sha256 verification.
+### 🖼️ 5. On-Device Multimodal Redaction (OCR Entity-Level Physical Masking)
+- **Universal multi-format coverage**: terminal screenshots, images and documents uploaded through the browser extension, Word (`.docx`) embedded pictures, and scanned/vector PDF pages;
+- **Entity-level precise redaction**: only sensitive strings (phones, ID numbers, emails…) are blacked out while **structural labels like "Name:", "Phone:", "Dept:" stay intact** so models still understand the layout;
+- **PDF text-layer sanitization**: sensitive pages are rasterized and masked with their hidden text layers stripped (no copy-paste leaks); clean pages keep crisp vector text; document metadata, annotations, form values, bookmarks, and text attachments are scanned as well;
+- **Tile-level degradation**: long screenshots are recognized in tiles; only the unreadable strip is covered, and an unreadable image becomes a short "image omitted" notice; failure policy selectable among `tile` / `whole` / `placeholder` / `block`;
+- **Optional local OCR engine**: RapidOCR + ONNX Runtime installed on demand with automatic verification and rollback, loopback-only by default; masking is physical and **not restorable**;
+- **File Workbench**: drop Word / PowerPoint / Excel / plain text / PDF / images for local scanning; review and replace findings one by one, with rectangle and brush tools for PDFs and images; results download via one-time links, same page on desktop and Docker, history stores only masked file names and counters.
 
-### 🌐 3. Universal Developer Tool Compatibility
-- **All Coding Assistants**: Cursor, Claude Code, Codex, Pi, OpenCode, Aider, and any tool/SDK supporting custom Base URLs;
-- **Browser Extension (Chrome / Edge)**: Seamless privacy masking and typewriter stream restoration for ChatGPT, Claude, and DeepSeek web versions, including direct attachment masking;
-- **Millisecond SSE Stream Takeover**: Incremental chunk-by-chunk token reassembly preserves native typewriter responsiveness without lag.
+### 🕵️ 6. Security Audit Center (Response-Side Threat Detection)
+- **7 audit signals**: S1 error leak, S2 identity swap (requested vs. returned model mismatch), S3 tool-call rewrite, S4 SSE anomaly, S6 response poisoning, S7 cross-request pollution, S9 dangerous action;
+- **Passive audit + active probing**: passive audit derives signals from live traffic; active probes issue isolated verification requests on demand (severity threshold configurable); three audit tiers: Clean record (default) / Record more / Strict guard;
+- **Risky-action timeline**: flags destructive commands such as root deletion, disk formatting, database drops, and fork bombs; records by default, with optional per-channel response blocking and a command allowlist;
+- The Audit Center is an observation and defense layer independent of masking: it neither replaces masking rules nor alters the masking pipeline.
 
-### 🔒 4. 100% Local Processing & High Availability
-- **No Untrusted Root CA Required**: Standard local reverse proxy architecture avoids installing self-signed root certificates;
-- **Pause Fallback**: While the app is running, pausing the existing proxy defaults to plaintext direct forwarding (explicit rejection is configurable). Quitting closes all listeners. Paused subscription requests are always blocked, never silently sent unmasked;
-- **Zero Telemetry & Compliance**: Runs 100% locally with zero external telemetry or user tracking; credentials are saved as hashes only.
+### 📊 7. Observability, Statistics & Cost Overview
+- **Intercept logs**: per-request masked / restored / passed / blocked / error events and details (with CoT reasoning analysis and live highlight comparison); noise (pass-through, skips) hidden by default with one-click expansion;
+- **Pre-egress re-check**: re-scans the masked request for any residual original values; blocks or records according to configuration, and logs when a check is skipped for budget;
+- **Statistics & cost**: request, mask, and restore counts, alert and audit trends, token usage and cost estimates (built-in price table + online catalog sync + custom overrides);
+- **Three log privacy modes**: Minimal (no plaintext on disk) / Local detailed / 15-minute diagnostic; credentials are always stored as hashes only; diagnostic bundles are generated locally and previewable before sharing.
 
-### 📄 5. File Workbench (Word / PDF / Images / Text)
-- **On-device scan, review and edit**: drop in Word, PowerPoint, Excel, plain text, PDF, or images; findings can be replaced or kept one by one, and history stores only masked file names and counters;
-- **Visual redaction**: page-by-page preview for PDFs and images with rectangle and brush tools; sensitive pages are rasterized so text cannot be copied, while clean pages stay untouched where possible;
-- **Controlled output**: unscanned embedded objects are stripped by default, PDF document info can be cleared, and the result downloads through a one-time link on both desktop and Docker.
+### 🔧 8. High Availability & Safety Nets
+- **Fail-closed circuit breaker**: pipeline errors return 503 and oversized bodies return 413 — a request that may be unmasked is never allowed to leave; strict mode also blocks incomplete semantic detection;
+- **Three stop modes**: when the proxy is stopped, choose between error response, plaintext direct fallback (never lose connectivity), or hard block;
+- **No self-signed root CA needed**: the default reverse-proxy architecture requires no OS-level CA import; the subscription channel uses a scoped CLI wrapper and combined CA bundle without touching the system trust store;
+- **Upstream connection optimizations**: opt-in per-upstream process-level connection pooling (reuses TCP + TLS handshakes), connect/handshake budgets, and a response-stream idle guard (trips only after 120 s with no bytes, so long generations are untouched);
+- **Automatic config backup & rollback**: every save is backed up, the latest 10 are kept, rollback in one click;
+- **100% local & zero telemetry**: no telemetry, tracking, or cloud reporting; credentials stored as hash digests only; control-plane APIs enforce token and Origin checks; UI supports Chinese/English and light/dark themes.
 
 ---
 
@@ -170,6 +203,8 @@ python engine/panel.py     # default port 5801
 
 Simply point your tool's **API Base URL** to Maskit's local port:
 > Default ports: OpenAI protocol `http://127.0.0.1:18701/v1` ｜ DeepSeek protocol `http://127.0.0.1:18702/v1` ｜ Anthropic protocol `http://127.0.0.1:18703` ｜ Gemini public API `http://127.0.0.1:18704`
+
+> For the official subscription channel, File Workbench, Docker shared gateway, and Placeholder Skill bundle, see item 4 of Key Highlights above. Below are the 5 most common client setups.
 
 ### 1. Cursor
 Open Cursor → `Settings` → `Models`:

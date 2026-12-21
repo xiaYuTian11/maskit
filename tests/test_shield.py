@@ -512,6 +512,135 @@ class ShieldEngineTests(unittest.TestCase):
         out3 = tr._extract_chat_dialog(js3.encode("utf-8"), 4000)
         self.assertEqual(out3, "【助手思考】\n思考\n\n【助手】\n正文")
 
+    def test_dialog_extracts_responses_api(self):
+        """OpenAI Responses API（/v1/responses）请求/响应也要抽出对话，而不是空串。
+        Codex 等客户端走 input/output 字段；此前只认 messages/choices/content，
+        请求与回复都抽空，详情弹窗只能回退显示整包原始 JSON/SSE 预览。"""
+        req = {
+            "model": "test-model",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "你好啊"}]},
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "不该当用户消息"}],
+                 "encrypted_content": "xxx"},
+            ],
+        }
+        self.assertEqual(tr._extract_chat_dialog(json.dumps(req, ensure_ascii=False)),
+                         "【用户】\n你好啊")
+        resp = {
+            "id": "resp_1", "object": "response", "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "先想一想"}]},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "你好呀"}]},
+            ],
+        }
+        self.assertEqual(tr._extract_chat_dialog(json.dumps(resp, ensure_ascii=False), 4000),
+                         "【助手思考】\n先想一想\n\n【助手】\n你好呀")
+
+    def test_dialog_survives_long_responses_sse_preamble(self):
+        """Responses API 流式首包（tools 清单 + encrypted_content）可超 64KB，
+        正文 delta 在后面；对话抽取窗口必须越得过去，不能抽成空串。
+        同时覆盖 reasoning_summary delta 与单行压缩 event/data 两种形态。"""
+        tools = [
+            {"type": "function", "name": f"edit_file_{i}",
+             "description": "Edit the contents of a file by finding and replacing exact text." * 8,
+             "parameters": {"type": "object", "properties": {"oldString": {"type": "string"}}}}
+            for i in range(120)
+        ]
+        ev_created = 'event: response.created\ndata: ' + json.dumps(
+            {"type": "response.created", "sequence_number": 0,
+             "response": {"id": "resp_1", "tools": tools, "output": []}})
+        ev_think = 'event: response.reasoning_summary_text.delta\ndata: ' + json.dumps(
+            {"type": "response.reasoning_summary_text.delta", "delta": "思考"})
+        ev_answer = 'event: response.output_text.delta\ndata: ' + json.dumps(
+            {"type": "response.output_text.delta", "delta": "答案"})
+        sse = "\n\n".join([ev_created, ev_think, ev_answer]) + "\n\n"
+        self.assertGreater(len(ev_created), tr._PREVIEW_SRC_MAX,
+                           "首包必须超过旧的 64KB 窗口才有回归意义")
+        self.assertEqual(tr._extract_chat_dialog(sse, 4000),
+                         "【助手思考】\n思考\n\n【助手】\n答案")
+        # 网关把 event 与 data 压到同一行：仍要能解析
+        compact = ev_created.replace("\ndata:", " data:") + " " + \
+            ev_think.replace("\ndata:", " data:") + " " + ev_answer.replace("\ndata:", " data:")
+        self.assertEqual(tr._extract_chat_dialog(compact, 4000),
+                         "【助手思考】\n思考\n\n【助手】\n答案")
+
+    def test_restore_summary_dialog_uses_wide_window(self):
+        """RESTORE 事件落库的 dialog 不能因 SSE 首包超过预览窗口就被截空。"""
+        tools = [
+            {"type": "function", "name": f"edit_file_{i}",
+             "description": "Edit the contents of a file by finding and replacing exact text." * 8,
+             "parameters": {"type": "object", "properties": {"oldString": {"type": "string"}}}}
+            for i in range(120)
+        ]
+        sse = ('event: response.created\ndata: ' + json.dumps(
+            {"type": "response.created", "response": {"id": "resp_1", "tools": tools}}) + '\n\n'
+            'event: response.output_text.delta\ndata: ' + json.dumps(
+                {"type": "response.output_text.delta", "delta": "格式化后的回复"}) + '\n\n')
+        sid = "dlg-responses-wide"
+        tr._new_session(sid)
+        captured = []
+        old_emit = tr._emit
+        try:
+            tr._emit = lambda typ, **kw: captured.append((typ, kw))
+            flow = SimpleNamespace(response=SimpleNamespace(status_code=200, content=b""),
+                                   metadata={})
+            tr._emit_restore_summary(flow, sid, "api.example.invalid", "POST", "/v1/responses", {},
+                                     ok=True, streamed_text=sse, stream_actual="stream")
+        finally:
+            tr._emit = old_emit
+        restores = [kw for typ, kw in captured if typ == "RESTORE"]
+        self.assertTrue(restores)
+        self.assertEqual(restores[-1].get("dialog"), "【助手】\n格式化后的回复")
+
+    def test_stream_dialog_falls_back_to_tail_after_retention_cap(self):
+        """超长流前 256KB 全被首包吃掉时，对话抽取必须能从流尾窗口补出正文。"""
+        def run():
+            captured = {}
+            old_emit = tr._emit
+            old_cap = tr._SSE_KEEP_MAX
+            old_tail = tr._DIALOG_TAIL_MAX
+            old_reload = tr._maybe_reload
+            try:
+                tr._maybe_reload = lambda force=False: None
+                tr._emit = lambda typ, **kw: captured.update({typ: kw})
+                tr._DIALOG_TAIL_MAX = 300
+                tr._SSE_KEEP_MAX = 200
+                flow = self._flow("api.openai.com", "/v1/responses", {
+                    "input": "hi", "stream": True,
+                })
+                _drive_request(flow)
+                sid = flow.metadata["session_id"]
+                flow.response = SimpleNamespace(
+                    headers={"content-type": "text/event-stream"},
+                    status_code=200, content=b"",
+                )
+                stream = tr._sse_stream_factory(
+                    flow, sid, "api.openai.com", "POST", "/v1/responses", {})
+                pre = ('event: response.created\ndata: ' + json.dumps({
+                    "type": "response.created",
+                    "response": {"id": "resp_1", "tools": [
+                        {"type": "function", "name": "x", "description": "D" * 300}]},
+                }) + '\n\n').encode()
+                ans = ('event: response.output_text.delta\ndata: ' + json.dumps(
+                    {"type": "response.output_text.delta", "delta": "尾部正文"},
+                    ensure_ascii=False) + '\n\n').encode()
+                stream(pre)
+                stream(ans)
+                stream(b"")
+                tr.aux_drain()
+                ev = captured.get("RESTORE") or {}
+                self.assertEqual(ev.get("dialog"), "【助手】\n尾部正文")
+            finally:
+                tr._emit = old_emit
+                tr._SSE_KEEP_MAX = old_cap
+                tr._DIALOG_TAIL_MAX = old_tail
+                tr._maybe_reload = old_reload
+        run()
+
     def test_error_hook_classifies_cancel_and_dns(self):
         """error() 分类回归：Client disconnected→CANCEL（非故障）；getaddrinfo→DNS_ERROR；
         其余→ERR。曾全部记 ERR 计入 alerts，正常取消也被当异常。"""

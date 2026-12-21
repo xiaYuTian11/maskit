@@ -171,6 +171,9 @@ class WsTurn:
     unresolved: int = 0
     status: str = "in_progress"
     restored_text: list[str] = field(default_factory=list)
+    # Responses WS 同时会逐帧下发思考；与正文分开记账，RESTORE 详情才能分段显示。
+    reasoning_text: list[str] = field(default_factory=list)
+    reasoning_summary: list[str] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
     response_id: str = ""
     frames: int = 0
@@ -188,6 +191,20 @@ class WsTurn:
 
     def text(self, limit: int | None = None) -> str:
         value = "".join(self.restored_text)
+        return value[:limit] if limit is not None else value
+
+    def add_reasoning_text(self, text: str, summary: bool = False) -> None:
+        if not text:
+            return
+        attr = "reasoning_summary" if summary else "reasoning_text"
+        items = getattr(self, attr)
+        items.append(text)
+        joined = "".join(items)
+        if len(joined) > 64 * 1024:
+            setattr(self, attr, [joined[:64 * 1024]])
+
+    def thinking(self, limit: int | None = None) -> str:
+        value = "".join(self.reasoning_text) or "".join(self.reasoning_summary)
         return value[:limit] if limit is not None else value
 
 

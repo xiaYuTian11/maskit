@@ -4,6 +4,20 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [Unreleased]
+
+### 更新摘要 / Summary
+
+- 机构名误报减少：日志里“获取银行”“如果银行”这类普通说法不再被当成机构名打码；模型自己编造占位符后缀时，日志会正确归因为“占位符被改写”，不再显示成“模型没提占位符”。
+- Fewer false alarms on organization names such as ordinary phrases ending in "bank", and model-invented placeholder suffixes are now attributed as "placeholder rewritten" instead of "not mentioned".
+
+### 修复 / Fixed
+
+- 收紧机构名规则的误报：把「获取银行」「如果银行」「前置机连不上银行」这类句子碎片挡在规则外，英文规则不再跨行拼出 `WinDDK Company`、也不再命中 `Name Company` 这类文档列头，减少上下文噪声。
+- Tightened the organization-name rule to skip sentence fragments such as "获取银行" / "前置机连不上银行" and English column headers that were matched across lines or as field labels, cutting context noise.
+- 模型自造或抄错后缀的占位符（如 `{{ORGNAME_ykhxjk}}`）现会计入“外来占位符”并归因为“占位符被改写”，不再错记为“模型没提占位符”；仍只统计、不还原。
+- Placeholders whose suffix falls outside the issued alphabet (e.g. `{{ORGNAME_ykhxjk}}`) are now counted as foreign and attributed as "placeholder rewritten" instead of "not mentioned"; they are still never restored.
+
 ## [0.24.1] - 2026-12-17
 
 ### 更新摘要 / Summary

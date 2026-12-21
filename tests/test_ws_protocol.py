@@ -71,6 +71,18 @@ class ConnectionStateTests(unittest.TestCase):
         turn.add_restored_text("tail")
         self.assertTrue(turn.text().endswith("tail"))
 
+    def test_reasoning_text_is_bounded_and_prefers_raw(self):
+        conn = wp.WsConnection(flow_id="f", conn_sid="sid")
+        turn = conn.begin_turn()
+        turn.add_reasoning_text("摘要", summary=True)
+        self.assertEqual(turn.thinking(), "摘要")
+        turn.add_reasoning_text("原始思考")
+        self.assertEqual(turn.thinking(), "原始思考")
+        turn.add_reasoning_text("x" * (80 * 1024))
+        self.assertLessEqual(len(turn.thinking()), 64 * 1024)
+        turn.add_reasoning_text(" 尾", summary=True)
+        self.assertLessEqual(len(turn.thinking()), 64 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

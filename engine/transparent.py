@@ -951,9 +951,18 @@ RULES = [
     # 主语与介词一起消失。要求前面是标点/空白/行首/引号，主体就不会跨词。
     # 代价：「就职于XX有限公司」这种无标点句式不命中 —— 那是 NER 的活，
     # 且错吃动词比漏一条更糟（会改坏语义）。
+    #
+    # 2026-12-21 收紧：前缀字符类由「除标点外任意 2-40 字」收窄为**机构名可能
+    # 出现的字符**（汉字/字母/数字/`·`/`&`）。原字符类连 `*`、引号、`↔` 都吃，
+    # 真机一次请求 25 个 ORG_NAME 里 19 个是「XX银行」句子碎片（获取银行、
+    # 如果银行、确认银行、对比银行、前置机连不上银行……），其中带 `**`/引号
+    # 的形态（`**银行`、`后台“银行`、`符合**银企互联客户端↔银行`）直接由
+    # 字符类挡掉；纯文字的碎片交给 `_org_name_rule_ok` 做语法过滤。
+    # 上下文里满是 `{{ORGNAME_xxxxxx}}` 还会诱发模型照猫画虎自造占位符
+    # （实测 {{ORGNAME_ykhxjk}} / {{ORGNAME_mhtpjj}}），所以这层误报必须压掉。
     (re.compile(
         r"(?:(?<=[\s，。；：、！？,.;:!?\"'（(\[【《])|^)"
-        r"[^\s，。；：、！？,.;:!?\"'（）()\[\]【】《》{}]{2,40}"
+        r"[A-Za-z0-9\u4e00-\u9fff·&]{2,40}"
         r"(?:有限责任公司|股份有限公司|有限公司|分公司|子公司|集团|控股|医院|大学|学院|"
         r"研究院|研究所|事务所|工作室|基金会|协会|学会|合作社|银行|证券|保险)",
     ), "ORG_NAME", 0),
@@ -961,11 +970,16 @@ RULES = [
     # 内置中文 BERT 也不管英文——英文机构名是两个后端的共同盲区。
     # 只认**法定实体后缀**（Corporation / Ltd / Inc / GmbH …），并要求每个词首字母大写：
     # `the company` / `our corporation` 这类普通表达因此不会命中。
+    #
+    # 2026-12-21 收紧：词间只认同一行内的空格/制表符（`[ \t]+`，原为 `\s+`）。
+    # 真机 WinDDK 日志里的 `WinDDK\r\nCompany` 就是靠 `\s+` 跨行拼出的假机构名；
+    # 同一行的列头 `Name                       Company` 由 `_org_name_rule_ok`
+    # 的词头黑名单（name/the/...）挡掉。
     (re.compile(
         r"(?<![A-Za-z0-9])"
-        r"[A-Z][A-Za-z0-9&.\-']*(?:\s+(?:&\s+)?[A-Z][A-Za-z0-9&.\-']*){0,4}\s+"
+        r"[A-Z][A-Za-z0-9&.\-']*(?:[ \t]+(?:&[ \t]+)?[A-Z][A-Za-z0-9&.\-']*){0,4}[ \t]+"
         r"(?:Corporation|Incorporated|Company|Limited|Holdings|Group|Partners|"
-        r"Ltd\.?|Inc\.?|LLC|L\.L\.C\.|Corp\.?|Co\.|GmbH|AG|S\.A\.|Pty\.?\s+Ltd\.?)"
+        r"Ltd\.?|Inc\.?|LLC|L\.L\.C\.|Corp\.?|Co\.|GmbH|AG|S\.A\.|Pty\.?[ \t]+Ltd\.?)"
         r"(?![A-Za-z0-9])",
     ), "ORG_NAME", 0),
     # 港澳通行证：仅 H 开头 8 位（曾含 M——M+8 位数字与日期/变量名
@@ -2455,6 +2469,91 @@ def _uscc_ok(orig: str) -> bool:
         return False
 
 
+# ── ORG_NAME 规则误报护栏（2026-12-21）─────────────────────────────────────
+# 真机事件（agy/Gemini 长对话）：一次请求 ORG_NAME 打了 25 个码，其中 19 个是
+# 「XX银行」句子碎片——获取银行 / 如果银行 / 确认银行 / 对比银行 /
+# 前置机连不上银行 / 服务端无法与银行 / 所以看门狗当作临时保险……真正像机构名
+# 的只有「中国工商银行」「四川省遂宁经济开发区支行」两条（后者还是 NER 的 ORG）。
+# 上下文里遍地 `{{ORGNAME_xxxxxx}}` 反而让模型学会这个格式、自己编出
+# `{{ORGNAME_ykhxjk}}` / `{{ORGNAME_mhtpjj}}` 来指代“银行”。
+#
+# 护栏只挡「语法上几乎不可能是机构名」的句子碎片，不做「像名词才放行」的正面
+# 判定——漏遮机构名是不可逆的，宁可多留几条真名。三类判据：
+#   1. 前缀含句子虚词/否定/能愿词/高频动词（如果/所以/无法/获取/确认/…）；
+#   2. 前缀含「的了吗呢吧」等结构/语气助词；
+#   3. 前缀以虚词开头（由/在/是/把/被/…）。
+# 英文规则另加：第一个词是文档列头/泛词（Name / the / our / …）→ 不是机构名。
+# 判据必须与脱敏/复检/响应扫描/出口复检四处**同一套**（见 `_org_name_rule_ok`
+# 的调用点）——只改一处就会像 SECRET 当年那样出现「第二套口径」。
+_ORG_NAME_CN_SUFFIX_RX = re.compile(
+    r"(?:有限责任公司|股份有限公司|有限公司|分公司|子公司|集团|控股|医院|大学|学院|"
+    r"研究院|研究所|事务所|工作室|基金会|协会|学会|合作社|银行|证券|保险)$"
+)
+_ORG_NAME_CN_BAD_WORDS = (
+    # 连词/副词/句式词
+    "如果", "假如", "若是", "那么", "因为", "所以", "但是", "虽然", "然而", "而且",
+    "或者", "以及", "并且", "不过", "只要", "只有", "除非", "无论", "即使", "哪怕",
+    "要么", "既然", "其实", "此外", "另外", "同时", "然后", "于是", "因此", "从而",
+    "比如", "例如", "包括", "等等", "之类",
+    # 否定/能愿/代词
+    "无法", "未能", "不能", "不会", "不要", "不是", "没有", "并未", "尚未", "是否",
+    "能否", "可否", "可以", "可能", "应该", "必须", "需要", "能够",
+    "我们", "你们", "他们", "她们", "咱们", "自己", "这个", "那个", "这些", "那些",
+    "这里", "那里", "这样", "那样", "每个", "各个", "某个", "任何", "所有", "有些",
+    "一些", "什么", "怎么", "怎样", "为何", "为什么",
+    # 高频动词/系统词（真机误报里出现过的）
+    "获取", "确认", "对比", "联系", "符合", "送达", "意味", "说明", "当作",
+    "请求", "服务端", "客户端", "后台", "日志", "本地", "机器", "前置机", "看门狗",
+    "临时", "单个", "多个", "连不上", "排查", "提示", "报错",
+)
+_ORG_NAME_CN_BAD_CHARS = frozenset("的了呢吗吧啊呀哦嗯嘛哇")
+_ORG_NAME_CN_BAD_LEAD = frozenset("由在是把被并而但或及与非别没未不很已就也还又再之其此该各")
+_ORG_NAME_EN_SUFFIX_RX = re.compile(
+    r"[ \t]+(?:Corporation|Incorporated|Company|Limited|Holdings|Group|Partners|"
+    r"Ltd\.?|Inc\.?|LLC|L\.L\.C\.|Corp\.?|Co\.|GmbH|AG|S\.A\.|Pty\.?[ \t]+Ltd\.?)$"
+)
+_ORG_NAME_EN_DENY_FIRST = frozenset({
+    "name", "the", "our", "your", "my", "this", "that", "its", "their", "company",
+    "file", "path", "type", "model", "vendor", "product", "manufacturer",
+    "version", "date", "author", "owner", "user", "title", "description",
+    "driver", "provider", "publisher", "developer", "copyright", "license",
+    "notice", "table", "page", "section", "chapter", "note", "notes",
+    "example", "examples",
+})
+
+
+def _org_name_rule_ok(orig):
+    """ORG_NAME 规则命中的值是否是「像机构名」的片段（2026-12-21 误报护栏）。
+
+    返回 False 的命中不脱敏、也不计告警（脱敏/复检/响应扫描/出口复检四处同口径）。
+    只挡明显句子碎片；不做正面白名单，避免漏遮真机构名。
+    """
+    if not isinstance(orig, str) or not orig:
+        return False
+    if "\n" in orig or "\r" in orig:
+        # 机构名不会跨行（英文规则的 `[ \t]+` 已挡在匹配层，这里再兜一道）
+        return False
+    if _ORG_NAME_CN_SUFFIX_RX.search(orig):
+        prefix = _ORG_NAME_CN_SUFFIX_RX.sub("", orig, count=1)
+        if not prefix:
+            return False
+        if any(ch in _ORG_NAME_CN_BAD_CHARS for ch in prefix):
+            return False
+        if prefix[0] in _ORG_NAME_CN_BAD_LEAD:
+            return False
+        for w in _ORG_NAME_CN_BAD_WORDS:
+            if w in prefix:
+                return False
+        return True
+    m = _ORG_NAME_EN_SUFFIX_RX.search(orig)
+    if m:
+        words = orig[:m.start()].split()
+        first = words[0].strip("&.-'").lower() if words else ""
+        if first in _ORG_NAME_EN_DENY_FIRST:
+            return False
+    return True
+
+
 def _prefix_secret_regex():
     global _prefix_rx_cache, _prefix_rx_key
     key = tuple(SECRET_PREFIXES)
@@ -3391,6 +3490,9 @@ def _mask_egress_label_matchers():
             return _MASK_EGRESS_LABEL_RX
         try:
             validators = {
+                # ORG_NAME 的语法护栏（2026-12-21 收紧误报）：复检必须与脱敏同口径，
+                # 否则规则已经拒遮的「获取银行」这类句子碎片会被当成「规则会遮」→ 误报泄漏。
+                "ORG_NAME": _org_name_rule_ok,
                 "CARD": _card_ok,
                 "IDCARD": _idcard_ok,
                 "PHONE": _phone_ok,
@@ -5379,30 +5481,120 @@ def _body_preview(raw, limit=1200, total_len=None):
     return text
 
 
-def _msg_text(content):
-    """把 message.content（str 或 content blocks）抽成纯文本。"""
+def _msg_text(content, skip_tool_results=False):
+    """把 message.content（str 或 content blocks）抽成纯文本。
+
+    兼容各协议的 content 形态：
+    - OpenAI Chat / Responses / Anthropic / Gemini：str 或 [{"text": "..."}]
+    - OpenAI Assistants：{"type": "text", "text": {"value": "..."}}
+    - Anthropic tool_result：{"content": [{"type": "text", "text": "..."}]}
+    - 拒答块：{"refusal": "..."}
+    未知对象返回空串而不是 str(dict)，避免把结构 JSON 当正文显示。
+    skip_tool_results=True 时跳过工具结果块（供「用户问题」摘要使用，
+    不把整段工具输出塞进对话；脱敏归因仍用默认 False 保留全部文本）。
+    """
     if content is None:
         return ""
     if isinstance(content, str):
         return content
+    if isinstance(content, dict):
+        if skip_tool_results and str(content.get("type") or "") in (
+                "thinking", "redacted_thinking", "tool_use", "tool_result",
+                "image", "input_image", "image_url", "input_audio",
+                "audio", "document"):
+            return ""
+        t = content.get("text")
+        if isinstance(t, dict):
+            v = t.get("value")
+            return v if isinstance(v, str) else ""
+        if isinstance(t, str):
+            return t
+        ref = content.get("refusal")
+        if isinstance(ref, str) and ref:
+            return ref
+        v = content.get("value")
+        if isinstance(v, str) and v:
+            return v
+        c = content.get("content")
+        if isinstance(c, (str, list, dict)):
+            return _msg_text(c, skip_tool_results=skip_tool_results)
+        return ""
     if isinstance(content, list):
         parts = []
         for blk in content:
             if isinstance(blk, str):
-                parts.append(blk)
+                if blk:
+                    parts.append(blk)
             elif isinstance(blk, dict):
-                t = blk.get("text") or blk.get("content") or ""
+                if skip_tool_results and str(blk.get("type") or "") in (
+                        "thinking", "redacted_thinking", "tool_use", "tool_result",
+                        "image", "input_image", "image_url", "input_audio",
+                        "audio", "document"):
+                    continue
+                t = blk.get("text")
+                if isinstance(t, dict):
+                    # OpenAI Assistants 消息块：text.value
+                    val = t.get("value")
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+                        continue
                 if isinstance(t, str) and t:
                     parts.append(t)
+                    continue
+                ref = blk.get("refusal")
+                if isinstance(ref, str) and ref:
+                    parts.append(ref)
+                    continue
+                c = blk.get("content")
+                if isinstance(c, str) and c:
+                    parts.append(c)
+                elif isinstance(c, (list, dict)):
+                    nested = _msg_text(c, skip_tool_results=skip_tool_results)
+                    if nested:
+                        parts.append(nested)
         return "\n".join(parts)
     return str(content)
+
+
+def _assistant_dialog_sections(reasoning_parts=None, content_parts=None):
+    """把思考与正文分段；事件详情弹窗与 WS RESTORE 共用同一口径。"""
+    sections = []
+    thinking = "".join(x for x in (reasoning_parts or []) if isinstance(x, str))
+    answer = "".join(x for x in (content_parts or []) if isinstance(x, str))
+    if thinking.strip():
+        sections.append(f"【助手思考】\n{thinking.strip()}")
+    if answer.strip():
+        sections.append(f"【助手】\n{answer.strip()}")
+    return sections
+
+
+def _fit_dialog_lines(lines, limit):
+    if not lines:
+        return ""
+    out = "\n\n".join(lines)
+    if len(out) > limit:
+        return out[:limit] + f"…(+{len(out) - limit}字)"
+    return out
 
 
 def _extract_chat_dialog(raw, limit=4000):
     """从请求/响应 body 抽出「对话内容」便于日志阅读。
 
-    请求：只保留 user/assistant 消息（跳过 system 长指令）。
-    响应：JSON choices 或 SSE data 行里的 assistant 文本。
+    请求：只保留 user 消息（跳过 system 长指令），但按协议提取全部用户轮次。
+    响应：从各供应商的 JSON / SSE / NDJSON 里还原 assistant 思考与正文。
+
+    覆盖的协议形态（与 _sse_text_slots / extract_usage 的支持面保持一致）：
+    - OpenAI Chat Completions（含旧版 Completions 的 prompt / choices[].text）
+    - OpenAI Responses API（请求 input、output、SSE delta/.done/completed）
+    - OpenAI Assistants（thread.message.delta/.completed、消息对象的 text.value）
+    - Anthropic Messages（content blocks、message_start/content_block_start/delta）
+    - Google Gemini / CCPA（contents、candidates、thought parts）
+    - 阿里云 DashScope 原生（input.messages/prompt、output.choices/output.text）
+    - 讯飞星火（payload.message.text、payload.choices.text[]）
+    - 百度 ERNIE 原生（result + is_end/is_truncated）
+    - Cohere v1/v2（message/chat_history/text、content-delta、text-generation）
+    - Ollama /api/chat 与 /api/generate（JSON 与 NDJSON，message/response/thinking）
+    - Bedrock Titan（inputText / results[].outputText）、HuggingFace（inputs / generated_text）
     返回可读纯文本，不是整包 JSON。
     """
     if raw is None:
@@ -5414,17 +5606,6 @@ def _extract_chat_dialog(raw, limit=4000):
     text = text.strip()
     if not text:
         return ""
-
-    def _assistant_sections(reasoning_parts=None, content_parts=None):
-        """Keep model thinking and final answer separate in the event dialog."""
-        sections = []
-        thinking = "".join(x for x in (reasoning_parts or []) if isinstance(x, str))
-        answer = "".join(x for x in (content_parts or []) if isinstance(x, str))
-        if thinking.strip():
-            sections.append(f"【助手思考】\n{thinking.strip()}")
-        if answer.strip():
-            sections.append(f"【助手】\n{answer.strip()}")
-        return sections
 
     def _collect_gemini_parts(parts_obj):
         t_parts, a_parts = [], []
@@ -5441,138 +5622,523 @@ def _extract_chat_dialog(raw, limit=4000):
                     a_parts.append(txt)
         return t_parts, a_parts
 
-    # 1) 尝试 JSON 请求/非流式响应
+    def _chat_message_parts(src):
+        """OpenAI Chat 的 message/delta 对象 → (思考列表, 正文列表)。"""
+        think, ans = [], []
+        if not isinstance(src, dict):
+            return think, ans
+        c = src.get("content")
+        if c is not None:
+            txt = _msg_text(c)
+            if txt:
+                ans.append(txt)
+        rc = src.get("reasoning_content")
+        if not (isinstance(rc, str) and rc):
+            rc = src.get("reasoning")
+        if isinstance(rc, str) and rc:
+            think.append(rc)
+        else:
+            # OpenRouter reasoning_details / LiteLLM thinking_blocks
+            rds = src.get("reasoning_details")
+            if isinstance(rds, list):
+                for rd in rds:
+                    if isinstance(rd, dict) and isinstance(rd.get("text"), str) and rd["text"]:
+                        think.append(rd["text"])
+            tbs = src.get("thinking_blocks")
+            if isinstance(tbs, list):
+                for tb in tbs:
+                    if isinstance(tb, dict) and isinstance(tb.get("thinking"), str) and tb["thinking"]:
+                        think.append(tb["thinking"])
+        return think, ans
+
+    def _responses_output_parts(out_items):
+        """Responses API output/response.output → (思考列表, 正文列表)。"""
+        think, ans = [], []
+        if not isinstance(out_items, list):
+            return think, ans
+        for item in out_items:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "")
+            if itype == "reasoning":
+                c_parts, s_parts = [], []
+                cont = item.get("content")
+                if isinstance(cont, list):
+                    for b in cont:
+                        if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]:
+                            c_parts.append(b["text"])
+                summ = item.get("summary")
+                if isinstance(summ, list):
+                    for b in summ:
+                        if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]:
+                            s_parts.append(b["text"])
+                think.extend(c_parts or s_parts)
+            elif itype in ("message", "") or str(item.get("role") or "") == "assistant":
+                content = item.get("content")
+                if isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict):
+                            t = _msg_text([b])
+                            if t.strip():
+                                ans.append(t)
+                elif isinstance(content, str) and content:
+                    ans.append(content)
+        return think, ans
+
+    def _spark_texts(obj):
+        out = []
+        payload = obj.get("payload") if isinstance(obj, dict) else None
+        if not isinstance(payload, dict):
+            return out
+        choices = payload.get("choices")
+        if not isinstance(choices, dict):
+            return out
+        texts = choices.get("text")
+        if isinstance(texts, list):
+            for item in texts:
+                if not isinstance(item, dict):
+                    continue
+                c = item.get("content")
+                if isinstance(c, str) and c:
+                    out.append(c)
+        return out
+
+    def _ollama_parts(obj):
+        think, ans = [], []
+        if not isinstance(obj, dict):
+            return think, ans
+        msg = obj.get("message")
+        if isinstance(msg, dict):
+            c = _msg_text(msg.get("content"))
+            if c:
+                ans.append(c)
+            th = msg.get("thinking")
+            if isinstance(th, str) and th:
+                think.append(th)
+        resp = obj.get("response")
+        if isinstance(resp, str) and resp:
+            ans.append(resp)
+        th = obj.get("thinking")
+        if isinstance(th, str) and th:
+            think.append(th)
+        return think, ans
+
+    # 1) JSON 请求/非流式响应（NDJSON 整包解析失败后走下方 NDJSON 分支）
+    parsed_json = False
     try:
         body = json.loads(text)
-        if isinstance(body, dict):
-            lines = []
-            # Chat Completions / Messages 请求：按顺序展示全部用户消息。
-            # OpenCode 会携带 system prompt 和整段历史：system 指令跳过；
-            # 曾只取末条 user——命中常在 system/更早历史，用户看不到自己发送的
-            # 内容（SHIELD-DIALOG-001）。总量仍受 limit 截断。
-            msgs = body.get("messages")
-            if isinstance(msgs, list):
-                for m in msgs:
-                    if not isinstance(m, dict):
-                        continue
-                    role = str(m.get("role") or "")
-                    if role != "user":
-                        continue
-                    content = _msg_text(m.get("content"))
-                    if content:
-                        lines.append(f"【用户】\n{content.strip()}")
-            # Gemini / CCPA 请求体 contents
-            inner = _ccpa_inner(body)
-            g_contents = inner.get("contents") if isinstance(inner, dict) else None
-            if isinstance(g_contents, list) and not lines:
-                for m in g_contents:
-                    if not isinstance(m, dict):
-                        continue
-                    if str(m.get("role") or "") != "user":
-                        continue
-                    user_texts = [
-                        p.get("text") for p in (m.get("parts") or [])
-                        if isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("text")
-                    ]
-                    if user_texts:
-                        lines.append("【用户】\n" + "\n".join(user_texts).strip())
-            # 非流式响应
-            ch = body.get("choices")
-            if isinstance(ch, list) and ch:
-                c0 = ch[0] if isinstance(ch[0], dict) else {}
-                msg = c0.get("message") if isinstance(c0.get("message"), dict) else {}
-                content = _msg_text(msg.get("content") if msg else None) or str(c0.get("text") or "")
-                reasoning = msg.get("reasoning_content") if msg else None
-                if not isinstance(reasoning, str) or not reasoning.strip():
-                    reasoning = msg.get("reasoning") if msg else None
-                lines.extend(_assistant_sections([reasoning], [content]))
-            # Anthropic content
-            cont = body.get("content")
-            if isinstance(cont, list) and not lines:
-                thinking = [b.get("thinking") for b in cont
-                            if isinstance(b, dict) and isinstance(b.get("thinking"), str)]
-                answer = [b.get("text") for b in cont
-                          if isinstance(b, dict) and isinstance(b.get("text"), str)]
-                lines.extend(_assistant_sections(thinking, answer))
-            # Gemini / CCPA candidates 响应
-            cands = _candidates_of(body)
-            if cands and not lines:
-                g_think, g_ans = [], []
-                for c in cands:
-                    if not isinstance(c, dict):
-                        continue
-                    c_content = c.get("content")
-                    parts_obj = c_content.get("parts") if isinstance(c_content, dict) else None
-                    tp, ap = _collect_gemini_parts(parts_obj)
-                    g_think.extend(tp)
-                    g_ans.extend(ap)
-                lines.extend(_assistant_sections(g_think, g_ans))
-            if lines:
-                out = "\n\n".join(lines)
-                if len(out) > limit:
-                    return out[:limit] + f"…(+{len(out) - limit}字)"
-                return out
+        parsed_json = True
     except Exception:
-        pass
+        body = None
+    if parsed_json:
+        lines = []
 
-    # 2) SSE 流式：拼 delta.content
-    if "data:" in text or "\ndata:" in text:
+        def _user_line(txt):
+            if isinstance(txt, str) and txt.strip():
+                lines.append("【用户】\n" + txt.strip())
+
+        def _collect_users(msgs):
+            if not isinstance(msgs, list):
+                return
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "").lower()
+                if role not in ("user", "human"):
+                    continue
+                txt = _msg_text(m.get("content"), skip_tool_results=True)
+                if txt.strip():
+                    lines.append("【用户】\n" + txt.strip())
+
+        if isinstance(body, dict):
+            # ── 请求侧：各协议的 user 消息 ──
+            # OpenAI Chat / Anthropic / Ollama / Cohere v2 / ERNIE 新版等
+            _collect_users(body.get("messages"))
+            # OpenAI Responses API：input 可以是字符串或消息项列表
+            # （Codex 等客户端走 /v1/responses，没有 messages 字段）
+            resp_in = body.get("input")
+            if not lines and isinstance(resp_in, str):
+                _user_line(resp_in)
+            elif not lines and isinstance(resp_in, list):
+                _collect_users(resp_in)
+            elif not lines and isinstance(resp_in, dict):
+                # 阿里云 DashScope 原生：input.messages / input.prompt
+                _collect_users(resp_in.get("messages"))
+                if not lines:
+                    _user_line(resp_in.get("prompt"))
+            # Gemini / CCPA 请求体 contents
+            if not lines:
+                inner = _ccpa_inner(body)
+                contents = inner.get("contents") if isinstance(inner, dict) else None
+                if isinstance(contents, list):
+                    for m in contents:
+                        if not isinstance(m, dict):
+                            continue
+                        role = str(m.get("role") or "user").lower()
+                        if role not in ("user", "human", ""):
+                            continue
+                        parts = m.get("parts")
+                        if not isinstance(parts, list):
+                            continue
+                        user_texts = [
+                            p.get("text") for p in parts
+                            if isinstance(p, dict) and isinstance(p.get("text"), str)
+                            and p.get("text") and p.get("thought") is not True
+                        ]
+                        if user_texts:
+                            _user_line("\n".join(user_texts))
+            # Cohere v1 chat：chat_history + message（单数）
+            if not lines:
+                hist = body.get("chat_history")
+                if isinstance(hist, list):
+                    for m in hist:
+                        if not isinstance(m, dict):
+                            continue
+                        if str(m.get("role") or "").lower() not in ("user", "human"):
+                            continue
+                        _user_line(_msg_text(m.get("message") if "message" in m else m.get("content"),
+                                             skip_tool_results=True))
+                cur = body.get("message")
+                if isinstance(cur, str):
+                    _user_line(cur)
+            # 讯飞星火：payload.message.text[]
+            if not lines:
+                payload = body.get("payload")
+                pmsg = payload.get("message") if isinstance(payload, dict) else None
+                if isinstance(pmsg, dict):
+                    for item in (pmsg.get("text") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("role") or "").lower() not in ("user", "human", ""):
+                            continue
+                        _user_line(_msg_text(item.get("content"), skip_tool_results=True))
+            # 旧版 OpenAI Completions / Ollama /api/generate：prompt
+            if not lines:
+                p = body.get("prompt")
+                if isinstance(p, str):
+                    _user_line(p)
+                elif isinstance(p, list) and p and all(isinstance(x, str) for x in p):
+                    _user_line("\n".join(x for x in p if x))
+            # Bedrock Titan / HuggingFace Inference
+            if not lines and isinstance(body.get("inputText"), str):
+                _user_line(body.get("inputText"))
+            if not lines and isinstance(body.get("inputs"), str):
+                _user_line(body.get("inputs"))
+            # OpenAI Assistants 创建消息：顶层 role/content（无 messages 包裹）
+            if not lines and str(body.get("role") or "").lower() in ("user", "human"):
+                _user_line(_msg_text(body.get("content"), skip_tool_results=True))
+
+            # ── 响应侧：按协议抽 assistant 思考/正文 ──
+            if not lines:
+                ch = _choices_of(body)
+                if ch and isinstance(ch[0], dict):
+                    c0 = ch[0]
+                    msg = c0.get("message") if isinstance(c0.get("message"), dict) else None
+                    think, ans = _chat_message_parts(msg) if msg else ([], [])
+                    if not ans:
+                        txt = c0.get("text")
+                        if isinstance(txt, str) and txt:
+                            ans = [txt]
+                    if not think and not ans and c0.get("delta") is not None:
+                        think, ans = _chat_message_parts(c0.get("delta"))
+                    lines.extend(_assistant_dialog_sections(think, ans))
+            # Anthropic Messages / OpenAI Assistants 消息对象：顶层 content blocks
+            if not lines:
+                cont = body.get("content")
+                if isinstance(cont, list):
+                    think, ans = [], []
+                    for b in cont:
+                        if not isinstance(b, dict):
+                            continue
+                        if isinstance(b.get("thinking"), str) and b["thinking"]:
+                            think.append(b["thinking"])
+                        t = _msg_text([b])
+                        if t.strip():
+                            ans.append(t)
+                    lines.extend(_assistant_dialog_sections(think, ans))
+            # Gemini / CCPA candidates 响应
+            if not lines:
+                cands = _candidates_of(body)
+                if cands:
+                    g_think, g_ans = [], []
+                    for c in cands:
+                        if not isinstance(c, dict):
+                            continue
+                        c_content = c.get("content")
+                        parts_obj = c_content.get("parts") if isinstance(c_content, dict) else None
+                        tp, ap = _collect_gemini_parts(parts_obj)
+                        g_think.extend(tp)
+                        g_ans.extend(ap)
+                    lines.extend(_assistant_dialog_sections(g_think, g_ans))
+            # OpenAI Responses API 非流式响应：正文在 output[].content[].text，
+            # 思考在 output[].summary[].text / content[].text（type=reasoning）。
+            # 也兼容 "response" 信封（background / 中转包装）。
+            if not lines:
+                r_think, r_ans = _responses_output_parts(body.get("output"))
+                if not r_think and not r_ans:
+                    env = body.get("response")
+                    if isinstance(env, dict):
+                        r_think, r_ans = _responses_output_parts(env.get("output"))
+                        if not r_ans and isinstance(env.get("output_text"), str):
+                            r_ans.append(env["output_text"])
+                if not r_ans and isinstance(body.get("output_text"), str):
+                    r_ans.append(body["output_text"])
+                lines.extend(_assistant_dialog_sections(r_think, r_ans))
+            # Ollama /api/chat 与 /api/generate（整包 JSON，带 done 标记）
+            if not lines and ("done" in body or "total_duration" in body):
+                ot, oa = _ollama_parts(body)
+                lines.extend(_assistant_dialog_sections(ot, oa))
+            # Cohere v2：message.content[].text / message.content 字符串
+            if not lines:
+                msg_obj = body.get("message")
+                if isinstance(msg_obj, dict):
+                    txt = _msg_text(msg_obj.get("content"))
+                    if txt.strip():
+                        lines.extend(_assistant_dialog_sections([], [txt]))
+            # Cohere v1：顶层 text（配合 meta / finish_reason / generation_id 判别）
+            if not lines and isinstance(body.get("text"), str) and body["text"].strip():
+                if any(k in body for k in ("meta", "finish_reason", "generation_id", "citations")):
+                    lines.extend(_assistant_dialog_sections([], [body["text"]]))
+            # 阿里云 DashScope 原生：output.text / output.message.content
+            if not lines:
+                out_obj = body.get("output")
+                if isinstance(out_obj, dict):
+                    out_msg = out_obj.get("message")
+                    if isinstance(out_msg, dict):
+                        txt = _msg_text(out_msg.get("content"))
+                        if txt.strip():
+                            lines.extend(_assistant_dialog_sections([], [txt]))
+                    elif isinstance(out_obj.get("text"), str) and out_obj["text"].strip():
+                        lines.extend(_assistant_dialog_sections([], [out_obj["text"]]))
+            # 讯飞星火：payload.choices.text[].content
+            if not lines:
+                sp = _spark_texts(body)
+                if sp:
+                    lines.extend(_assistant_dialog_sections([], sp))
+            # 百度 ERNIE 原生：result + is_end / is_truncated
+            if not lines and isinstance(body.get("result"), str) and ("is_end" in body or "is_truncated" in body):
+                lines.extend(_assistant_dialog_sections([], [body["result"]]))
+            # Bedrock Titan：results[].outputText
+            if not lines:
+                results = body.get("results")
+                if isinstance(results, list):
+                    outs = [r.get("outputText") for r in results
+                            if isinstance(r, dict) and isinstance(r.get("outputText"), str)
+                            and r.get("outputText")]
+                    if outs:
+                        lines.extend(_assistant_dialog_sections([], outs))
+            # HuggingFace Inference（非列表形态）
+            if not lines and isinstance(body.get("generated_text"), str) and body["generated_text"].strip():
+                lines.extend(_assistant_dialog_sections([], [body["generated_text"]]))
+            # OpenAI Assistants 消息列表：只取最后一条 assistant 消息
+            if not lines and isinstance(body.get("data"), list) and str(body.get("object") or "").startswith("list"):
+                for item in reversed(body["data"]):
+                    if isinstance(item, dict) and str(item.get("role") or "") == "assistant":
+                        txt = _msg_text(item.get("content"))
+                        if txt.strip():
+                            lines.extend(_assistant_dialog_sections([], [txt]))
+                            break
+            if lines:
+                return _fit_dialog_lines(lines, limit)
+        elif isinstance(body, list):
+            # HuggingFace Inference 等：[{"generated_text": "..."}]
+            ans = []
+            for item in body:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("generated_text", "summary_text", "translation_text"):
+                    v = item.get(key)
+                    if isinstance(v, str) and v:
+                        ans.append(v)
+                        break
+            lines.extend(_assistant_dialog_sections([], ans))
+            if lines:
+                return _fit_dialog_lines(lines, limit)
+        # JSON 已解析且没有可读对话：不再回退整包 JSON 预览
+        return ""
+
+    # 2) SSE 流式：各协议的增量事件（NDJSON 每行以 { 开头，留给下面的分支）
+    if "data:" in text and not text.startswith("{") and not text.startswith("["):
         reasoning_buf = []
+        summary_buf = []
         content_buf = []
-        # 早退：输出最终只保留 limit 字，但原实现把**整段**流逐行 `json.loads`
-        # （256KB SSE ≈ 40ms/次，且这条路径在请求与响应收尾时都会被调用）。
-        # 助手正文攒够 limit 就够；思考段通常先于正文下发，此时也已到手。
+        done_reasoning = []
+        done_summary = []
+        done_content = []
+        snapshot_reasoning = []
+        snapshot_content = []
+        fallback_msg_reasoning = []
+        fallback_msg_content = []
+        # 早退：输出最终只保留 limit 字，正文攒够 limit 就不再解析后续事件。
+        # 用 JSONDecoder.raw_decode 顺序推进游标，而不是按行 startswith("data:")：
+        # 有的网关会把 `event:...` 与 `data:{...}` 压在同一行/同一行多帧，
+        # 按行解析会一条都认不出来，dialog 抽空 → 弹窗回退显示整包 SSE 预览。
         _content_chars = 0
-        for line in text.splitlines():
-            if _content_chars >= limit:
+        _decoder = json.JSONDecoder()
+        _data_rx = re.compile(r"(?<![A-Za-z0-9_])data:\s*")
+        _pos = 0
+        while _content_chars < limit:
+            m = _data_rx.search(text, _pos)
+            if not m:
                 break
-            line = line.strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
+            start = m.end()
+            _pos = start
+            if text.startswith("[DONE]", start):
+                _pos = start + 6
                 continue
             try:
-                obj = json.loads(payload)
-            except Exception:
+                obj, end = _decoder.raw_decode(text, start)
+            except ValueError:
+                nl = text.find("\n", start)
+                _pos = nl + 1 if nl >= 0 else len(text)
                 continue
+            _pos = end
             if not isinstance(obj, dict):
                 continue
-            ch = obj.get("choices")
-            if isinstance(ch, list) and ch and isinstance(ch[0], dict):
-                delta = ch[0].get("delta") if isinstance(ch[0].get("delta"), dict) else {}
-                c = delta.get("content") if delta else None
-                if isinstance(c, str) and c:
-                    content_buf.append(c)
-                    _content_chars += len(c)
-                rc = delta.get("reasoning_content") if delta else None
-                if not isinstance(rc, str) or not rc:
-                    rc = delta.get("reasoning") if delta else None
-                if isinstance(rc, str) and rc:
-                    reasoning_buf.append(rc)
-                msg = ch[0].get("message") if isinstance(ch[0].get("message"), dict) else {}
-                if msg:
-                    mc = _msg_text(msg.get("content"))
-                    if mc:
-                        content_buf.append(mc)
-                        _content_chars += len(mc)
-            # Anthropic SSE
-            if obj.get("type") == "content_block_delta":
+            # OpenAI Chat Completions / Completions / DashScope output.choices
+            ch = _choices_of(obj)
+            if ch and isinstance(ch[0], dict):
+                c0 = ch[0]
+                delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else None
+                msg = c0.get("message") if isinstance(c0.get("message"), dict) else None
+                if delta is not None:
+                    t_think, t_ans = _chat_message_parts(delta)
+                    reasoning_buf.extend(t_think)
+                    for x in t_ans:
+                        content_buf.append(x)
+                        _content_chars += len(x)
+                txt = c0.get("text")
+                if isinstance(txt, str) and txt:
+                    content_buf.append(txt)
+                    _content_chars += len(txt)
+                if msg is not None:
+                    m_think, m_ans = _chat_message_parts(msg)
+                    fallback_msg_reasoning.extend(m_think)
+                    fallback_msg_content.extend(m_ans)
+            # 阿里云 DashScope 原生流：output.text
+            out_obj = obj.get("output")
+            if isinstance(out_obj, dict) and isinstance(out_obj.get("text"), str) and out_obj["text"]:
+                content_buf.append(out_obj["text"])
+                _content_chars += len(out_obj["text"])
+            # 讯飞星火：payload.choices.text[].content
+            for sx in _spark_texts(obj):
+                content_buf.append(sx)
+                _content_chars += len(sx)
+            # 百度 ERNIE：result + is_end/is_truncated
+            if isinstance(obj.get("result"), str) and obj["result"] and ("is_end" in obj or "is_truncated" in obj):
+                content_buf.append(obj["result"])
+                _content_chars += len(obj["result"])
+            # Anthropic Messages SSE
+            et = obj.get("type") if isinstance(obj.get("type"), str) else ""
+            if et == "content_block_start":
+                cb = obj.get("content_block") if isinstance(obj.get("content_block"), dict) else {}
+                if isinstance(cb.get("thinking"), str) and cb["thinking"]:
+                    reasoning_buf.append(cb["thinking"])
+                if isinstance(cb.get("text"), str) and cb["text"]:
+                    content_buf.append(cb["text"])
+                    _content_chars += len(cb["text"])
+            elif et == "content_block_delta":
                 delta_obj = obj.get("delta")
                 delta = delta_obj if isinstance(delta_obj, dict) else {}
-                if isinstance(delta.get("thinking"), str):
+                if isinstance(delta.get("thinking"), str) and delta["thinking"]:
                     reasoning_buf.append(delta["thinking"])
-                if isinstance(delta.get("text"), str):
+                if isinstance(delta.get("text"), str) and delta["text"]:
                     content_buf.append(delta["text"])
                     _content_chars += len(delta["text"])
+            elif et == "message_start":
+                # message_start 通常 content=[]；若部分中转把初始块放在这里，
+                # 它与后续 delta 是前后衔接关系，必须进 live 缓冲而非兜底快照。
+                m_msg = obj.get("message") if isinstance(obj.get("message"), dict) else None
+                if m_msg and isinstance(m_msg.get("content"), list):
+                    for b in m_msg["content"]:
+                        if not isinstance(b, dict):
+                            continue
+                        if isinstance(b.get("thinking"), str) and b["thinking"]:
+                            reasoning_buf.append(b["thinking"])
+                        bt = _msg_text([b])
+                        if bt:
+                            content_buf.append(bt)
+                            _content_chars += len(bt)
             # OpenAI Responses API SSE
-            et = obj.get("type")
             if et == "response.output_text.delta" and isinstance(obj.get("delta"), str):
                 content_buf.append(obj["delta"])
                 _content_chars += len(obj["delta"])
             elif et == "response.reasoning_text.delta" and isinstance(obj.get("delta"), str):
                 reasoning_buf.append(obj["delta"])
-            # Gemini / CCPA SSE
+            elif et == "response.reasoning_summary_text.delta" and isinstance(obj.get("delta"), str):
+                # 思考摘要与原始思考分开收集：两者同现时只展示原始思考，
+                # 避免同一段内容重复拼两遍。
+                summary_buf.append(obj["delta"])
+            elif et == "response.refusal.delta" and isinstance(obj.get("delta"), str):
+                content_buf.append(obj["delta"])
+                _content_chars += len(obj["delta"])
+            elif et == "response.output_text.done" and isinstance(obj.get("text"), str) and obj["text"]:
+                done_content.append(obj["text"])
+            elif et == "response.reasoning_text.done" and isinstance(obj.get("text"), str) and obj["text"]:
+                done_reasoning.append(obj["text"])
+            elif et == "response.reasoning_summary_text.done" and isinstance(obj.get("text"), str) and obj["text"]:
+                done_summary.append(obj["text"])
+            elif et == "response.refusal.done" and isinstance(obj.get("refusal"), str) and obj["refusal"]:
+                done_content.append(obj["refusal"])
+            elif et == "response.output_item.done":
+                item = obj.get("item")
+                if isinstance(item, dict):
+                    rt, ra = _responses_output_parts([item])
+                    if rt and not snapshot_reasoning:
+                        snapshot_reasoning.extend(rt)
+                    if ra and not snapshot_content:
+                        snapshot_content.extend(ra)
+            elif et in ("response.completed", "response.incomplete", "response.failed"):
+                resp = obj.get("response") if isinstance(obj.get("response"), dict) else None
+                if resp:
+                    rt, ra = _responses_output_parts(resp.get("output"))
+                    if rt and not snapshot_reasoning:
+                        snapshot_reasoning.extend(rt)
+                    if ra and not snapshot_content:
+                        snapshot_content.extend(ra)
+                    if not ra and isinstance(resp.get("output_text"), str) and not snapshot_content:
+                        snapshot_content.append(resp["output_text"])
+            # Cohere v2：content-start / content-delta
+            if et in ("content-start", "content-delta"):
+                co_delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
+                co_msg = co_delta.get("message") if isinstance(co_delta.get("message"), dict) else {}
+                co_content = co_msg.get("content") if isinstance(co_msg.get("content"), dict) else {}
+                if isinstance(co_content.get("text"), str) and co_content["text"]:
+                    content_buf.append(co_content["text"])
+                    _content_chars += len(co_content["text"])
+            # Cohere v1：event_type = text-generation / stream-end
+            ev_type = obj.get("event_type")
+            if isinstance(ev_type, str):
+                if ev_type == "text-generation" and isinstance(obj.get("text"), str) and obj["text"]:
+                    content_buf.append(obj["text"])
+                    _content_chars += len(obj["text"])
+                elif ev_type == "stream-end":
+                    co_resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+                    if isinstance(co_resp.get("text"), str) and co_resp["text"] and not done_content:
+                        done_content.append(co_resp["text"])
+            # OpenAI Assistants：thread.message.delta / thread.message.completed
+            asst_kind = ""
+            for _k in ("object", "type", "event"):
+                _v = obj.get(_k)
+                if isinstance(_v, str) and _v.startswith("thread.message."):
+                    asst_kind = _v
+                    break
+            if asst_kind:
+                outer = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                if asst_kind.startswith("thread.message.delta"):
+                    adelta = outer.get("delta") if isinstance(outer.get("delta"), dict) else {}
+                    for part in (adelta.get("content") or []) if isinstance(adelta.get("content"), list) else []:
+                        if isinstance(part, dict):
+                            t = part.get("text")
+                            if isinstance(t, dict) and isinstance(t.get("value"), str) and t["value"]:
+                                content_buf.append(t["value"])
+                                _content_chars += len(t["value"])
+                elif asst_kind.startswith("thread.message.completed"):
+                    if isinstance(outer.get("content"), list) and not done_content:
+                        txt = _msg_text(outer["content"])
+                        if txt:
+                            done_content.append(txt)
+            # Gemini / CCPA SSE candidates
             for cand in _candidates_of(obj):
                 if not isinstance(cand, dict):
                     continue
@@ -5584,18 +6150,68 @@ def _extract_chat_dialog(raw, limit=4000):
                 if ap:
                     content_buf.extend(ap)
                     _content_chars += sum(len(x) for x in ap)
-        sections = _assistant_sections(reasoning_buf, content_buf)
+        think = (reasoning_buf or summary_buf or done_reasoning or done_summary
+                 or snapshot_reasoning or fallback_msg_reasoning)
+        content = (content_buf or done_content or snapshot_content or fallback_msg_content)
+        sections = _assistant_dialog_sections(think, content)
         if sections:
-            out = "\n\n".join(sections)
-            if len(out) > limit:
-                return out[:limit] + f"…(+{len(out) - limit}字)"
-            return out
+            return _fit_dialog_lines(sections, limit)
+
+    # 3) NDJSON（Ollama /api/chat、/api/generate）：每行一个 JSON 对象
+    if not parsed_json and "\n" in text:
+        nd_think, nd_content = [], []
+        nd_chars = 0
+        recognized = False
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if "done" not in obj and not isinstance(obj.get("message"), dict) \
+                    and not isinstance(obj.get("response"), str):
+                continue
+            recognized = True
+            th, an = _ollama_parts(obj)
+            nd_think.extend(th)
+            for x in an:
+                nd_content.append(x)
+                nd_chars += len(x)
+            if nd_chars >= limit:
+                break
+        if recognized:
+            sections = _assistant_dialog_sections(nd_think, nd_content)
+            if sections:
+                return _fit_dialog_lines(sections, limit)
+            return ""
 
     # JSON/SSE 能解析但没有对话正文时保持为空；原始协议内容另存 req/resp_preview。
     # 详情默认只展示对话，不能再把 system prompt/整包 SSE 当作对话回退显示。
     if text.startswith("{") or text.startswith("[") or "data:" in text:
         return ""
     return _body_preview(text, min(limit, 800))
+
+
+def _merge_dialog_tail(primary, tail):
+    """主窗口只抽到思考段/空串时，用流尾窗口补出助手正文段。
+
+    超长 SSE 流前 256KB 可能全是 tools/encrypted_content 首包；主窗口抽到
+    思考段但没正文时不能直接丢弃尾部窗口（否则仍无【助手】段可展示）。
+    """
+    if not tail:
+        return primary
+    if not primary:
+        return tail
+    if "【助手】\n" in primary:
+        return primary
+    idx = tail.find("【助手】\n")
+    if idx < 0:
+        return primary
+    return primary + "\n\n" + tail[idx:]
 
 
 def _extract_model(body):
@@ -6341,6 +6957,36 @@ _ANY_BRACED_SUFFIX_RX = re.compile(
     r"^\{\{\s*(" + _LABEL_PAT_LOOSE + r")_(" + _SUFFIX_PAT + r")\s*\}\}$",
     re.IGNORECASE,
 )
+
+# ── 「字母表外后缀」的双花括号占位符形态（只做归因/计数，绝不还原）────────────
+# 实测（2026-12-21 真机）：Gemini 会把占位符抄错、或自己编一个后缀 ——
+#   · `{{ORGNAME_mhtpjj}}`：后缀合法但从未签发 → 第一遍查表失败，计 foreign；
+#   · `{{ORGNAME_ykhxjk}}`：后缀带 `y`，不在签发字母表 `bcdfghjkmnpqrstvwxz` 里，
+#     连 `_SUFFIX_PAT` 都过不了 → 严格/宽松/转义/归因正则全不认它：
+#     `placeholder_seen` 判 False（状态被错记成 `not_mentioned`，看起来像「模型
+#     没提占位符」），`foreign` 计数也是 0（真机 RESTORE #313421）。
+# 这条只认「双花括号 + Maskit 风格标签（`_LABEL_PAT`） + 6 位**纯小写**字母」：
+#   · 只进归因（`_response_has_placeholder_shape`）与 `foreign` 计数
+#     （`restore()` 第五遍 / `_count_orphans_without_session`）；
+#   · 绝不进还原/查表路径 —— 没有映射可查，本来也还原不了；
+#   · 标签要求大写/CJK、后缀要求纯小写字母：Jinja 模板 `{{ app_config }}`
+#     这类正文写法因此不会命中；
+#   · 合法后缀（`_SUFFIX_PAT`）在代码里排除 —— 它们已由第一遍还原/计账处理，
+#     不能重复计。
+_ODD_ALPHABET_BRACED_RX = re.compile(
+    r"\{\{\s*(" + _LABEL_PAT + r")_([a-z]{6})\s*\}\}"
+)
+_VALID_SUFFIX_FULL_RX = re.compile(r"\A" + _SUFFIX_PAT + r"\Z")
+
+
+def _odd_braced_placeholders(text):
+    """产出「双花括号 + Maskit 风格标签 + 6 位小写字母但后缀不在签发字母表」的
+    `(whole, suffix)`。仅用于归因 / `foreign` 计数，绝不参与还原（2026-12-21）。"""
+    for m in _ODD_ALPHABET_BRACED_RX.finditer(text):
+        suffix = m.group(2)
+        if _VALID_SUFFIX_FULL_RX.match(suffix):
+            continue
+        yield m.group(0), suffix
 
 
 def _token_suffix(token):
@@ -7800,6 +8446,8 @@ def _mask_text(text, sid):
         matched = []
         for m in rx.finditer(text):
             orig = m.group(group_idx)
+            if label == "ORG_NAME" and not _org_name_rule_ok(orig):
+                continue
             if label == "CARD" and not _card_ok(orig):
                 continue
             if label == "IDCARD" and not _idcard_ok(orig):
@@ -7893,7 +8541,9 @@ def _mask_text(text, sid):
                     _hit_v = _m.group(_gi)
                     # 与主扫描同一套值校验（缺一个就是第二套口径）
                     _ok = True
-                    if _lbl == "CARD":
+                    if _lbl == "ORG_NAME":
+                        _ok = _org_name_rule_ok(_hit_v)
+                    elif _lbl == "CARD":
                         _ok = _card_ok(_hit_v)
                     elif _lbl == "IDCARD":
                         _ok = _idcard_ok(_hit_v)
@@ -8502,6 +9152,16 @@ def restore(text, sid, channel="", escape=False, final=False):
                     s["restored_tokens"].add(real)
             return json.dumps(orig, ensure_ascii=False)[1:-1] if escape else orig
         out = _LOOSE_PLACEHOLDER_RX.sub(_loose_sub, out)
+
+    # 第五遍（**只计数，绝不替换**）：双花括号 + 后缀字母表非法的占位符形态。
+    # 这类串过不了 `_SUFFIX_PAT`，前面四遍一个都认不出它（模型抄错/自造后缀，
+    # 如真机的 `{{ORGNAME_ykhxjk}}`）；不补这一遍 `foreign` 永远是 0，归因看不到
+    # 「模型写了占位符、但后缀不在签发字母表里」。合法后缀的形态第一遍已计过，
+    # `_odd_braced_placeholders` 会跳过它们，不会翻倍。
+    if "{" in out:
+        for whole, suffix in _odd_braced_placeholders(out):
+            with _STATE_LOCK:      # B-1a ②
+                _note_unresolved_token(s, whole, suffix)
     return out
 
 
@@ -9069,6 +9729,11 @@ def _count_orphans_without_session(sid, text):
 
         for m in _BRACED_PLACEHOLDER_RX.finditer(text):
             _collect_orphan(m.group(0), m.group(2))
+        # 字母表外后缀形态（`{{ORGNAME_ykhxjk}}`，2026-12-21）：与 restore() 第五遍
+        # 同口径，计进 foreign（不是本机签发、绝不还原），不再静默漏数。
+        if "{" in text:
+            for whole, suffix in _odd_braced_placeholders(text):
+                _collect_orphan(whole, suffix)
         if "%" in text:
             for m in _URL_PLACEHOLDER_RX.finditer(text):
                 if _LABEL_LOOSE_FULL_RX.match(unquote(m.group(1)).strip()):
@@ -12145,8 +12810,10 @@ def _ws_emit_restore(flow, conn, turn):
     restored = int(s.get("restored", 0) or 0) - int(turn.base_restored or 0)
     tokens = len(s.get("restored_tokens") or ()) - int(turn.base_restored_tokens or 0)
     unresolved = int(s.get("unresolved", 0) or 0) - int(turn.base_unresolved or 0)
-    text = turn.text(4000)
-    dialog = _redact_credentials(_redact_session_credentials(text, s))
+    answer = turn.text(4000)
+    reasoning = turn.thinking(4000)
+    sections = _assistant_dialog_sections([reasoning], [answer])
+    dialog = _redact_credentials(_redact_session_credentials("\n\n".join(sections), s))
     _emit("RESTORE", host=conn.host, method="WS", path=(conn.path or "").split("?")[0],
           sid=conn.conn_sid, count=len(fwd), new_count=turn.new_count,
           restored=max(0, restored), restored_tokens=max(0, tokens),
@@ -12392,6 +13059,18 @@ def _ws_on_server_message(flow, conn, message):
         delta = payload.get("delta")
         if isinstance(delta, str):
             turn.add_restored_text(delta)
+    if turn is not None and etype == "response.refusal.delta":
+        delta = payload.get("delta")
+        if isinstance(delta, str):
+            turn.add_restored_text(delta)
+    if turn is not None and etype == "response.reasoning_text.delta":
+        delta = payload.get("delta")
+        if isinstance(delta, str):
+            turn.add_reasoning_text(delta)
+    if turn is not None and etype == "response.reasoning_summary_text.delta":
+        delta = payload.get("delta")
+        if isinstance(delta, str):
+            turn.add_reasoning_text(delta, summary=True)
     if turn is not None and etype == "response.created":
         rid = payload.get("response_id") or (payload.get("response") or {}).get("id")
         if isinstance(rid, str):
@@ -13114,9 +13793,18 @@ def _aux_submit(token, sid, session_ref, fn, *args):
     return future
 
 
-# 预览/对话抽取的源文本上限：两个 helper 的输出上限是 800B / 4000 字，源文本给到
-# 256KB 早已远超需要（含超长 SSE 首包）。见 _emit_restore_summary 的注释。
+# 预览源的截断上限：预览 helper 只取前 800 字符，64KB 足够留余量。
+# 对话抽取**不能**共用这个窗口：Responses API 的 SSE 首包（response.created 的
+# tools 清单 + encrypted_content 思考块）实测可达数十 KB，64KB 窗口会在正文
+# delta 到达前截断 → dialog 抽空 → 详情弹窗回退显示整包 SSE 原文。
 _PREVIEW_SRC_MAX = 64 * 1024
+# 对话抽取源文本上限：与流式文本留存上限（_SSE_KEEP_MAX=256KB）同量级，
+# 足以越过超长 SSE 首包找到正文；解析本身有 limit 早退，不会扫完整份大文本。
+_DIALOG_SRC_MAX = 256 * 1024
+# 流式响应尾部窗口：超长流（> _SSE_KEEP_MAX）的正文可能整个落在前 256KB 之外
+# （实测 Responses API 首包 tools + encrypted_content 思考块可占满 256KB）。
+# 额外维护最后 64KB 文本，主窗口抽不到正文时用它兜底，否则详情弹窗仍回退原始 SSE。
+_DIALOG_TAIL_MAX = 64 * 1024
 # 审计文本探测的字节数上限：要覆盖 `AUDIT_SCAN_MAX` 个**字符**的最坏情况（UTF-8 最长
 # 4 字节/字），多留 4 字节让"被截断的那个字"落在窗口之外（否则窗口末尾会出现替换符）。
 #
@@ -14784,6 +15472,8 @@ def _scan_response(flow, sid, host, method, path, source, streamed_text=None):
                 continue  # 特征预检：不含必含特征，跳过整条规则扫描（与脱敏路径同款）
             for m in rx.finditer(body):
                 orig = m.group(gidx)
+                if label == "ORG_NAME" and not _org_name_rule_ok(orig):
+                    continue
                 if label == "CARD" and not _card_ok(orig):
                     continue
                 if label == "IDCARD" and not _idcard_ok(orig):
@@ -16041,6 +16731,8 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
         "text": [],       # 还原后文本留存（供审计/扫描），有上限
         "text_len": 0,
         "truncated": False,  # 文本留存已达上限，后续块不再累积
+        "dialog_tail": collections.deque(),  # 文本留存溢出后的尾部窗口（供对话抽取兜底）
+        "dialog_tail_len": 0,
         "usage": {},      # 累计 token 用量，保留未再次上报的字段（与文本留存解耦）
         "done": False,
         "calls": 0,       # 诊断：stream 回调被调用次数
@@ -16061,8 +16753,35 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
             kept = chunk[:_SSE_KEEP_MAX - state["text_len"]]
             state["text"].append(kept)
             state["text_len"] += len(kept)
+            if len(kept) < len(chunk):
+                state["truncated"] = True
         elif not state["truncated"]:
             state["truncated"] = True
+        # 尾部窗口不依赖 _SSE_KEEP_MAX 是否已满：即使测试把留存上限调得很小，
+        # 也只保留最近 _DIALOG_TAIL_MAX 个字符，内存上界恒定。
+        if chunk:
+            tail = state["dialog_tail"]
+            if len(chunk) >= _DIALOG_TAIL_MAX:
+                tail.clear()
+                tail.append(chunk[-_DIALOG_TAIL_MAX:])
+                state["dialog_tail_len"] = _DIALOG_TAIL_MAX
+            else:
+                tail.append(chunk)
+                n = state["dialog_tail_len"] + len(chunk)
+                while tail and n - len(tail[0]) >= _DIALOG_TAIL_MAX:
+                    n -= len(tail.popleft())
+                if n > _DIALOG_TAIL_MAX:
+                    drop = n - _DIALOG_TAIL_MAX
+                    tail[0] = tail[0][drop:]
+                    n = _DIALOG_TAIL_MAX
+                state["dialog_tail_len"] = n
+                if len(tail) > 1024:
+                    # 逐字符/极小分片流下 deque 会攒出大量碎片对象：定期合并成一段，
+                    # 避免每个活跃流多占几 MB。
+                    merged = "".join(tail)
+                    tail.clear()
+                    tail.append(merged[-_DIALOG_TAIL_MAX:])
+                    state["dialog_tail_len"] = len(tail[0])
 
     def _finish():
         if state["done"]:
@@ -16081,13 +16800,16 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
         # state["text"] 里，直接传给事件/审计/扫描，不再碰 flow.response.content。
         restored_text = "".join(state["text"])
         state["text"] = []          # 文本已转入局部变量，提前释放列表引用
+        dialog_tail = "".join(state["dialog_tail"]) if state["truncated"] else None
+        state["dialog_tail"].clear()
+        state["dialog_tail_len"] = 0
         # 标记「整条流已交付」：客户端随后的关连接不再算取消（见 `_record_client_cancel`）。
         # 判据只此一处落点——本回调是唯一能证明「整条流转交给 mitmproxy」的时刻。
         flow.metadata["shield_response_concluded"] = _RESPONSE_CONCLUDED_STREAM_DONE
         # 还原摘要留在循环上发（它只是读几个计数 + 800B 预览，已成微秒级）：
         # 这样 RESTORE → AUDIT/SCAN 的事件顺序与搬走之前**完全一致**。
         _transport_complete(flow)
-        _emit_restore_summary(flow, sid, host, method, emit_path, source, ok=True, streamed_text=restored_text, stream_actual="stream", stream_usage=state["usage"])
+        _emit_restore_summary(flow, sid, host, method, emit_path, source, ok=True, streamed_text=restored_text, stream_actual="stream", stream_usage=state["usage"], dialog_tail=dialog_tail)
         # 审计与响应扫描是 O(body)（512KB 正则 + 摘要抽取），投递到 aux 池执行。
         # `_drop(sid)` 也交给它（见 _stream_finish_offload 的注释）。
         _session_ref = _session_get(sid)
@@ -16390,6 +17112,10 @@ def _response_has_placeholder_shape(text):
 
     判据分级（2026-10-29 收紧）：
       · 带花括号（`{{X_sfx}}` / `{X_sfx}`）→ 认：模型明确在写占位符；
+      · 双花括号 + Maskit 风格标签 + 6 位小写字母、但后缀不在签发字母表
+        （如 `{{ORGNAME_ykhxjk}}`，2026-12-21 真机）→ 认：模型抄错/自造后缀。
+        只认双花括号 + 大写/CJK 标签，避免把 Jinja 模板 `{{ app_config }}`
+        这类正文写法算进来；
       · 裸形态（`X_sfx` / `X-sfx`）→ 后缀必须**由本机签发过**
         （`_ISSUED_SUFFIXES`），否则普通标识符会把归因污染掉；
       · 后缀全是数字 → 一律不认。
@@ -16427,6 +17153,16 @@ def _response_has_placeholder_shape(text):
             # 裸形态：只认本机签发过的后缀
             if _issued_suffix(suffix):
                 return True
+        # 双花括号 + Maskit 风格标签 + 6 位小写字母，但后缀不在签发字母表
+        # （`{{ORGNAME_ykhxjk}}` 含 y，2026-12-21 真机）：上面那条宽松正则的
+        # 后缀类只收 hex6 / 纯辅音，认不出它；这里单独补认成「模型提了占位符」，
+        # 否则状态会被错记成 `not_mentioned`。
+        for m in _ODD_ALPHABET_BRACED_RX.finditer(text):
+            if m.group(1).lower() in _LOOSE_SHAPE_DENY:
+                continue
+            if _VALID_SUFFIX_FULL_RX.match(m.group(2)):
+                continue
+            return True
         return False
     except Exception:
         return False
@@ -16538,7 +17274,7 @@ def _clip_restore_dialog_req(text, limit=600):
     return s[:limit] + "…（完整内容见配对的请求事件）"
 
 
-def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, streamed_text=None, stream_actual="whole", stream_usage=None, prepare_only=False):
+def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, streamed_text=None, stream_actual="whole", stream_usage=None, prepare_only=False, dialog_tail=None):
     """记录 RESTORE 事件（流式与非流式共用）。
 
     stream_actual 表示引擎实际处理方式（区别于客户端请求类型 stream_mode）：
@@ -16569,11 +17305,18 @@ def _emit_restore_summary(flow, sid, host, method, path, source, ok=True, stream
             # ⚠️ 这里曾写 `streamed_text.encode("utf-8")`：为了取 800 字节预览与
             # 4000 字对话，把**整份**还原文本编码成 bytes（再被 helper decode 回来）
             # —— 纯白的 O(body)，实测 4MB 响应 109ms，而这一步跑在事件循环上
-            # （流式收尾）。两个 helper 的输出上限就 800B/4000 字，只给前缀足够；
-            # 传 str 也免掉 helper 内部那次全量 decode。
-            _src = streamed_text[:_PREVIEW_SRC_MAX]
-            resp_preview = _body_preview(_src, 800, total_len=len(streamed_text))
-            resp_dialog = _extract_chat_dialog(_src, 4000)
+            # （流式收尾）。预览只给前缀即可；对话抽取对 SSE 放宽到 _DIALOG_SRC_MAX，
+            # 否则超长首包会把真正的正文 delta 挡在截断线外（见该常量注释）。
+            # JSON 整包必须给全文，截断成半个 JSON 会直接解析失败。
+            resp_preview = _body_preview(streamed_text[:_PREVIEW_SRC_MAX], 800,
+                                         total_len=len(streamed_text))
+            _head = streamed_text[:16].lstrip()
+            _dlg_src = streamed_text if _head.startswith(("{", "[")) \
+                else streamed_text[:_DIALOG_SRC_MAX]
+            resp_dialog = _extract_chat_dialog(_dlg_src, 4000)
+            if dialog_tail:
+                resp_dialog = _merge_dialog_tail(
+                    resp_dialog, _extract_chat_dialog(dialog_tail, 4000))
         elif flow.response and flow.response.content:
             resp_preview = _body_preview(flow.response.content, 800)
             resp_dialog = _extract_chat_dialog(flow.response.content, 4000)

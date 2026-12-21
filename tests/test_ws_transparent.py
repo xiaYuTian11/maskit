@@ -368,6 +368,33 @@ class WebSocketTransparentTests(unittest.TestCase):
         asyncio.run(tr.websocket_message(flow))
         self.assertFalse(good.dropped, "后续有效帧仍应正常还原通过")
 
+    def test_ws_restore_dialog_includes_reasoning_and_assistant_sections(self):
+        """WS 轮次的 RESTORE dialog 也要分段显示思考/正文，且请求侧能抽 input。"""
+        flow = self._handshake()
+        create = FakeMessage({"type": "response.create", "model": "gpt-5",
+                              "input": [{"type": "message", "role": "user",
+                                         "content": [{"type": "input_text", "text": "你好"}]}]},
+                             from_client=True)
+        flow.websocket.messages.append(create)
+        with mock.patch.object(tr, "_ws_mask_payload", side_effect=self.fake_mask):
+            asyncio.run(tr.websocket_message(flow))
+        masks = [kw for t, kw in self.events if t == "MASK"]
+        self.assertEqual(masks[-1].get("dialog"), "【用户】\n你好")
+
+        for ev in (
+            {"type": "response.reasoning_summary_text.delta", "output_index": 0,
+             "delta": "WS想"},
+            {"type": "response.output_text.delta", "output_index": 0,
+             "delta": "WS答"},
+            {"type": "response.completed", "response": {"id": "resp_1"}},
+        ):
+            frame = FakeMessage(ev, from_client=False)
+            flow.websocket.messages.append(frame)
+            asyncio.run(tr.websocket_message(flow))
+        restores = [kw for t, kw in self.events if t == "RESTORE"]
+        self.assertEqual(restores[-1].get("dialog"),
+                         "【助手思考】\nWS想\n\n【助手】\nWS答")
+
 
 if __name__ == "__main__":
     unittest.main()
