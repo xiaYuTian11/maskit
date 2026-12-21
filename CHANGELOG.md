@@ -4,12 +4,14 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
-## [Unreleased]
+## [0.24.2] - 2026-12-21
 
 ### 更新摘要 / Summary
 
 - 机构名误报减少：日志里“获取银行”“如果银行”这类普通说法不再被当成机构名打码；模型自己编造占位符后缀时，日志会正确归因为“占位符被改写”，不再显示成“模型没提占位符”。
+- 日志里不再把模型返回的用量数字误报成“凭据泄漏”，告警列表更干净；真正的密钥和令牌仍照常打码并提醒。
 - Fewer false alarms on organization names such as ordinary phrases ending in "bank", and model-invented placeholder suffixes are now attributed as "placeholder rewritten" instead of "not mentioned".
+- Model usage counters are no longer misreported as leaked credentials in the logs; real keys and tokens are still masked and flagged.
 
 ### 修复 / Fixed
 
