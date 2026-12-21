@@ -160,7 +160,7 @@
     "egress_url": "",
     "profiles": {
       "antigravity": {
-        "enabled": true,
+        "enabled": false,
         "mitm_hosts": [
           "daily-cloudcode-pa.googleapis.com"
         ]

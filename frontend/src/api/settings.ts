@@ -370,7 +370,7 @@ export function clearMappings(): Promise<{
   return shieldFetch('/api/mappings/clear?confirm=true', { method: 'POST' })
 }
 
-// ========== 官方订阅显式通道（/api/subscription/*） ==========
+// ========== CLI 代理接入通道（/api/subscription/*，内部键名保持向后兼容） ==========
 
 export function getSubscriptionStatus(): Promise<SubscriptionStatusResponse> {
   return shieldFetch<SubscriptionStatusResponse>('/api/subscription/status')

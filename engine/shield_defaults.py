@@ -163,8 +163,10 @@ DEFAULT_PATHS = [
 
 DEFAULT_TTL = 600
 
-# 官方订阅显式代理通道（panel 与 transparent 共用唯一注册表与纯判据）
+# 官方订阅显式代理通道 / 通用 CLI 代理接入通道（panel 与 transparent 共用唯一注册表与纯判据）
 SUBSCRIPTION_PORT = 5803
+# 启用任一客户端前的「封号风险确认」文案版本号（前后端唯一事实源，状态接口下发给前端）
+SUBSCRIPTION_RISK_ACK_VERSION = 1
 
 DEFAULT_SUBSCRIPTION_PROFILES = {
     "antigravity": {
@@ -176,7 +178,7 @@ DEFAULT_SUBSCRIPTION_PROFILES = {
         "summary_zh": "Google Antigravity 官方 CLI（OAuth 登录 + CCPA 推理协议）",
         "summary_en": "Google Antigravity official CLI (OAuth + CCPA inference protocol)",
         "protocol": "ccpa_gemini",
-        "enabled": True,
+        "enabled": False,
         "mitm_hosts": [
             "daily-cloudcode-pa.googleapis.com",
         ],
@@ -193,8 +195,74 @@ DEFAULT_SUBSCRIPTION_PROFILES = {
             "/v1internal:listExperiments",
             "/v1internal:writeTrajectoryAcls",
         ],
+        "ws_paths": [],
+        "poll_paths": [],
         "preserve_accept_encoding": True,
         "skip_enum_clean": True,
+    },
+    "claude": {
+        "id": "claude",
+        "name": "Claude Code (claude)",
+        "vendor": "Anthropic",
+        "cli": "claude",
+        "command_hint": "claude",
+        "summary_zh": "Anthropic Claude Code 官方 CLI（OAuth / API Key + Anthropic Messages 协议）",
+        "summary_en": "Anthropic Claude Code official CLI (OAuth / API Key + Anthropic Messages protocol)",
+        "protocol": "anthropic_messages",
+        "enabled": False,
+        "mitm_hosts": [
+            "api.anthropic.com",
+        ],
+        # /v1/messages 前缀同时覆盖 count_tokens、?beta=true 与 /v1/messages/batches
+        "inference_paths": [
+            "/v1/messages",
+        ],
+        # 初始最小子前缀白名单：不放通整棵 /api/（避免未来带正文的接口静默漏脱敏）
+        "control_paths": [
+            "/api/oauth/",
+            "/api/event_logging/",
+            "/api/web/domain_info",
+            "/api/claude_code/policy_limits",
+            "/v1/models",
+            "/v1/organizations",
+            "/v1/usage",
+        ],
+        "ws_paths": [],
+        "poll_paths": [],
+        "preserve_accept_encoding": False,
+        "skip_enum_clean": False,
+    },
+    "codex": {
+        "id": "codex",
+        "name": "OpenAI Codex CLI (codex)",
+        "vendor": "OpenAI",
+        "cli": "codex",
+        "command_hint": "codex",
+        "summary_zh": "OpenAI Codex CLI（ChatGPT 订阅通道 + OpenAI Responses 协议）",
+        "summary_en": "OpenAI Codex CLI (ChatGPT subscription channel + OpenAI Responses protocol)",
+        "protocol": "openai_responses",
+        "enabled": False,
+        "mitm_hosts": [
+            "chatgpt.com",
+        ],
+        "inference_paths": [
+            "/backend-api/codex/responses",
+            "/v1/responses",
+        ],
+        "control_paths": [
+            "/backend-api/wham/",
+            "/backend-api/accounts/",
+            "/backend-api/codex/accounts/",
+            "/backend-api/codex/analytics-events",
+            "/backend-api/codex/models",
+            "/v1/models",
+        ],
+        "ws_paths": [
+            "/backend-api/codex/responses",
+        ],
+        "poll_paths": [],
+        "preserve_accept_encoding": False,
+        "skip_enum_clean": False,
     },
 }
 
@@ -205,12 +273,22 @@ DEFAULT_SUBSCRIPTION_PROXY = {
     "egress_url": "",
     "profiles": {
         k: {
-            "enabled": bool(v.get("enabled", True)),
+            "enabled": bool(v.get("enabled", False)),
             "mitm_hosts": list(v.get("mitm_hosts") or []),
         }
         for k, v in DEFAULT_SUBSCRIPTION_PROFILES.items()
     },
+    "risk_acks": {},
 }
+
+
+def is_valid_subscription_risk_ack_version(value):
+    """严格整型校验：排除 bool（Python 中 True == 1）与旧版本 / 缺失值。"""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value == SUBSCRIPTION_RISK_ACK_VERSION
+    )
 
 
 def _clean_sub_host(value):
@@ -251,6 +329,7 @@ def normalize_subscription_proxy_config(raw_sub):
     except (TypeError, ValueError):
         port = SUBSCRIPTION_PORT
     raw_profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    top_enabled = is_true(raw.get("enabled"))
     profiles = {}
     for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
         ov = raw_profiles.get(pid) if isinstance(raw_profiles.get(pid), dict) else {}
@@ -264,17 +343,40 @@ def normalize_subscription_proxy_config(raw_sub):
                     hosts.append(cleaned)
         else:
             hosts = list(meta.get("mitm_hosts") or [])
-        prof_enabled = is_true(ov["enabled"]) if "enabled" in ov else bool(meta.get("enabled", True))
+        # D2 顶层不变量：顶层总开关关闭时所有 profile 一律关闭（防止旧模板/旧开关
+        # 里潜伏的显式 enabled=true 在只启用其它客户端时复活，或卸载后 5803 关不掉）；
+        # 仅当顶层 enabled=true 时才保留显式值 / 迁移最早的「仅顶层开关」旧配置。
+        if not top_enabled:
+            prof_enabled = False
+        elif "enabled" in ov:
+            prof_enabled = is_true(ov["enabled"])
+        elif pid == "antigravity":
+            prof_enabled = True
+        else:
+            prof_enabled = bool(meta.get("enabled", False))
         profiles[pid] = {
             "enabled": prof_enabled,
             "mitm_hosts": hosts,
         }
+    raw_acks = raw.get("risk_acks") if isinstance(raw.get("risk_acks"), dict) else {}
+    risk_acks = {}
+    for pid, ack in raw_acks.items():
+        if pid not in DEFAULT_SUBSCRIPTION_PROFILES or not isinstance(ack, dict):
+            continue
+        ver = ack.get("version")
+        if not (isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1):
+            continue
+        at = ack.get("at")
+        if not (isinstance(at, int) and not isinstance(at, bool)) or at < 0:
+            at = 0
+        risk_acks[pid] = {"version": ver, "at": at}
     return {
-        "enabled": is_true(raw.get("enabled")),
+        "enabled": top_enabled,
         "port": port,
         "egress_mode": mode,
         "egress_url": str(raw.get("egress_url") or "").strip(),
         "profiles": profiles,
+        "risk_acks": risk_acks,
     }
 
 
@@ -303,6 +405,8 @@ def subscription_profile_catalog(cfg_sub=None):
             "default_mitm_hosts": list(meta.get("mitm_hosts") or []),
             "inference_paths": list(meta.get("inference_paths") or []),
             "control_paths": list(meta.get("control_paths") or []),
+            "ws_paths": list(meta.get("ws_paths") or []),
+            "poll_paths": list(meta.get("poll_paths") or []),
         })
     return out
 

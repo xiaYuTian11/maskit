@@ -4,6 +4,33 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [Unreleased]
+
+### 更新摘要 / Summary
+
+- 原「官方订阅」页面升级为「代理接入」，除 agy 外新增 Claude Code 与 Codex，可直接为命令行工具启用本地脱敏与还原。
+- 每次启用客户端前都会弹出封号风险确认，必须自己勾选同意；Maskit 不保证账号安全，也不对封号等后果负责。
+- The former Subscriptions page is now Proxy Access, adding Claude Code and Codex alongside agy for scoped local masking and restoration.
+- Every enable now requires an explicit account-risk confirmation; Maskit does not guarantee account safety and is not liable for suspension or other consequences.
+
+### 新增 / Added
+
+- 新增 Claude Code 与 Codex 客户端配置档及一键封装，默认全部关闭，仅启用所选客户端时不激活其它客户端白名单。
+- Added Claude Code and Codex profiles with one-click wrappers; all profiles are disabled by default and enabling one does not activate another's allowlist.
+- 新增启用前封号风险确认弹窗（无「不再提示」）及后端五个写入口的统一风险版本校验，配置回滚只剥离启用态并保留其余字段。
+- Added a mandatory account-risk confirmation dialog without a "don't ask again" option plus strict risk-version checks on five backend write paths; config restore strips enabled state while preserving other fields.
+- 新增 NO_PROXY 保留追加、Codex CODEX_CA_CERTIFICATE、封装漂移检测、非 Windows 默认 ~/.maskit/bin 目录与 PowerShell 函数片段。
+- Added NO_PROXY append-preserving behavior, Codex CODEX_CA_CERTIFICATE support, wrapper drift detection, non-Windows ~/.maskit/bin default isolation, and a PowerShell function snippet.
+- Windows 托管封装同时生成 `.ps1` 脚本，PowerShell 调用时保留含双引号与多行的提示词；旧版仅 `.cmd` 封装继续兼容。
+- Managed Windows wrappers now also generate a `.ps1` script so quoted and multi-line prompts survive PowerShell invocation; legacy `.cmd`-only wrappers remain compatible.
+
+### 修复 / Fixed
+
+- 修复 CLI 代理通道在控制面或只读路径收到 WebSocket 握手时被提前放行的问题，统一进入协议裁决并阻断未声明协议。
+- Fixed WebSocket handshakes on control or read-only paths being passed through early on the CLI proxy channel; they are now validated and unsupported protocols are blocked.
+- 修复含 WebSocket 推理的客户端在开启 HTTP/2 时可能握手失败的问题，仅对 5803 通道自动关闭 HTTP/2。
+- Fixed WebSocket handshake failures for clients with WebSocket inference when HTTP/2 is enabled by forcing HTTP/2 off only on port 5803.
+
 ## [0.24.2] - 2026-12-21
 
 ### 更新摘要 / Summary

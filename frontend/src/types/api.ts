@@ -79,6 +79,7 @@ export interface SubscriptionProxyConfig {
   egress_mode: 'auto' | 'custom' | 'direct'
   egress_url: string
   profiles: Record<string, SubscriptionProfileConfig>
+  risk_acks?: Record<string, { version: number; at: number }>
 }
 
 export interface SubscriptionCliFileStatus {
@@ -99,6 +100,11 @@ export interface SubscriptionCliStatus {
   registry_recorded: boolean
   wrapper_in_path: boolean
   precedes_native: boolean
+  native_shim_dir?: string
+  native_in_system_path?: boolean
+  launch_kind?: 'exe' | 'cmd' | 'js' | ''
+  wrapper_tampered?: boolean
+  target_missing?: boolean
 }
 
 export interface SubscriptionProfileDescriptor {
@@ -116,6 +122,11 @@ export interface SubscriptionProfileDescriptor {
   default_mitm_hosts: string[]
   inference_paths?: string[]
   control_paths?: string[]
+  ws_paths?: string[]
+  verify_args?: string[]
+  inject_all_proxy?: boolean
+  env_preview?: Record<string, string>
+  snippets?: Record<string, string>
   has_cli_adapter: boolean
   cli_status: SubscriptionCliStatus | null
 }
@@ -155,6 +166,7 @@ export interface SubscriptionStatusResponse {
     cmd: string
     bash: string
   }
+  risk_ack_version: number
 }
 
 export interface SubscriptionPrepareResponse {
@@ -177,6 +189,7 @@ export interface SubscriptionWrapperRequest {
   target_dir?: string
   confirm: true
   overwrite_existing?: boolean
+  risk_ack_version?: number
 }
 
 export interface SubscriptionWrapperResponse {
@@ -196,6 +209,7 @@ export interface SubscriptionToggleRequest {
   confirm: true
   overwrite_existing?: boolean
   target_dir?: string
+  risk_ack_version?: number
 }
 
 export interface SubscriptionToggleResponse {

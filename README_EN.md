@@ -151,21 +151,24 @@ python engine/panel.py     # default port 5801
 |---|---|---|
 | **Multi-port reverse proxy (default)** | Any client with a configurable Base URL: Cursor, Claude Code, Codex, Pi, OpenCode… | Create one local-port card per upstream in Clients and copy its Base URL; 11 provider presets built in (OpenAI, Anthropic, Gemini, DeepSeek, Qwen, Kimi, GLM, Volcengine Ark, Hunyuan, Qianfan, SiliconFlow) |
 | **Explicit proxy / local capture** | Tools that cannot change their Base URL | Switch capture mode under Settings → Advanced between reverse proxy, explicit proxy, and local capture |
-| **Official subscription channel (Beta)** | Official-subscription CLIs that cannot change Base URL (e.g. Antigravity / agy) | One click on Subscriptions generates a scoped CLI wrapper and combined CA bundle; affects only that tool, leaves the system proxy untouched, and restores on disable |
+| **CLI proxy access channel (Beta)** | Official CLIs that cannot change Base URL (Antigravity / agy, Claude Code, Codex) | One click on CLI Proxy Access generates a scoped CLI wrapper and combined CA bundle; affects only that tool, leaves the system proxy untouched, restores on disable, and requires account-risk confirmation before every enable |
 | **Browser extension (Chrome / Edge)** | ChatGPT, Claude, DeepSeek web apps | The extension routes web requests through the local engine; chats and uploaded documents are masked and restored in stream |
 | **File Workbench** | Word / PPT / Excel / text / PDF / image files | Scan locally → confirm replacements one by one → download masked copies (see item 5) |
 | **Docker / LAN** | Team, NAS, or server-shared gateways | Embedded Web Console, multi-arch images, access-token protection, and LAN binding |
 | **Placeholder Skill bundle** | Coding assistants such as Claude Code / Cursor / Codex | Download from the Clients page so models treat placeholders as opaque markers: never invent, split, or replace them |
 
 <details>
-<summary><b>📡 Click to expand: Official subscription channel (Beta, off by default)</b></summary>
+<summary><b>📡 Click to expand: CLI proxy access channel (Beta, off by default)</b></summary>
 <br />
 
-- For official subscription clients that cannot change their Base URL. Enabling the feature on the subscription page only configures access; **the top-right switch starts or pauses all proxy channels together**. There is no second start/stop entry point.
+> **⚠️ Account risk notice**: Intercepting TLS on an official CLI's HTTPS traffic for masking/restoration may violate upstream terms or trigger fraud controls, including rate limits or account suspension. Every enable requires a risk-confirmation dialog with no "don't ask again" option; enabling is your own decision and you assume all risks. Maskit does not guarantee account safety and is not liable for suspension, throttling, charges, or data loss.
+
+- The first release provides three client tabs: Antigravity (agy), Claude Code, and Codex (all disabled by default; existing enabled agy configs are preserved). Enabling the feature on the page only configures access; **the top-right switch starts or pauses all proxy channels together**. There is no second start/stop entry point.
 - The dedicated listener defaults to `127.0.0.1:5803` (an unused high port can be configured through `subscription_proxy.port`). The existing explicit `5802`, reverse ports, LAN binding, and egress are unchanged. Port or egress failures affect only the subscription channel and have separate error reporting.
-- Confirmed, local CLI wrappers or target-process environments provide the proxy and combined CA bundle. System proxy, system trust stores, and third-party global configuration are untouched. Do not export these variables into general-purpose shells or system environments.
-- Settings persist across restarts. App restarts follow Auto-start Proxy; automatic access after a computer reboot also requires Launch at Startup. No separate subscription start is needed. Pausing explicitly rejects requests; quitting leaves no background proxy, and disabling restores backed-up CLI files.
-- Local engines on Windows, Linux, and macOS can use this channel in reverse or explicit mode. Beta does not enable it alongside local transparent capture, avoiding re-interception of the new child process and global-network side effects. **One-click subscription access is not yet supported for Docker or remote panels**: container loopback addresses and certificate paths are not host paths. Do not publish this listener or expose it publicly. Existing reverse-proxy and browser-extension access remain available there.
+- Confirmed, local CLI wrappers or target-process environments provide the proxy and combined CA bundle. `NO_PROXY` is preserved with loopback entries appended instead of overwritten; Claude Code / Codex do not receive `ALL_PROXY` (Codex also keeps `CODEX_CA_CERTIFICATE`). Windows writes both `.cmd` and `.ps1` wrappers; PowerShell resolves `.ps1` first so prompts with double quotes or line breaks are preserved. System proxy, system-level PATH, system trust stores, and third-party global configuration are untouched. Do not export these variables into general-purpose shells or system environments.
+- For Claude Code, remove `ANTHROPIC_BASE_URL` from `~/.claude/settings.json` and your shell; copy the scoped environment snippet from Advanced Settings into background sessions (`claude agents` / `--bg`). For Codex, check `OPENAI_BASE_URL` and addresses in `~/.codex/config.toml`; API-key traffic to `api.openai.com` should prefer the reverse-proxy channel in Clients (no TLS interception or account risk).
+- Settings persist across restarts. App restarts follow Auto-start Proxy; automatic access after a computer reboot also requires Launch at Startup. No separate channel start is needed. Pausing explicitly rejects requests; quitting leaves no background proxy, and disabling restores backed-up CLI files. Restoring an older config backup that had the channel enabled strips the enabled state and asks for risk confirmation again.
+- Local engines on Windows, Linux, and macOS can use this channel in reverse or explicit mode. Beta does not enable it alongside local transparent capture, avoiding re-interception of the new child process and global-network side effects. **One-click CLI proxy access is not yet supported for Docker or remote panels**: container loopback addresses and certificate paths are not host paths. Do not publish this listener or expose it publicly. Existing reverse-proxy and browser-extension access remain available there.
 - Users of the experimental shared `5802` wrappers must first disable and restore them, then enable again to generate fresh wrappers. See `SECURITY.md` for signed reasoning, images, and protocol limits. Beta does not imply every client/platform has passed real-device certification.
 </details>
 
@@ -204,7 +207,7 @@ python engine/panel.py     # default port 5801
 Simply point your tool's **API Base URL** to Maskit's local port:
 > Default ports: OpenAI protocol `http://127.0.0.1:18701/v1` ｜ DeepSeek protocol `http://127.0.0.1:18702/v1` ｜ Anthropic protocol `http://127.0.0.1:18703` ｜ Gemini public API `http://127.0.0.1:18704`
 
-> For the official subscription channel, File Workbench, Docker shared gateway, and Placeholder Skill bundle, see item 4 of Key Highlights above. Below are the 5 most common client setups.
+> For the CLI proxy access channel, File Workbench, Docker shared gateway, and Placeholder Skill bundle, see item 4 of Key Highlights above. Below are the 5 most common client setups.
 
 ### 1. Cursor
 Open Cursor → `Settings` → `Models`:

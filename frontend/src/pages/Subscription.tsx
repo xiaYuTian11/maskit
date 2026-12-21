@@ -1,8 +1,8 @@
 /**
- * 官方订阅独立工作台（/subscription）：
+ * CLI 代理接入独立工作台（/subscription，内部键名仍为 subscription_proxy）：
  * - 由后端 `DEFAULT_SUBSCRIPTION_PROFILES` + `_SUBSCRIPTION_CLI_SPECS` 驱动多客户端标签页；
- * - 「一键启用 / 一键停用」只配置合并证书与受控 ~/.bin 封装；代理运行统一由右上角启停控制；
- * - 出口代理、SNI 白名单与 Orca/Shell 环境变量默认收进「高级设置」，保持日常视图轻量直观。
+ * - 「一键启用 / 一键停用」只配置合并证书与受控局部封装；启用前必须弹窗确认账号风险；
+ * - 出口代理、SNI 白名单与作用域环境变量默认收进「高级设置」，保持日常视图轻量直观。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -64,9 +64,66 @@ type EnvFormat = 'orca' | 'powershell' | 'cmd' | 'bash'
 type ConflictModalState = {
   profile: SubscriptionProfileDescriptor
   files: string[]
+  riskAckVersion: number
 } | null
 
+type RiskModalState = {
+  profile: SubscriptionProfileDescriptor
+} | null
+
+type ProfileFallbackMeta = {
+  name: string
+  vendor: string
+  protocol: string
+  cli: string
+  command_hint: string
+  summary_zh: string
+  summary_en: string
+  mitm_hosts: string[]
+  verify_args: string[]
+  inject_all_proxy: boolean
+}
+
 const DEFAULT_SUB_HOSTS = ['daily-cloudcode-pa.googleapis.com']
+
+const PROFILE_FALLBACKS: Record<string, ProfileFallbackMeta> = {
+  antigravity: {
+    name: 'Google Antigravity (agy)',
+    vendor: 'Google',
+    protocol: 'ccpa_gemini',
+    cli: 'agy',
+    command_hint: 'agy',
+    summary_zh: 'Google Antigravity 官方 CLI（OAuth 登录 + CCPA 推理协议）',
+    summary_en: 'Google Antigravity official CLI (OAuth + CCPA inference protocol)',
+    mitm_hosts: DEFAULT_SUB_HOSTS,
+    verify_args: ['-p', '{prompt}'],
+    inject_all_proxy: true,
+  },
+  claude: {
+    name: 'Claude Code (claude)',
+    vendor: 'Anthropic',
+    protocol: 'anthropic_messages',
+    cli: 'claude',
+    command_hint: 'claude',
+    summary_zh: 'Anthropic Claude Code CLI（Messages API，支持本地代理脱敏与流式还原）',
+    summary_en: 'Anthropic Claude Code CLI (Messages API with local proxy masking and streaming restore)',
+    mitm_hosts: ['api.anthropic.com'],
+    verify_args: ['-p', '{prompt}'],
+    inject_all_proxy: false,
+  },
+  codex: {
+    name: 'OpenAI Codex CLI (codex)',
+    vendor: 'OpenAI',
+    protocol: 'openai_responses',
+    cli: 'codex',
+    command_hint: 'codex',
+    summary_zh: 'OpenAI Codex CLI（Responses API + WebSocket，需走本地代理脱敏还原）',
+    summary_en: 'OpenAI Codex CLI (Responses API + WebSocket via local proxy masking/restoring)',
+    mitm_hosts: ['chatgpt.com'],
+    verify_args: ['exec', '{prompt}'],
+    inject_all_proxy: false,
+  },
+}
 
 const DEFAULT_SUB_CFG: SubscriptionProxyConfig = {
   enabled: false,
@@ -74,53 +131,41 @@ const DEFAULT_SUB_CFG: SubscriptionProxyConfig = {
   egress_mode: 'auto',
   egress_url: '',
   profiles: {
-    antigravity: {
-      enabled: true,
-      mitm_hosts: DEFAULT_SUB_HOSTS,
-    },
+    antigravity: { enabled: false, mitm_hosts: DEFAULT_SUB_HOSTS },
+    claude: { enabled: false, mitm_hosts: ['api.anthropic.com'] },
+    codex: { enabled: false, mitm_hosts: ['chatgpt.com'] },
   },
+  risk_acks: {},
 }
 
 const HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/
 
 function buildFallbackProfiles(subCfg: SubscriptionProxyConfig): SubscriptionProfileDescriptor[] {
   const entries = Object.entries(subCfg.profiles ?? {})
-  if (entries.length === 0) {
-    return [
-      {
-        id: 'antigravity',
-        name: 'Google Antigravity (agy)',
-        vendor: 'Google',
-        protocol: 'ccpa_gemini',
-        cli: 'agy',
-        command_hint: 'agy',
-        summary_zh: 'Google Antigravity 官方 CLI（OAuth 登录 + CCPA 推理协议）',
-        summary_en: 'Google Antigravity official CLI (OAuth + CCPA inference protocol)',
-        enabled: true,
-        active: Boolean(subCfg.enabled),
-        mitm_hosts: DEFAULT_SUB_HOSTS,
-        default_mitm_hosts: DEFAULT_SUB_HOSTS,
-        has_cli_adapter: true,
-        cli_status: null,
-      },
-    ]
-  }
-  return entries.map(([id, prof]) => ({
-    id,
-    name: id === 'antigravity' ? 'Google Antigravity (agy)' : id,
-    vendor: id === 'antigravity' ? 'Google' : '',
-    protocol: id === 'antigravity' ? 'ccpa_gemini' : '',
-    cli: id === 'antigravity' ? 'agy' : '',
-    command_hint: id === 'antigravity' ? 'agy' : id,
-    summary_zh: '',
-    summary_en: '',
-    enabled: prof?.enabled !== false,
-    active: Boolean(subCfg.enabled && prof?.enabled !== false),
-    mitm_hosts: Array.isArray(prof?.mitm_hosts) ? prof.mitm_hosts : [],
-    default_mitm_hosts: id === 'antigravity' ? DEFAULT_SUB_HOSTS : [],
-    has_cli_adapter: id === 'antigravity',
-    cli_status: null,
-  }))
+  const ids = entries.length > 0 ? entries.map(([id]) => id) : Object.keys(PROFILE_FALLBACKS)
+  return ids.map((id) => {
+    const prof = subCfg.profiles?.[id]
+    const meta = PROFILE_FALLBACKS[id]
+    const enabled = prof?.enabled === true
+    return {
+      id,
+      name: meta?.name ?? id,
+      vendor: meta?.vendor ?? '',
+      protocol: meta?.protocol ?? '',
+      cli: meta?.cli ?? '',
+      command_hint: meta?.command_hint ?? id,
+      summary_zh: meta?.summary_zh ?? '',
+      summary_en: meta?.summary_en ?? '',
+      enabled,
+      active: Boolean(subCfg.enabled && enabled),
+      mitm_hosts: Array.isArray(prof?.mitm_hosts) ? prof.mitm_hosts : (meta?.mitm_hosts ?? []),
+      default_mitm_hosts: meta?.mitm_hosts ?? [],
+      verify_args: meta?.verify_args ?? ['-p', '{prompt}'],
+      inject_all_proxy: meta?.inject_all_proxy ?? true,
+      has_cli_adapter: Boolean(meta?.cli),
+      cli_status: null,
+    }
+  })
 }
 
 export default function SubscriptionPage() {
@@ -158,11 +203,19 @@ export default function SubscriptionPage() {
     [profiles, selectedProfileId],
   )
 
+  const riskAckVersion = typeof subData?.risk_ack_version === 'number'
+    && Number.isInteger(subData.risk_ack_version)
+    && subData.risk_ack_version > 0
+    ? subData.risk_ack_version
+    : null
+
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [savingAdv, setSavingAdv] = useState(false)
   const [preparing, setPreparing] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [conflictModal, setConflictModal] = useState<ConflictModalState>(null)
+  const [riskModal, setRiskModal] = useState<RiskModalState>(null)
+  const [riskChecked, setRiskChecked] = useState(false)
 
   const [newHost, setNewHost] = useState('')
   const [draftMode, setDraftMode] = useState<'auto' | 'custom' | 'direct' | null>(null)
@@ -269,6 +322,8 @@ export default function SubscriptionPage() {
   const errText = (code?: string, fallback?: string) => {
     if (code === 'remote_mode_forbidden') return t('settings.subscription.errRemoteMode')
     if (code === 'native_cli_not_found') return t('settings.subscription.errNativeNotFound')
+    if (code === 'node_not_found') return t('settings.subscription.errNodeNotFound')
+    if (code === 'risk_ack_required') return t('subscription.riskAckExpired')
     if (
       code === 'target_dir_outside_home'
       || code === 'invalid_target_dir'
@@ -280,12 +335,24 @@ export default function SubscriptionPage() {
     return code || fallback || t('settings.subscription.wrapperOpFail')
   }
 
-  const handleOneClickToggle = async (
+  const closeRiskModal = () => {
+    setRiskModal(null)
+    setRiskChecked(false)
+  }
+
+  const requestToggle = async (
     profile: SubscriptionProfileDescriptor,
     enable: boolean,
     overwriteExisting = false,
+    providedAckVersion?: number,
   ) => {
     if (togglingId) return
+    const ackVersion: number | undefined = enable ? (providedAckVersion ?? riskAckVersion ?? undefined) : undefined
+    if (enable && ackVersion === undefined) {
+      void subQuery.refetch()
+      toast(t('subscription.riskAckNotReady'), 'error')
+      return
+    }
     setTogglingId(profile.id)
     try {
       const res = await toggleSubscriptionProfile({
@@ -293,8 +360,15 @@ export default function SubscriptionPage() {
         enabled: enable,
         confirm: true,
         ...(overwriteExisting ? { overwrite_existing: true } : {}),
+        ...(enable && ackVersion !== undefined ? { risk_ack_version: ackVersion } : {}),
       })
       if (!res.ok) {
+        if (res.error === 'risk_ack_required') {
+          setConflictModal(null)
+          setRiskChecked(false)
+          setRiskModal({ profile })
+          void subQuery.refetch()
+        }
         toast(errText(res.error), 'error')
         return
       }
@@ -324,7 +398,17 @@ export default function SubscriptionPage() {
       scheduleSettledRefresh()
     } catch (e) {
       if (e instanceof ShieldApiError && e.status === 409 && e.code === 'existing_unmanaged_wrapper') {
-        setConflictModal({ profile, files: parse409Files(e) })
+        if (typeof ackVersion === 'number') {
+          setConflictModal({ profile, files: parse409Files(e), riskAckVersion: ackVersion })
+        }
+        return
+      }
+      if (e instanceof ShieldApiError && e.status === 400 && e.code === 'risk_ack_required') {
+        setConflictModal(null)
+        setRiskChecked(false)
+        setRiskModal({ profile })
+        void subQuery.refetch()
+        toast(t('subscription.riskAckExpired'), 'error')
         return
       }
       if (e instanceof ShieldApiError) {
@@ -335,6 +419,39 @@ export default function SubscriptionPage() {
     } finally {
       setTogglingId(null)
     }
+  }
+
+  const handleOneClickToggle = async (
+    profile: SubscriptionProfileDescriptor,
+    enable: boolean,
+    overwriteExisting = false,
+    providedAckVersion?: number,
+  ) => {
+    if (!enable) {
+      await requestToggle(profile, false)
+      return
+    }
+    // D7：每次启用都必须弹出风险确认（无「不再提示」）；409 覆盖二次确认沿用已确认版本。
+    if (overwriteExisting && typeof providedAckVersion === 'number') {
+      await requestToggle(profile, true, true, providedAckVersion)
+      return
+    }
+    if (riskAckVersion === null) {
+      void subQuery.refetch()
+      toast(t('subscription.riskAckNotReady'), 'error')
+      return
+    }
+    setRiskChecked(false)
+    setRiskModal({ profile })
+  }
+
+  const confirmRiskEnable = () => {
+    if (!riskModal || !riskChecked || riskAckVersion === null || togglingId) return
+    const profile = riskModal.profile
+    const ack = riskAckVersion
+    setRiskModal(null)
+    setRiskChecked(false)
+    void requestToggle(profile, true, false, ack)
   }
 
   const patchSub = async (
@@ -415,13 +532,21 @@ export default function SubscriptionPage() {
 
   const envBlockText = (() => {
     if (!subData) return ''
-    if (envFmt === 'orca') return JSON.stringify(subData.env_preview ?? {}, null, 2)
-    return (subData.snippets?.[envFmt] ?? '').replaceAll('__MASKIT_CLI__', activeProfile?.cli || 'agy')
+    const preview = activeProfile?.env_preview ?? subData.env_preview ?? {}
+    if (envFmt === 'orca') return JSON.stringify(preview, null, 2)
+    const sh = envFmt === 'powershell' ? 'powershell' : envFmt === 'cmd' ? 'cmd' : 'bash'
+    const snippet = activeProfile?.snippets?.[sh] ?? subData.snippets?.[sh] ?? ''
+    return snippet.replaceAll('__MASKIT_CLI__', activeProfile?.cli || 'agy')
   })()
 
   const verifyCommandFor = (profile: SubscriptionProfileDescriptor) => {
     const cmd = profile.command_hint || profile.cli || profile.id
-    return `${cmd} -p "${t('subscription.verifyProbePrompt')}"`
+    const prompt = t('subscription.verifyProbePrompt')
+    const rawArgs = profile.verify_args && profile.verify_args.length > 0
+      ? profile.verify_args
+      : ['-p', '{prompt}']
+    const args = rawArgs.map((arg) => (arg === '{prompt}' ? `"${prompt}"` : arg))
+    return `${cmd} ${args.join(' ')}`
   }
 
   return (
@@ -494,16 +619,21 @@ export default function SubscriptionPage() {
                         {t('settings.subscription.stopPolicyNotice')}
                       </p>
                     </div>
-                    <Button
-                      size="sm"
-                      className="shrink-0"
-                      disabled={busy || remoteMode}
-                      loading={busy}
-                      onClick={() => void handleOneClickToggle(profile, true)}
-                    >
-                      {!busy && <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
-                      {t('subscription.oneClickEnable')}
-                    </Button>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      <Button
+                        size="sm"
+                        className="shrink-0"
+                        disabled={busy || remoteMode || riskAckVersion === null}
+                        loading={busy}
+                        onClick={() => void handleOneClickToggle(profile, true)}
+                      >
+                        {!busy && <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
+                        {t('subscription.oneClickEnable')}
+                      </Button>
+                      <span className="text-2xs text-muted-foreground">
+                        {t('subscription.riskConfirmHint')}
+                      </span>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -574,16 +704,66 @@ export default function SubscriptionPage() {
                       </div>
                     )}
 
+                    {/* 封装漂移告警：CLI 自动更新可能覆盖托管封装或迁移原生目标 */}
+                    {profile.has_cli_adapter && !remoteMode && cliStatus
+                      && (cliStatus.wrapper_tampered || cliStatus.target_missing) && (
+                      <div className="flex flex-col gap-2 rounded-md border border-warning/45 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <div className="space-y-0.5">
+                            <p className="font-medium">
+                              {cliStatus.wrapper_tampered
+                                ? t('subscription.wrapperTamperedWarn')
+                                : tf('subscription.targetMissingWarn', { cli: profile.command_hint || profile.cli })}
+                            </p>
+                            <p>{t('subscription.wrapperDriftHint')}</p>
+                          </div>
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="shrink-0"
+                          disabled={busy || remoteMode || riskAckVersion === null}
+                          onClick={() => void handleOneClickToggle(profile, true)}
+                        >
+                          {t('subscription.repairWrapperBtn')}
+                        </Button>
+                      </div>
+                    )}
+
                     {/* 原生 CLI 未找到或 PATH 优先级提醒 */}
                     {profile.has_cli_adapter && !remoteMode && cliStatus && !cliStatus.native_binary && (
                       <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-2xs text-muted-foreground">
                         {tf('subscription.nativeMissingNotice', { cli: profile.command_hint || profile.cli })}
                       </div>
                     )}
-                    {cliStatus?.installed && (!cliStatus.wrapper_in_path || !cliStatus.precedes_native) && (
+                    {cliStatus?.installed && cliStatus.native_in_system_path && (
+                      <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{tf('subscription.systemPathWarn', { dir: cliStatus.target_dir })}</span>
+                      </div>
+                    )}
+                    {cliStatus?.installed && !cliStatus.native_in_system_path
+                      && (!cliStatus.wrapper_in_path || !cliStatus.precedes_native) && (
                       <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink">
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                         <span>{tf('settings.subscription.pathOrderWarn', { dir: cliStatus.target_dir })}</span>
+                      </div>
+                    )}
+
+                    {/* 客户端差异提示：Claude / Codex */}
+                    {profile.cli === 'claude' && (
+                      <div className="space-y-1 rounded-md border border-border bg-muted/25 px-3 py-2 text-2xs text-muted-foreground">
+                        <p className="font-medium text-foreground">{t('subscription.claudeNoticeTitle')}</p>
+                        <p>{t('subscription.claudeBaseUrlNotice')}</p>
+                        <p>{t('subscription.claudeBackgroundNotice')}</p>
+                      </div>
+                    )}
+                    {profile.cli === 'codex' && (
+                      <div className="space-y-1 rounded-md border border-border bg-muted/25 px-3 py-2 text-2xs text-muted-foreground">
+                        <p className="font-medium text-foreground">{t('subscription.codexNoticeTitle')}</p>
+                        <p>{t('subscription.codexConfigConflictNotice')}</p>
+                        <p>{t('subscription.codexApiKeyNotice')}</p>
                       </div>
                     )}
 
@@ -787,6 +967,11 @@ export default function SubscriptionPage() {
                         {t('settings.subscription.addHost')}
                       </Button>
                     </div>
+                    {profile.cli === 'codex' && (
+                      <p className="text-2xs leading-relaxed text-muted-foreground">
+                        {t('subscription.codexHostsNotice')}
+                      </p>
+                    )}
                   </div>
 
                   {/* 3. Orca / Shell 作用域环境变量 + 证书工具 */}
@@ -855,6 +1040,35 @@ export default function SubscriptionPage() {
                     <pre className="max-h-48 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed select-all">
                       {envBlockText}
                     </pre>
+
+                    {cliStatus?.installed && cliStatus.native_in_system_path && profile.snippets?.powershell_function && (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-2xs font-medium text-foreground">
+                            {t('subscription.psFunctionLabel')}
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => void doCopy(
+                              `psfn-${profile.id}`,
+                              profile.snippets?.powershell_function ?? '',
+                            )}
+                          >
+                            {copiedKey === `psfn-${profile.id}` ? (
+                              <Check className="mr-1 h-3 w-3 text-success-ink" />
+                            ) : (
+                              <Copy className="mr-1 h-3 w-3" />
+                            )}
+                            {t('common.copy')}
+                          </Button>
+                        </div>
+                        <p className="text-2xs text-muted-foreground">{t('subscription.psFunctionHint')}</p>
+                        <pre className="max-h-32 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed select-all">
+                          {profile.snippets.powershell_function}
+                        </pre>
+                      </div>
+                    )}
                   </div>
                 </Section>
               )}
@@ -884,14 +1098,74 @@ export default function SubscriptionPage() {
               {t('common.cancel')}
             </Button>
             <Button
-              disabled={togglingId !== null}
+              disabled={togglingId !== null || typeof conflictModal?.riskAckVersion !== 'number'}
               loading={togglingId !== null}
               onClick={() => {
                 if (!conflictModal) return
-                void handleOneClickToggle(conflictModal.profile, true, true)
+                void handleOneClickToggle(
+                  conflictModal.profile,
+                  true,
+                  true,
+                  conflictModal.riskAckVersion,
+                )
               }}
             >
               {t('subscription.overwriteEnableBtn')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* D7：封号风险确认弹窗（阻断遮罩/外部交互关闭，无「不再提示」） */}
+      <Dialog
+        open={riskModal !== null}
+        onOpenChange={(o) => {
+          if (!o) closeRiskModal()
+        }}
+      >
+        <DialogContent
+          onPointerDownOutside={(e) => e.preventDefault()}
+          onInteractOutside={(e) => e.preventDefault()}
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-warning-ink" />
+              {t('subscription.riskModalTitle')}
+            </DialogTitle>
+            <DialogDescription>
+              {tf('subscription.riskModalDesc', {
+                name: riskModal?.profile.name || riskModal?.profile.command_hint || '',
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <ul className="list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-muted-foreground">
+            <li>{t('subscription.riskPoint1')}</li>
+            <li>{t('subscription.riskPoint2')}</li>
+            <li>{t('subscription.riskPoint3')}</li>
+          </ul>
+          <label className="flex cursor-pointer items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-foreground">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-600"
+              checked={riskChecked}
+              onChange={(e) => setRiskChecked(e.target.checked)}
+            />
+            <span>{t('subscription.riskCheckbox')}</span>
+          </label>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={closeRiskModal}
+              disabled={togglingId !== null}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              disabled={!riskChecked || togglingId !== null || riskAckVersion === null}
+              loading={togglingId !== null}
+              onClick={confirmRiskEnable}
+            >
+              {t('subscription.riskConfirmEnableBtn')}
             </Button>
           </DialogFooter>
         </DialogContent>

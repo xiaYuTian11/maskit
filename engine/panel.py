@@ -58,6 +58,8 @@ from shield_defaults import (
     DEFAULT_EGRESS_PROXY,
     DEFAULT_COMMAND_BLOCK,
     SUBSCRIPTION_PORT,
+    SUBSCRIPTION_RISK_ACK_VERSION,
+    is_valid_subscription_risk_ack_version,
     DEFAULT_SUBSCRIPTION_PROFILES,
     DEFAULT_SUBSCRIPTION_PROXY,
     normalize_subscription_proxy_config,
@@ -2971,6 +2973,60 @@ def _enabled_subscription_profile_ids(cfg=None):
     }
 
 
+def _subscription_has_ws_profile(sub=None):
+    """当前启用 profile 中是否包含 WebSocket 推理路径（Codex 等）。
+
+    5803 sidecar 若开启 mitmproxy HTTP/2（http2=true），部分客户端会走
+    RFC 8441 扩展 CONNECT 发起 WS，而透明代理层只支持 HTTP/1.1 Upgrade，
+    会返回 403 ws_http2_unsupported。因此存在启用 WS profile 时仅对 5803
+    sidecar 强制 http2=false（不改主代理，也不改用户全局配置）。
+    """
+    profs = (sub or {}).get("profiles") if isinstance(sub, dict) else {}
+    if not isinstance(profs, dict):
+        return False
+    for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
+        p = profs.get(pid)
+        if isinstance(p, dict) and p.get("enabled") and (meta.get("ws_paths") or []):
+            return True
+    return False
+
+
+def _subscription_http2_effective(cfg=None, sub=None):
+    c = cfg or {}
+    if sub is None:
+        sub = normalize_subscription_proxy_config(c.get("subscription_proxy"))
+    return bool(c.get("http2", False)) and not _subscription_has_ws_profile(sub)
+
+
+def _enabling_requires_risk_ack(before_cfg, after_cfg):
+    """检测配置前后快照是否存在任一启用位 False -> True 的跃迁。
+
+    接受完整配置对象，也接受已归一化的 subscription_proxy 子对象
+    （用于增量配置在写盘前比较）。顶层与全部已注册 profile 任一启用
+    都视为风险确认覆盖范围。
+    """
+    def _norm(c):
+        try:
+            if isinstance(c, dict) and "subscription_proxy" in c:
+                raw = c.get("subscription_proxy")
+            else:
+                raw = c
+            return normalize_subscription_proxy_config(raw)
+        except Exception:
+            return normalize_subscription_proxy_config(None)
+
+    before_sub = _norm(before_cfg)
+    after_sub = _norm(after_cfg)
+    if not before_sub.get("enabled") and after_sub.get("enabled"):
+        return True
+    for pid in DEFAULT_SUBSCRIPTION_PROFILES:
+        b = bool(((before_sub.get("profiles") or {}).get(pid) or {}).get("enabled"))
+        a = bool(((after_sub.get("profiles") or {}).get(pid) or {}).get("enabled"))
+        if not b and a:
+            return True
+    return False
+
+
 def _points_to_self_proxy(url, cfg=None):
     """校验出口代理地址是否指向 Maskit 自身监听端口（防自环死锁）。"""
     text = str(url or "").strip()
@@ -3134,7 +3190,7 @@ def _subscription_restart_signature(cfg, probe=False, fresh=False, *, resolved_u
     if resolved_url is None:
         resolved_url, _src, _ok = _resolve_subscription_egress(cfg, probe=probe, fresh=fresh)
     return (True, sub["port"], sub.get("egress_mode"), resolved_url,
-            tuple(subscription_mitm_hosts(sub)))
+            tuple(subscription_mitm_hosts(sub)), _subscription_http2_effective(cfg, sub))
 
 
 def parse_system_proxy(server):
@@ -4247,7 +4303,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                     "--mode", f"upstream:{eg_url}" if eg_url else "regular",
                     "--set", "flow_detail=0", "--set", "termlog_verbosity=warn",
                     "--set", "connection_strategy=lazy",
-                    "--set", f"http2={'true' if cfg.get('http2', False) else 'false'}"]
+                    "--set", f"http2={'true' if _subscription_http2_effective(cfg, sub) else 'false'}"]
             runtime_signature = _subscription_restart_signature(cfg, resolved_url=eg_url)
             # TLS filtering lives in the addon, so profile changes cannot broaden the old proxy.
             child_env = _child_env_for_mitmdump()
@@ -4272,7 +4328,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                                          runtime_egress=eg_url, egress_source=eg_src,
                                          last_error="", last_logged_error="", err_streak=0)
                     if prev_logged:
-                        _emit_log(f"[panel] 官方订阅通道已恢复（出口 {eg_src or 'direct'}）")
+                        _emit_log(f"[panel] CLI 代理接入通道已恢复（出口 {eg_src or 'direct'}）")
                     # 降级必须留痕（AGENTS.md §3.8 同纪律）：以 --mode regular 直连跑起来
                     # 却一声不吞，用户就只能看到「面板显示已启用 + 自动出口」，
                     # 实际流量并未过代理。默认配置下 egress_proxy 是开的，走到这里
@@ -4300,7 +4356,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             # 时打印（`last_logged_error` 非空），所以抖动不会出现「恢复」孤行。
             if _streak >= _SUB_LOG_AFTER_FAILURES and err != prev_logged:
                 _subscription["last_logged_error"] = err
-                _emit_log(f"[panel] 官方订阅通道不可用（连续 {_streak} 次，原代理不受影响）: {err}")
+                _emit_log(f"[panel] CLI 代理接入通道不可用（连续 {_streak} 次，原代理不受影响）: {err}")
             if watch and state.get("proxy_requested") and sub["enabled"] and not REMOTE_MODE:
                 threading.Thread(target=_subscription_watchdog, args=(_subscription["generation"],), daemon=True).start()
             return False
@@ -6020,7 +6076,7 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         sub_norm["egress_mode"] = "auto"
     raw_prof_map = sub_raw.get("profiles") if isinstance(sub_raw.get("profiles"), dict) else {}
     for pid, meta in DEFAULT_SUBSCRIPTION_PROFILES.items():
-        p_norm = (sub_norm.get("profiles") or {}).get(pid) or {"enabled": True, "mitm_hosts": []}
+        p_norm = (sub_norm.get("profiles") or {}).get(pid) or {"enabled": False, "mitm_hosts": []}
         ov = raw_prof_map.get(pid) if isinstance(raw_prof_map.get(pid), dict) else {}
         if "mitm_hosts" in ov and isinstance(ov.get("mitm_hosts"), list):
             p_norm["mitm_hosts"] = _uniq([_clean_domain(x) for x in ov["mitm_hosts"] if _clean_domain(x)])[:MAX_ITEMS]
@@ -6788,11 +6844,20 @@ def api_set_config():
         # 避免并发请求各自拿到旧快照后互相覆盖（实测两个并发 POST 各改一字段会丢掉一个更新）。
         with cfg_lock:
             allow_shrink = bool(incoming.pop("_allow_shrink", False) or incoming.pop("allow_shrink", False))
-            merged = _load_config_locked()
+            before_locked = _load_config_locked()
+            before_sub = normalize_subscription_proxy_config(
+                (before_locked or {}).get("subscription_proxy") if isinstance(before_locked, dict) else None
+            )
+            merged = before_locked
             if isinstance(merged, dict):
                 for k, v in incoming.items():
                     merged[k] = v
                 incoming = merged
+            after_sub = normalize_subscription_proxy_config(
+                (incoming or {}).get("subscription_proxy") if isinstance(incoming, dict) else None
+            )
+            if _enabling_requires_risk_ack(before_sub, after_sub):
+                return jsonify({"ok": False, "error": "risk_ack_required"}), 400
             cfg = save_config(incoming, warnings, allow_shrink=allow_shrink)
             # 接管预检放在 save 之后、且用**规整后的** cfg：那时 target 已补过 scheme、
             # takeover 已是真 bool、capture_mode 是合并后的最终值——判据才对得上引擎
@@ -7079,10 +7144,14 @@ def api_patch_config():
             ports_before = set()
         with cfg_lock:
             cfg = _load_config_locked()
+            before_sub = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
             allow_before = _allow_hosts_of(cfg)
             sub_sig_before = _subscription_restart_signature(cfg)
             stop_mode_before = str(cfg.get("stop_mode") or "passthrough")
             cfg = _apply_config_patch(cfg, key, op, path, body["value"], body.get("match"))
+            after_sub = normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
+            if _enabling_requires_risk_ack(before_sub, after_sub):
+                return jsonify({"ok": False, "error": "risk_ack_required"}), 400
             cfg = save_config(cfg, warnings)
             warnings.extend(_takeover_preflight_advice(cfg))
     except Exception as e:
@@ -7152,6 +7221,42 @@ def api_config_restore():
     except Exception as e:
         return jsonify({"ok": False, "error": f"备份内容损坏: {_safe_public_text(e, 240)}"}), 400
     warnings = []
+    # D7 第 5 入口：回滚到旧备份时绝不静默恢复 5803 启用态。
+    # 仅在备份原本确有启用态（顶层或任一 profile）时才剥离并告警；
+    # 恢复本就全停用的普通备份不应产生多余 warning。
+    if isinstance(data, dict):
+        raw_sub = data.get("subscription_proxy")
+        sub_norm = normalize_subscription_proxy_config(raw_sub)
+        raw_profiles = raw_sub.get("profiles") if isinstance(raw_sub, dict) and isinstance(raw_sub.get("profiles"), dict) else {}
+        raw_had_enabled = bool(
+            isinstance(raw_sub, dict) and (
+                is_true(raw_sub.get("enabled"))
+                or any(
+                    isinstance(raw_profiles.get(pid), dict) and is_true(raw_profiles[pid].get("enabled"))
+                    for pid in DEFAULT_SUBSCRIPTION_PROFILES
+                )
+            )
+        )
+        norm_had_enabled = bool(
+            sub_norm.get("enabled")
+            or any(bool(((sub_norm.get("profiles") or {}).get(pid) or {}).get("enabled"))
+                   for pid in DEFAULT_SUBSCRIPTION_PROFILES)
+        )
+        if raw_had_enabled or norm_had_enabled:
+            sub_mut = raw_sub if isinstance(raw_sub, dict) else {}
+            data["subscription_proxy"] = sub_mut
+            sub_mut["enabled"] = False
+            profs_mut = sub_mut.get("profiles")
+            if not isinstance(profs_mut, dict):
+                profs_mut = {}
+                sub_mut["profiles"] = profs_mut
+            for pid in DEFAULT_SUBSCRIPTION_PROFILES:
+                entry = profs_mut.get(pid)
+                if not isinstance(entry, dict):
+                    entry = {}
+                    profs_mut[pid] = entry
+                entry["enabled"] = False
+            warnings.append("已停用 CLI 代理接入，请在页面重新确认风险后启用")
     try:
         ports_before = set(_expected_listen_ports())
     except Exception:
@@ -11618,31 +11723,118 @@ def _win_forward_path(p):
     return str(p).replace("\\", "/")
 
 
-def _build_subscription_env(combined_ca_path):
-    """生成只作用于 CLI/Orca 子进程作用域的环境变量与各 Shell 启动片段。"""
+def _merge_no_proxy_value(existing):
+    """保留既有 NO_PROXY 条目并追加本地回环直连地址（去重、不覆盖企业内网清单）。"""
+    parts = []
+    for chunk in str(existing or "").split(","):
+        item = chunk.strip()
+        if item and item not in parts:
+            parts.append(item)
+    for item in ("127.0.0.1", "localhost", "::1"):
+        if item not in parts:
+            parts.append(item)
+    return ",".join(parts)
+
+
+def _build_subscription_env(combined_ca_path, cli=None):
+    """按 CLI profile 生成只作用于子进程作用域的环境变量与各 Shell 启动片段。
+
+    ``cli=None`` 保持历史默认（agy）兼容；不同 profile 遵守 inject_all_proxy
+    （claude/codex 不注入 ALL_PROXY），并追加 extra_env（如 codex 的
+    CODEX_CA_CERTIFICATE）。NO_PROXY / no_proxy 采用保留追加而非硬覆盖。
+    """
+    spec = _SUBSCRIPTION_CLI_SPECS.get(cli) if cli else _SUBSCRIPTION_CLI_SPECS.get("agy")
+    spec = spec or {}
+    inject_all = bool(spec.get("inject_all_proxy", True))
+    extra_env_tpl = spec.get("extra_env") or {}
     proxy_url = f"http://127.0.0.1:{_subscription_port()}"
     ca_str = str(combined_ca_path)
     ca_posix_win = _win_forward_path(ca_str) if sys.platform == "win32" else ca_str
     env = {
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
-        "ALL_PROXY": proxy_url,
+    }
+    if inject_all:
+        env["ALL_PROXY"] = proxy_url
+    env.update({
         "http_proxy": proxy_url,
         "https_proxy": proxy_url,
-        "all_proxy": proxy_url,
-        "NO_PROXY": "127.0.0.1,localhost,::1",
-        "no_proxy": "127.0.0.1,localhost,::1",
-        "SSL_CERT_FILE": ca_str,
-        "NODE_EXTRA_CA_CERTS": ca_str,
-    }
-    ps_lines = [f"$env:{key} = '{value.replace(chr(39), chr(39) * 2)}'" for key, value in env.items()]
+    })
+    if inject_all:
+        env["all_proxy"] = proxy_url
+    # 大写/小写两侧既有条目合并后再追加回环地址，与 Shell 片段的运行时合并口径一致：
+    # 避免 POSIX 下用户只设了小写 no_proxy 时，复制 Orca JSON（大写键）丢失内网清单。
+    _existing_np = ",".join(
+        v for v in (os.environ.get("NO_PROXY"), os.environ.get("no_proxy")) if v
+    )
+    _merged_np = _merge_no_proxy_value(_existing_np)
+    env["NO_PROXY"] = _merged_np
+    env["no_proxy"] = _merged_np
+    env["SSL_CERT_FILE"] = ca_str
+    env["NODE_EXTRA_CA_CERTS"] = ca_str
+    for key, tpl in extra_env_tpl.items():
+        if not key:
+            continue
+        env[str(key)] = str(tpl).replace("{ca}", ca_str)
+
+    # PowerShell snippet: NO_PROXY 用运行时条件追加，避免覆盖用户已设置的清单
+    ps_lines = []
+    for key, value in env.items():
+        if key in ("NO_PROXY", "no_proxy"):
+            # Windows PowerShell 环境变量大小写不敏感，仅写一份防重复追加；
+            # 非 Windows 下两者大小写独立，未设置的一方继承另一方既有条目。
+            if sys.platform == "win32" and key == "no_proxy":
+                continue
+            var = f"$env:{key}"
+            other = f"$env:{'no_proxy' if key == 'NO_PROXY' else 'NO_PROXY'}"
+            elif_branch = ""
+            if sys.platform != "win32":
+                elif_branch = f" elseif ({other}) {{ {var} = \"{other},127.0.0.1,localhost,::1\" }}"
+            ps_lines.append(
+                f"if ({var}) {{ {var} = \"{var},127.0.0.1,localhost,::1\" }}"
+                f"{elif_branch} else {{ {var} = '127.0.0.1,localhost,::1' }}"
+            )
+        else:
+            ps_lines.append(f"$env:{key} = '{str(value).replace(chr(39), chr(39) * 2)}'")
     ps = "powershell" if sys.platform == "win32" else "pwsh"
     snippets = {
         "powershell": ps + " -NoProfile -Command {\n  " + "\n  ".join(ps_lines) + "\n  & __MASKIT_CLI__\n}",
-        "cmd": 'cmd /d /c "' + " & ".join(f'set "{key}={value}"' for key, value in env.items()) + ' & __MASKIT_CLI__"',
-        "bash": "env " + " ".join(shlex.quote(f"{key}={ca_posix_win if key in ('SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS') else value}")
-                                    for key, value in env.items()) + " __MASKIT_CLI__",
     }
+
+    # CMD snippet: 延迟展开下条件追加 NO_PROXY；Windows cmd 环境变量大小写不敏感
+    cmd_parts = []
+    for key, value in env.items():
+        if key in ("NO_PROXY", "no_proxy"):
+            continue
+        cmd_parts.append(f'set "{key}={value}"')
+    # 注意：if/else 后若直接跟 `& 下一条命令`，cmd 会把后续整段都算进 else 分支，
+    # 条件为真时后面的命令（包括 CLI 启动）会被整段跳过。必须用外层括号包住整个
+    # if/else 再 `&` 接后续命令。
+    cmd_parts.append(
+        '(if defined NO_PROXY (set "NO_PROXY=!NO_PROXY!,127.0.0.1,localhost,::1") '
+        'else (set "NO_PROXY=127.0.0.1,localhost,::1"))'
+    )
+    snippets["cmd"] = 'cmd /v:on /d /c "' + " & ".join(cmd_parts) + ' & __MASKIT_CLI__"'
+
+    # POSIX bash snippet: 保留首 token `env`；NO_PROXY 用参数展开在运行时保留追加；
+    # 大写/小写互相合并既有条目，避免只设了其中一方的内网直连清单在另一方丢失。
+    bash_parts = []
+    for key, value in env.items():
+        if key == "NO_PROXY":
+            bash_parts.append(
+                f'{key}="${{{key}:+${{{key}}},}}${{no_proxy:+${{no_proxy}},}}'
+                '127.0.0.1,localhost,::1"'
+            )
+            continue
+        if key == "no_proxy":
+            bash_parts.append(
+                'no_proxy="${no_proxy:+${no_proxy},}${NO_PROXY:+${NO_PROXY},}'
+                '127.0.0.1,localhost,::1"'
+            )
+            continue
+        bval = ca_posix_win if str(value) == ca_str else str(value)
+        bash_parts.append(shlex.quote(f"{key}={bval}"))
+    snippets["bash"] = "env " + " ".join(bash_parts) + " __MASKIT_CLI__"
     return env, snippets
 
 
@@ -11650,7 +11842,14 @@ def _default_wrapper_dir():
     home = Path.home()
     if sys.platform == "win32":
         return home / "bin"
-    return home / ".local" / "bin"
+    # D9: 与 Claude Code 官方原生 ~/.local/bin/claude 物理隔离，避免同目录撞名
+    return home / ".maskit" / "bin"
+
+
+def _legacy_wrapper_dir(cli):
+    if sys.platform != "win32" and cli == "agy":
+        return Path.home() / ".local" / "bin"
+    return None
 
 
 _FORBIDDEN_WRAPPER_DIR_PARTS = frozenset({
@@ -11692,7 +11891,7 @@ def _is_maskit_wrapper_file(path):
         return False
 
 
-# 表驱动官方订阅 CLI 适配注册表：后续新增官方订阅 CLI（如 claude / codex 等）
+# 表驱动 CLI 代理接入适配注册表：后续新增官方 CLI（如 claude / codex 等）
 # 只需在此登记查找规则与脚本名，状态检查、局部封装安装/卸载与一键开关均自动生效。
 _SUBSCRIPTION_CLI_SPECS = {
     "agy": {
@@ -11702,8 +11901,11 @@ _SUBSCRIPTION_CLI_SPECS = {
         "real_env_var": "AGY_REAL",
         "posix_name": "agy",
         "cmd_name": "agy.cmd",
-        "win_candidates": lambda local_app: [Path(local_app) / "agy" / "bin" / "agy.exe"],
+        "ps1_name": "agy.ps1",
+        "win_candidates": lambda local_app, home: [Path(local_app) / "agy" / "bin" / "agy.exe"],
+        "win_package_paths": (),
         "win_exe_names": ("agy.exe", "agy"),
+        "win_cmd_shim": False,
         "posix_candidates": lambda home: [
             home / ".agy" / "bin" / "agy",
             home / ".local" / "bin" / "agy",
@@ -11715,12 +11917,89 @@ _SUBSCRIPTION_CLI_SPECS = {
             Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
             home / "Applications" / "Antigravity.app" / "Contents" / "Resources" / "app" / "bin" / "agy",
         ],
+        "posix_package_paths": (),
         "posix_exe_names": ("agy",),
+        "allow_js": False,
+        "inject_all_proxy": True,
+        "extra_env": {},
+        "verify_args": ["-p", "{prompt}"],
+    },
+    "claude": {
+        "cli": "claude",
+        "profile_id": "claude",
+        "proxy_env_var": "CLAUDE_PROXY",
+        "real_env_var": "CLAUDE_REAL",
+        "posix_name": "claude",
+        "cmd_name": "claude.cmd",
+        "ps1_name": "claude.ps1",
+        "win_candidates": lambda local_app, home: [
+            Path(home) / ".local" / "bin" / "claude.exe",
+        ],
+        "win_package_paths": (
+            "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "node_modules/@anthropic-ai/claude-code/bin/claude.js",
+        ),
+        "win_exe_names": ("claude.exe",),
+        "win_cmd_shim": True,
+        "posix_candidates": lambda home: [
+            home / ".local" / "bin" / "claude",
+            home / ".claude" / "local" / "claude",
+            home / "bin" / "claude",
+            Path("/opt/homebrew/bin/claude"),
+            Path("/usr/local/bin/claude"),
+        ],
+        "darwin_candidates": lambda home: [],
+        "posix_package_paths": (
+            "lib/node_modules/@anthropic-ai/claude-code/bin/claude.js",
+            "node_modules/@anthropic-ai/claude-code/bin/claude.js",
+        ),
+        "posix_exe_names": ("claude",),
+        "allow_js": True,
+        "inject_all_proxy": False,
+        "extra_env": {},
+        "verify_args": ["-p", "{prompt}"],
+    },
+    "codex": {
+        "cli": "codex",
+        "profile_id": "codex",
+        "proxy_env_var": "CODEX_PROXY",
+        "real_env_var": "CODEX_REAL",
+        "posix_name": "codex",
+        "cmd_name": "codex.cmd",
+        "ps1_name": "codex.ps1",
+        "win_candidates": lambda local_app, home: [],
+        # 优先 bin/codex.js：实测该入口会设置 CODEX_MANAGED_BY_NPM /
+        # CODEX_MANAGED_PACKAGE_ROOT 并清理互斥变量，直接绕过会丢失自更新归属。
+        "win_package_paths": (
+            "node_modules/@openai/codex/bin/codex.js",
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+        ),
+        "win_exe_names": ("codex.exe",),
+        "win_cmd_shim": True,
+        "posix_candidates": lambda home: [
+            home / ".local" / "bin" / "codex",
+            home / "bin" / "codex",
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+        ],
+        "darwin_candidates": lambda home: [],
+        "posix_package_paths": (
+            "lib/node_modules/@openai/codex/bin/codex.js",
+            "node_modules/@openai/codex/bin/codex.js",
+        ),
+        "posix_exe_names": ("codex",),
+        "allow_js": True,
+        "inject_all_proxy": False,
+        "extra_env": {"CODEX_CA_CERTIFICATE": "{ca}"},
+        "verify_args": ["exec", "{prompt}"],
     },
 }
 
 
-def _expected_wrapper_names(cli="agy"):
+def _wrapper_core_names(cli="agy"):
     spec = _SUBSCRIPTION_CLI_SPECS.get(cli)
     if not spec:
         return []
@@ -11729,8 +12008,43 @@ def _expected_wrapper_names(cli="agy"):
     return [spec["posix_name"]]
 
 
+def _expected_wrapper_names(cli="agy"):
+    spec = _SUBSCRIPTION_CLI_SPECS.get(cli)
+    if not spec:
+        return []
+    names = _wrapper_core_names(cli)
+    if sys.platform == "win32":
+        names = names + [spec.get("ps1_name") or f"{cli}.ps1"]
+    return names
+
+
+def _looks_like_npm_cmd_shim(path, cli):
+    """仅当 .cmd/.bat 内容形似 npm 生成的 node_modules 转发 shim 时才接受。"""
+    try:
+        if path.suffix.lower() not in (".cmd", ".bat") or not path.is_file():
+            return False
+        text = path.read_text(encoding="utf-8", errors="replace")[:4096].lower()
+        return (
+            "node_modules" in text
+            and ("%~dp0" in text or "%dp0%" in text)
+            and str(cli or "").lower() in text
+        )
+    except Exception:
+        return False
+
+
+def _resolve_node_binary():
+    try:
+        found = shutil.which("node")
+        if found:
+            return str(Path(found).resolve()) if Path(found).exists() else found
+    except Exception:
+        pass
+    return ""
+
+
 def _find_real_cli_binary(cli, skip_dirs=()):
-    """定位真实的原生 CLI 二进制，显式跳过目标封装目录与已托管脚本防自循环。"""
+    """定位真实的原生 CLI 二进制/JS 入口，显式跳过目标封装目录与已托管脚本防自循环。"""
     spec = _SUBSCRIPTION_CLI_SPECS.get(cli)
     if not spec:
         return None
@@ -11740,31 +12054,72 @@ def _find_real_cli_binary(cli, skip_dirs=()):
             skip_resolved.add(Path(d).resolve())
         except Exception:
             pass
-    candidates = []
+    node_available = bool(_resolve_node_binary())
+    allow_js = bool(spec.get("allow_js"))
+    candidates = []  # (path, is_cmd_shim)
+    path_entries = []
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            path_entries.append(entry)
     if sys.platform == "win32":
-        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        home = Path.home()
+        local_app = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
         win_fn = spec.get("win_candidates")
         if callable(win_fn):
-            candidates.extend(win_fn(local_app))
+            candidates.extend((p, False) for p in win_fn(local_app, home))
+        bases = []
+        for entry in path_entries:
+            bases.append(Path(entry))
+        bases.append(Path(appdata) / "npm")
+        bases.append(Path(local_app) / "npm")
+        seen_bases = set()
+        for base in bases:
+            try:
+                key = str(base).lower()
+            except Exception:
+                key = str(base)
+            if key in seen_bases:
+                continue
+            seen_bases.add(key)
+            for rel in spec.get("win_package_paths") or ():
+                candidates.append((base / rel, False))
         exe_names = spec.get("win_exe_names") or (f"{cli}.exe", cli)
+        for entry in path_entries:
+            for name in exe_names:
+                candidates.append((Path(entry) / name, False))
+        if spec.get("win_cmd_shim"):
+            for entry in path_entries:
+                candidates.append((Path(entry) / f"{cli}.cmd", True))
     else:
         home = Path.home()
         if sys.platform == "darwin":
             darwin_fn = spec.get("darwin_candidates")
             if callable(darwin_fn):
-                candidates.extend(darwin_fn(home))
+                candidates.extend((p, False) for p in darwin_fn(home))
         posix_fn = spec.get("posix_candidates")
         if callable(posix_fn):
-            candidates.extend(posix_fn(home))
+            candidates.extend((p, False) for p in posix_fn(home))
+        pkg_roots = []
+        for entry in path_entries:
+            p = Path(entry)
+            pkg_roots.extend([p.parent, p])
+        pkg_roots.extend([
+            Path("/usr/local"),
+            Path("/opt/homebrew"),
+            home / ".npm-global",
+            home / ".local",
+        ])
+        for root in pkg_roots:
+            for rel in spec.get("posix_package_paths") or ():
+                candidates.append((root / rel, False))
         exe_names = spec.get("posix_exe_names") or (cli,)
-    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
-        entry = entry.strip()
-        if not entry:
-            continue
-        for name in exe_names:
-            candidates.append(Path(entry) / name)
+        for entry in path_entries:
+            for name in exe_names:
+                candidates.append((Path(entry) / name, False))
     seen = set()
-    for cand in candidates:
+    for cand, is_cmd_shim in candidates:
         try:
             resolved = cand.resolve()
         except Exception:
@@ -11776,31 +12131,79 @@ def _find_real_cli_binary(cli, skip_dirs=()):
             continue
         if not resolved.is_file():
             continue
-        if resolved.suffix.lower() not in (".exe", "") and sys.platform == "win32":
-            continue
+        suffix = resolved.suffix.lower()
+        if is_cmd_shim:
+            if sys.platform != "win32" or not _looks_like_npm_cmd_shim(resolved, cli):
+                continue
+        elif sys.platform == "win32":
+            if suffix not in (".exe", ""):
+                if not (allow_js and suffix == ".js" and node_available):
+                    continue
+        else:
+            if suffix in (".cmd", ".bat", ".ps1", ".exe"):
+                continue
+            if suffix == ".js" and not (allow_js and node_available):
+                continue
         if _is_maskit_wrapper_file(resolved):
             continue
         return str(resolved)
     return None
 
 
-def _path_priority_info(wrapper_dir, real_bin):
-    """检查当前进程 PATH 中封装目录与原生目录先后顺序。"""
+def _windows_system_path_entries():
+    if sys.platform != "win32":
+        return []
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ) as key:
+            val, _typ = winreg.QueryValueEx(key, "Path")
+            return [p for p in str(val or "").split(";") if p.strip()]
+    except Exception:
+        return []
+
+
+def _norm_path_for_compare(raw):
+    try:
+        text = os.path.expandvars(str(raw).strip().strip('"'))
+        if not text:
+            return ""
+        return os.path.normcase(str(Path(text).resolve()))
+    except Exception:
+        try:
+            return os.path.normcase(os.path.expandvars(str(raw).strip().strip('"'))
+                                    .rstrip("\\/"))
+        except Exception:
+            return ""
+
+
+def _path_priority_info(wrapper_dir, real_bin, cli=None):
+    """检查 PATH 中托管封装目录与原生 shim 目录的先后顺序及系统级 PATH 压制。"""
     if not wrapper_dir:
-        return {"wrapper_in_path": False, "precedes_native": False}
+        return {
+            "wrapper_in_path": False,
+            "precedes_native": False,
+            "native_shim_dir": "",
+            "native_in_system_path": False,
+        }
     try:
         w_res = Path(wrapper_dir).resolve()
     except Exception:
         w_res = Path(wrapper_dir)
-    n_res = None
-    if real_bin:
-        try:
-            n_res = Path(real_bin).resolve().parent
-        except Exception:
-            n_res = Path(real_bin).parent
+    cli_name = str(cli or "").strip().lower()
+    # 若调用方没传 cli，则从 wrapper 目录里的文件名无法推知；仍回退比较 real_bin 父目录
+    shim_names = []
+    if cli_name:
+        shim_names = [cli_name, f"{cli_name}.cmd", f"{cli_name}.exe", f"{cli_name}.ps1"]
+        if sys.platform == "win32":
+            shim_names.extend([f"{cli_name}.bat"])
     w_idx = None
-    n_idx = None
-    for idx, seg in enumerate((os.environ.get("PATH") or "").split(os.pathsep)):
+    native_idx = None
+    native_shim_dir = ""
+    path_parts = (os.environ.get("PATH") or "").split(os.pathsep)
+    for idx, seg in enumerate(path_parts):
         seg = seg.strip()
         if not seg:
             continue
@@ -11810,11 +12213,52 @@ def _path_priority_info(wrapper_dir, real_bin):
             continue
         if w_idx is None and s_res == w_res:
             w_idx = idx
-        if n_idx is None and n_res is not None and s_res == n_res:
-            n_idx = idx
+            continue
+        if native_idx is None and shim_names:
+            for name in shim_names:
+                cand = Path(seg) / name
+                try:
+                    if cand.is_file() and not _is_maskit_wrapper_file(cand):
+                        native_idx = idx
+                        native_shim_dir = str(seg)
+                        break
+                except Exception:
+                    continue
+    if native_idx is None and real_bin:
+        try:
+            n_dir = Path(real_bin).resolve().parent
+        except Exception:
+            n_dir = Path(real_bin).parent
+        for idx, seg in enumerate(path_parts):
+            seg = seg.strip()
+            if not seg:
+                continue
+            try:
+                s_res = Path(seg).resolve()
+            except Exception:
+                continue
+            if s_res == n_dir and s_res != w_res:
+                native_idx = idx
+                native_shim_dir = str(seg)
+                break
+    native_in_system_path = False
+    if sys.platform == "win32":
+        sys_dirs = {_norm_path_for_compare(p) for p in _windows_system_path_entries() if p.strip()}
+        sys_dirs.discard("")
+        probe_dirs = []
+        if native_shim_dir:
+            probe_dirs.append(native_shim_dir)
+        if real_bin:
+            try:
+                probe_dirs.append(str(Path(real_bin).resolve().parent))
+            except Exception:
+                probe_dirs.append(str(Path(real_bin).parent))
+        native_in_system_path = any(_norm_path_for_compare(d) in sys_dirs for d in probe_dirs if d)
     return {
         "wrapper_in_path": w_idx is not None,
-        "precedes_native": (w_idx is not None) and (n_idx is None or w_idx < n_idx),
+        "precedes_native": (w_idx is not None) and (native_idx is None or w_idx < native_idx),
+        "native_shim_dir": native_shim_dir,
+        "native_in_system_path": bool(native_in_system_path),
     }
 
 
@@ -11838,82 +12282,292 @@ def _save_wrapper_registry(data):
     )
 
 
+def _wrapper_launch_kind(real_path):
+    suffix = Path(str(real_path or "")).suffix.lower()
+    if suffix == ".js":
+        return "js"
+    if suffix in (".cmd", ".bat"):
+        return "cmd"
+    if real_path:
+        return "exe"
+    return ""
+
+
+def _cmd_batch_literal(value):
+    """转义写入 .cmd 批处理的字面量，防止路径/值中的 cmd 元字符拆句。"""
+    out = []
+    for ch in str(value or ""):
+        if ch == "%":
+            out.append("%%")
+        elif ch in "^&|<>()":
+            out.append("^" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _ps_single_quote(value):
+    """PowerShell 单引号字面量（内部单引号双写），用于生成托管 .ps1 封装。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
-    """生成受控局部封装脚本内容（Windows .cmd + Git-Bash POSIX wrapper）。"""
+    """生成受控局部封装脚本内容（Windows .cmd/.ps1 + Git-Bash POSIX wrapper）。"""
     spec = _SUBSCRIPTION_CLI_SPECS.get(cli) or _SUBSCRIPTION_CLI_SPECS["agy"]
     proxy_var = spec["proxy_env_var"]
     real_var = spec["real_env_var"]
     posix_name = spec["posix_name"]
     cmd_name = spec["cmd_name"]
+    ps1_name = spec.get("ps1_name") or f"{cli}.ps1"
+    inject_all = bool(spec.get("inject_all_proxy", True))
+    extra_env = spec.get("extra_env") or {}
     proxy_url = f"http://127.0.0.1:{_subscription_port()}"
     ca_win = str(combined_ca_path)
     real_str = str(real_bin)
     ca_bash = _win_forward_path(ca_win) if sys.platform == "win32" else ca_win
     real_bash = _win_forward_path(real_str) if sys.platform == "win32" else real_str
+    launch_kind = _wrapper_launch_kind(real_str)
+    node_bin = ""
+    if launch_kind == "js":
+        node_bin = _resolve_node_binary()
+        if not node_bin:
+            raise ValueError("node_not_found")
+    node_bash = _win_forward_path(node_bin) if (sys.platform == "win32" and node_bin) else node_bin
+
+    cmd_lit = _cmd_batch_literal
     cmd_lines = [
         "@echo off",
         "setlocal",
         f"REM {_WRAPPER_MARKER}: scoped proxy+CA for {cli}; does not alter global env or system proxy.",
-        f'set "{proxy_var}={proxy_url}"',
+        f'set "{proxy_var}={cmd_lit(proxy_url)}"',
         f'set "HTTP_PROXY=%{proxy_var}%"',
         f'set "HTTPS_PROXY=%{proxy_var}%"',
-        f'set "ALL_PROXY=%{proxy_var}%"',
+    ]
+    if inject_all:
+        cmd_lines.append(f'set "ALL_PROXY=%{proxy_var}%"')
+    cmd_lines.extend([
         f'set "http_proxy=%{proxy_var}%"',
         f'set "https_proxy=%{proxy_var}%"',
-        f'set "all_proxy=%{proxy_var}%"',
+    ])
+    if inject_all:
+        cmd_lines.append(f'set "all_proxy=%{proxy_var}%"')
+    # NO_PROXY 保留追加：只用延迟展开读取原值（`set "X=%X%"` 在值含 & 时会被
+    # cmd 二次拆句），追加完立刻 DisableDelayedExpansion，避免影响后续 %* 参数
+    #（参数含 ! 时不能被延迟展开吞掉）。大写/小写标签各自独立防撞名。
+    cmd_lines.extend([
+        "setlocal EnableDelayedExpansion",
+        "if defined NO_PROXY goto :np_u_new",
         'set "NO_PROXY=127.0.0.1,localhost,::1"',
+        "goto :np_u_done",
+        ":np_u_new",
+        'set "NO_PROXY=!NO_PROXY!,127.0.0.1,localhost,::1"',
+        ":np_u_done",
+        "if defined no_proxy goto :np_l_new",
         'set "no_proxy=127.0.0.1,localhost,::1"',
-        f'set "SSL_CERT_FILE={ca_win}"',
-        f'set "NODE_EXTRA_CA_CERTS={ca_win}"',
-        f'set "{real_var}={real_bin}"',
-        f'if not exist "%{real_var}%" (',
-        f'  echo [{cli} maskit wrapper] missing %{real_var}% 1>&2',
-        "  exit /b 127",
-        ")",
-        f'"%{real_var}%" %*',
-        "exit /b %ERRORLEVEL%",
-    ]
+        "goto :np_l_done",
+        ":np_l_new",
+        "rem Windows env is case-insensitive: no_proxy aliases NO_PROXY, already appended above.",
+        ":np_l_done",
+        "setlocal DisableDelayedExpansion",
+    ])
+    cmd_lines.extend([
+        # 注意：带引号的 set "X=..." 会把 ^ 当字面量导致路径含 & / ( ) 时不存在匹配，
+        # 因此字面量值使用不带引号 + 显式 ^ 转义写法（存储后还原为原始字符）。
+        f'set SSL_CERT_FILE={cmd_lit(ca_win)}',
+        f'set NODE_EXTRA_CA_CERTS={cmd_lit(ca_win)}',
+    ])
+    for ek, etpl in extra_env.items():
+        if not ek:
+            continue
+        cmd_lines.append(f'set {ek}={cmd_lit(str(etpl).replace("{ca}", ca_win))}')
+    cmd_lines.extend([
+        f'set {real_var}={cmd_lit(real_str)}',
+        f'if exist "%{real_var}%" goto :real_ok',
+        f'echo [{cli} maskit wrapper] missing %{real_var}% 1>&2',
+        "exit /b 127",
+        ":real_ok",
+    ])
+    if launch_kind == "js":
+        cmd_lines.extend([
+            f'set NODE_EXE={cmd_lit(node_bin)}',
+            'if exist "%NODE_EXE%" goto :node_ok',
+            f'echo [{cli} maskit wrapper] missing Node.js runtime 1>&2',
+            "exit /b 127",
+            ":node_ok",
+            f'"%NODE_EXE%" "%{real_var}%" %*',
+        ])
+    elif launch_kind == "cmd":
+        cmd_lines.append(f'call "%{real_var}%" %*')
+    else:
+        cmd_lines.append(f'"%{real_var}%" %*')
+    cmd_lines.append("exit /b %ERRORLEVEL%")
+
     sh_lines = [
         "#!/usr/bin/env bash",
         f"# {_WRAPPER_MARKER}: scoped proxy+CA for {cli}; does not alter global env or system proxy.",
         f'{proxy_var}="${{{proxy_var}:-{proxy_url}}}"',
-        f'export HTTP_PROXY="${proxy_var}" HTTPS_PROXY="${proxy_var}" ALL_PROXY="${proxy_var}"',
-        f'export http_proxy="${proxy_var}" https_proxy="${proxy_var}" all_proxy="${proxy_var}"',
-        'export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"',
-        f"export SSL_CERT_FILE={shlex.quote(ca_bash)}",
-        f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}",
-        f"{real_var}={shlex.quote(real_bash)}",
-        f'exec "${real_var}" "$@"',
     ]
+    if inject_all:
+        sh_lines.append(f'export HTTP_PROXY="${{{proxy_var}}}" HTTPS_PROXY="${{{proxy_var}}}" ALL_PROXY="${{{proxy_var}}}"')
+        sh_lines.append(f'export http_proxy="${{{proxy_var}}}" https_proxy="${{{proxy_var}}}" all_proxy="${{{proxy_var}}}"')
+    else:
+        sh_lines.append(f'export HTTP_PROXY="${{{proxy_var}}}" HTTPS_PROXY="${{{proxy_var}}}"')
+        sh_lines.append(f'export http_proxy="${{{proxy_var}}}" https_proxy="${{{proxy_var}}}"')
+    sh_lines.append(
+        'export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${no_proxy:+${no_proxy},}'
+        '127.0.0.1,localhost,::1" '
+        'no_proxy="${no_proxy:+${no_proxy},}${NO_PROXY:+${NO_PROXY},}'
+        '127.0.0.1,localhost,::1"'
+    )
+    sh_lines.append(f"export SSL_CERT_FILE={shlex.quote(ca_bash)}")
+    sh_lines.append(f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}")
+    for ek, etpl in extra_env.items():
+        if not ek:
+            continue
+        ev = str(etpl).replace("{ca}", ca_bash)
+        sh_lines.append(f"export {ek}={shlex.quote(ev)}")
+    sh_lines.append(f"{real_var}={shlex.quote(real_bash)}")
+    if launch_kind == "js":
+        sh_lines.append(f'exec {shlex.quote(node_bash)} "${real_var}" "$@"')
+    elif launch_kind == "cmd":
+        sh_lines.append(f'exec cmd //c "${real_var}" "$@"')
+    else:
+        sh_lines.append(f'exec "${real_var}" "$@"')
     files = {posix_name: "\n".join(sh_lines) + "\n"}
     if sys.platform == "win32":
         files[cmd_name] = "\r\n".join(cmd_lines) + "\r\n"
+        # PowerShell 7 解析同目录脚本时 .ps1 优先于 .cmd；直接读的 .cmd 会被
+        # PowerShell 的 legacy native 参数传入路径剥掉参数内嵌双引号，因此同目录
+        # 补一份 .ps1 托管封装，由 PowerShell 直接把原始参数数组交给真实 CLI。
+        # 开头 BOM 保证 Windows PowerShell 5.1 也按 UTF-8 解析含中文的路径。
+        ps_lines = [
+            "# " + _WRAPPER_MARKER + f": scoped proxy+CA for {cli}; does not alter global env or system proxy.",
+            "$ErrorActionPreference = 'Stop'",
+            f"${proxy_var} = {_ps_single_quote(proxy_url)}",
+            f"$env:{proxy_var} = ${proxy_var}",
+            '$env:HTTP_PROXY = $' + proxy_var,
+            '$env:HTTPS_PROXY = $' + proxy_var,
+        ]
+        if inject_all:
+            ps_lines.append('$env:ALL_PROXY = $' + proxy_var)
+        ps_lines.extend([
+            '$env:http_proxy = $' + proxy_var,
+            '$env:https_proxy = $' + proxy_var,
+        ])
+        if inject_all:
+            ps_lines.append('$env:all_proxy = $' + proxy_var)
+        ps_lines.extend([
+            "$np = $env:NO_PROXY",
+            "if (-not $np) { $np = $env:no_proxy }",
+            "if ($np) { $np = $np + ',127.0.0.1,localhost,::1' } else { $np = '127.0.0.1,localhost,::1' }",
+            "$env:NO_PROXY = $np",
+            "$env:no_proxy = $np",
+            f"$env:SSL_CERT_FILE = {_ps_single_quote(ca_win)}",
+            f"$env:NODE_EXTRA_CA_CERTS = {_ps_single_quote(ca_win)}",
+        ])
+        for ek, etpl in extra_env.items():
+            if not ek:
+                continue
+            ps_lines.append(f"$env:{ek} = {_ps_single_quote(str(etpl).replace('{ca}', ca_win))}")
+        ps_lines.extend([
+            f"${real_var} = {_ps_single_quote(real_str)}",
+            f"if (-not (Test-Path -LiteralPath ${real_var})) {{ "
+            f"[Console]::Error.WriteLine({_ps_single_quote('[' + cli + ' maskit wrapper] missing ')} + ${real_var}); exit 127 }}",
+        ])
+        if launch_kind == "js":
+            ps_lines.extend([
+                f"$nodeBin = {_ps_single_quote(node_bin)}",
+                "if (-not (Test-Path -LiteralPath $nodeBin)) { "
+                f"[Console]::Error.WriteLine({_ps_single_quote('[' + cli + ' maskit wrapper] missing Node.js runtime')}); exit 127 }}",
+                f'& $nodeBin ${real_var} @args',
+            ])
+        elif launch_kind == "cmd":
+            ps_lines.append(f"& ${real_var} @args")
+        else:
+            ps_lines.append(f"& ${real_var} @args")
+        ps_lines.extend([
+            "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }",
+            "exit 0",
+        ])
+        files[ps1_name] = "\ufeff" + "\r\n".join(ps_lines) + "\r\n"
     return {target_dir / name: content for name, content in files.items()}
 
 
 def _subscription_cli_status(cli="agy", target_dir=None):
+    explicit_target = target_dir is not None and str(target_dir).strip() != ""
     try:
         tdir = _validate_wrapper_target_dir(target_dir)
     except ValueError:
         tdir = _default_wrapper_dir()
-    real_bin = _find_real_cli_binary(cli, skip_dirs=(tdir,))
     expected_names = _expected_wrapper_names(cli)
-    files_info = {}
-    managed_all = False
-    existing_any = False
-    has_backup = False
+    core_names = _wrapper_core_names(cli)
+    ps1_name = next((n for n in expected_names if n not in core_names), "")
     reg = (_load_wrapper_registry().get("wrappers") or {}).get(cli) or {}
-    for name in expected_names:
-        fp = tdir / name
-        exists = fp.is_file()
-        managed = _is_maskit_wrapper_file(fp)
-        bak = (tdir / (name + ".maskit.bak")).is_file()
-        existing_any = existing_any or exists
-        has_backup = has_backup or bak
-        files_info[name] = {"path": str(fp), "exists": exists, "managed": managed, "has_backup": bak}
-    if expected_names:
-        managed_all = all(files_info[n]["managed"] for n in expected_names)
-    path_info = _path_priority_info(tdir, real_bin)
+    rec_files = reg.get("files") if isinstance(reg.get("files"), dict) else {}
+
+    def _scan_dir(d):
+        files_info = {}
+        managed_all_local = False
+        existing_any_local = False
+        has_backup_local = False
+        for name in expected_names:
+            fp = d / name
+            exists = fp.is_file()
+            managed = _is_maskit_wrapper_file(fp)
+            bak = (d / (name + ".maskit.bak")).is_file()
+            existing_any_local = existing_any_local or exists
+            has_backup_local = has_backup_local or bak
+            files_info[name] = {"path": str(fp), "exists": exists, "managed": managed, "has_backup": bak}
+        if core_names:
+            managed_all_local = all(files_info[n]["managed"] for n in core_names)
+            # `.ps1` 是补强封装：旧版仅含 .cmd/POSIX 的托管封装仍应识别为已安装，
+            # 但若登记过 .ps1（或目录里存在同名 .ps1）则必须同样托管，避免被
+            # 非托管脚本抢在 .cmd 前被 PowerShell 执行。
+            if managed_all_local and ps1_name:
+                rec_ps1 = rec_files.get(ps1_name) if isinstance(rec_files.get(ps1_name), dict) else {}
+                if (rec_ps1 and rec_ps1.get("sha256")) or files_info[ps1_name]["exists"]:
+                    managed_all_local = bool(files_info[ps1_name]["managed"])
+        return files_info, managed_all_local, existing_any_local, has_backup_local
+
+    files_info, managed_all, existing_any, has_backup = _scan_dir(tdir)
+    # 若调用方未显式指定目录，但登记表记录了另一次受控安装（例如通过 API 使用自定义
+    # bin 目录），默认目录为空时应回读登记目录，避免状态误报漂移/未安装。
+    if not explicit_target and not managed_all and reg.get("target_dir"):
+        try:
+            reg_dir = _validate_wrapper_target_dir(reg.get("target_dir"))
+        except ValueError:
+            reg_dir = None
+        if reg_dir is not None and reg_dir != tdir:
+            tdir = reg_dir
+            files_info, managed_all, existing_any, has_backup = _scan_dir(tdir)
+    # 兼容历史非 Windows 用户：旧版 agy 托管封装位于 ~/.local/bin/agy，
+    # 默认目录迁到 ~/.maskit/bin 后仍需识别并通过一键停用还原。
+    legacy_dir = None if explicit_target else _legacy_wrapper_dir(cli)
+    if legacy_dir and legacy_dir != tdir:
+        rec_dir_norm = _norm_path_for_compare(reg.get("target_dir")) if reg.get("target_dir") else ""
+        legacy_norm = _norm_path_for_compare(legacy_dir)
+        legacy_files, legacy_managed, legacy_existing, legacy_bak = _scan_dir(legacy_dir)
+        legacy_registered = bool(rec_dir_norm and rec_dir_norm == legacy_norm)
+        if (not managed_all and not existing_any and not has_backup) and (
+            legacy_managed or legacy_bak or legacy_registered
+        ):
+            tdir = legacy_dir
+            files_info, managed_all, existing_any, has_backup = (
+                legacy_files, legacy_managed, legacy_existing, legacy_bak
+            )
+    skip_dirs = (tdir,)
+    if legacy_dir and legacy_dir != tdir:
+        skip_dirs = (tdir, legacy_dir)
+    real_bin = _find_real_cli_binary(cli, skip_dirs=skip_dirs)
+    path_info = _path_priority_info(tdir, real_bin, cli=cli)
+    wrapper_tampered = bool(reg) and not managed_all
+    target_missing = False
+    rec_native = str(reg.get("native_binary") or "").strip()
+    if rec_native:
+        try:
+            target_missing = not Path(rec_native).exists()
+        except Exception:
+            target_missing = True
     return {
         "cli": cli,
         "native_binary": real_bin or "",
@@ -11923,6 +12577,9 @@ def _subscription_cli_status(cli="agy", target_dir=None):
         "has_backup": has_backup,
         "files": files_info,
         "registry_recorded": bool(reg),
+        "launch_kind": _wrapper_launch_kind(real_bin or rec_native),
+        "wrapper_tampered": bool(wrapper_tampered),
+        "target_missing": bool(target_missing),
         **path_info,
     }
 
@@ -11939,7 +12596,10 @@ def _install_cli_wrapper(cli, target_dir, overwrite=False, ca_info=None):
     real_bin = _find_real_cli_binary(cli, skip_dirs=(target_dir,))
     if not real_bin:
         return {"ok": False, "error": "native_cli_not_found"}, 400
-    specs = _wrapper_file_specs(target_dir, real_bin, ca_info["path"], cli=cli)
+    try:
+        specs = _wrapper_file_specs(target_dir, real_bin, ca_info["path"], cli=cli)
+    except ValueError as e:
+        return {"ok": False, "error": str(e) or "wrapper_template_error"}, 400
     unmanaged = [
         str(fp) for fp in specs
         if fp.exists() and not _is_maskit_wrapper_file(fp)
@@ -11981,28 +12641,57 @@ def _uninstall_cli_wrapper(cli, target_dir):
         reg = _load_wrapper_registry()
         rec = (reg.get("wrappers") or {}).get(cli) or {}
         rec_files = rec.get("files") if isinstance(rec.get("files"), dict) else {}
+        rec_target_norm = _norm_path_for_compare(rec.get("target_dir")) if rec.get("target_dir") else ""
+        rec_dir = None
+        if rec.get("target_dir"):
+            try:
+                rec_dir = _validate_wrapper_target_dir(rec.get("target_dir"))
+            except ValueError:
+                rec_dir = None
         expected_names = _expected_wrapper_names(cli)
         restored = []
         removed = []
         skipped = []
-        for name in expected_names:
-            fp = target_dir / name
-            bak_path = target_dir / (name + ".maskit.bak")
-            rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
-            is_managed = _is_maskit_wrapper_file(fp)
-            if not is_managed and fp.is_file() and rec_meta.get("sha256"):
-                try:
-                    is_managed = hashlib.sha256(fp.read_bytes()).hexdigest() == rec_meta["sha256"]
-                except Exception:
-                    is_managed = False
-            if bak_path.is_file() and (is_managed or not fp.exists()):
-                os.replace(bak_path, fp)
-                restored.append(str(fp))
-            elif is_managed and fp.is_file():
-                fp.unlink()
-                removed.append(str(fp))
-            elif fp.is_file():
-                skipped.append(str(fp))
+        cleaned_dirs = set()
+
+        def _clean_dir(d):
+            for name in expected_names:
+                fp = d / name
+                bak_path = d / (name + ".maskit.bak")
+                rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
+                is_managed = _is_maskit_wrapper_file(fp)
+                if not is_managed and fp.is_file() and rec_meta.get("sha256"):
+                    try:
+                        is_managed = hashlib.sha256(fp.read_bytes()).hexdigest() == rec_meta["sha256"]
+                    except Exception:
+                        is_managed = False
+                if bak_path.is_file() and (is_managed or not fp.exists()):
+                    os.replace(bak_path, fp)
+                    restored.append(str(fp))
+                elif is_managed and fp.is_file():
+                    fp.unlink()
+                    removed.append(str(fp))
+                elif fp.is_file():
+                    skipped.append(str(fp))
+
+        def _clean_once(d):
+            key = _norm_path_for_compare(d)
+            if not key or key in cleaned_dirs:
+                return
+            cleaned_dirs.add(key)
+            _clean_dir(d)
+
+        _clean_once(target_dir)
+        if rec_dir is not None:
+            _clean_once(rec_dir)
+        legacy_dir = _legacy_wrapper_dir(cli)
+        if legacy_dir:
+            legacy_norm = _norm_path_for_compare(legacy_dir)
+            legacy_ours = bool(rec_target_norm and rec_target_norm == legacy_norm)
+            if not legacy_ours:
+                legacy_ours = any(_is_maskit_wrapper_file(legacy_dir / n) for n in expected_names)
+            if legacy_ours and legacy_norm not in cleaned_dirs:
+                _clean_once(legacy_dir)
         if isinstance(reg.get("wrappers"), dict):
             reg["wrappers"].pop(cli, None)
             _save_wrapper_registry(reg)
@@ -12018,14 +12707,44 @@ def _uninstall_cli_wrapper(cli, target_dir):
     }, 200
 
 
-def _subscription_profiles_payload(sub_cfg):
+def _subscription_profiles_payload(sub_cfg, combined_ca_path=None, include_env=True):
     wrappers = {cid: _subscription_cli_status(cid) for cid in _SUBSCRIPTION_CLI_SPECS}
+    comb = combined_ca_path if combined_ca_path is not None else _combined_ca_path()
     profiles = []
     for item in subscription_profile_catalog(sub_cfg):
         cid = item.get("cli") or ""
         enriched = dict(item)
-        enriched["has_cli_adapter"] = cid in _SUBSCRIPTION_CLI_SPECS
-        enriched["cli_status"] = wrappers.get(cid) if cid in _SUBSCRIPTION_CLI_SPECS else None
+        spec = _SUBSCRIPTION_CLI_SPECS.get(cid)
+        enriched["has_cli_adapter"] = spec is not None
+        enriched["cli_status"] = wrappers.get(cid) if spec is not None else None
+        if spec is not None:
+            enriched["verify_args"] = list(spec.get("verify_args") or [])
+            enriched["inject_all_proxy"] = bool(spec.get("inject_all_proxy", True))
+        if include_env:
+            env_p, snip_p = (_build_subscription_env(comb, cli=cid) if spec is not None else ({}, {}))
+            if spec is not None and sys.platform == "win32":
+                src_wrapper_info = (wrappers.get(cid) or {}).get("files") or {}
+                ps1_name = spec.get("ps1_name") or ""
+                use_ps1 = False
+                if ps1_name:
+                    ps1_info = src_wrapper_info.get(ps1_name) or {}
+                    core_managed = any(
+                        (v or {}).get("managed") for k, v in src_wrapper_info.items() if k != ps1_name
+                    )
+                    use_ps1 = bool(ps1_info.get("managed") or not core_managed)
+                w_path = Path((wrappers.get(cid) or {}).get("target_dir") or _default_wrapper_dir()) / (
+                    ps1_name if use_ps1 else spec["cmd_name"]
+                )
+                ps_path = str(w_path).replace("'", "''")
+                fn_name = spec["posix_name"]
+                snip_p = dict(snip_p)
+                snip_p["powershell_function"] = (
+                    f"function global:{fn_name} {{\n  & '{ps_path}' @args\n}}"
+                )
+        else:
+            env_p, snip_p = ({}, {})
+        enriched["env_preview"] = env_p
+        enriched["snippets"] = snip_p
         profiles.append(enriched)
     return profiles, wrappers
 
@@ -12060,7 +12779,9 @@ def api_subscription_status():
         except Exception:
             comb_sha = ""
     env_preview, snippets = ({}, {}) if unsupported else _build_subscription_env(comb)
-    profiles, wrappers = _subscription_profiles_payload(sub)
+    profiles, wrappers = _subscription_profiles_payload(
+        sub, combined_ca_path=comb, include_env=not bool(unsupported)
+    )
     default_cli = wrappers.get("agy") or next(iter(wrappers.values()), {})
     return jsonify({
         "ok": True,
@@ -12085,6 +12806,7 @@ def api_subscription_status():
         "cli_status": default_cli,
         "env_preview": env_preview,
         "snippets": snippets,
+        "risk_ack_version": SUBSCRIPTION_RISK_ACK_VERSION,
     })
 
 
@@ -12107,6 +12829,7 @@ def api_subscription_prepare():
         "env": env_map,
         "orca_env": env_map,
         "snippets": snippets,
+        "risk_ack_version": SUBSCRIPTION_RISK_ACK_VERSION,
     })
 
 
@@ -12131,6 +12854,8 @@ def api_subscription_wrapper():
         return jsonify({"ok": False, "error": str(e)}), 400
 
     overwrite = bool(body.get("overwrite_existing"))
+    if action == "install" and not is_valid_subscription_risk_ack_version(body.get("risk_ack_version")):
+        return jsonify({"ok": False, "error": "risk_ack_required"}), 400
     if action == "install":
         payload, code = _install_cli_wrapper(cli, target_dir, overwrite=overwrite)
     else:
@@ -12152,6 +12877,10 @@ def api_subscription_toggle():
     enabled = body.get("enabled")
     if not isinstance(enabled, bool):
         return jsonify({"ok": False, "error": "invalid_enabled"}), 400
+    # D7：启用前必须完成当前版本的风险确认；必须在任何副作用（合并证书、
+    # 安装封装、写配置、重启 sidecar）之前拒绝缺省/旧版/布尔绕过。
+    if enabled and not is_valid_subscription_risk_ack_version(body.get("risk_ack_version")):
+        return jsonify({"ok": False, "error": "risk_ack_required"}), 400
     overwrite = bool(body.get("overwrite_existing"))
     try:
         target_dir = _validate_wrapper_target_dir(body.get("target_dir"))
@@ -12227,6 +12956,14 @@ def api_subscription_toggle():
         profs[profile_id]["enabled"] = bool(enabled)
         if enabled:
             sub_obj["enabled"] = True
+            acks = sub_obj.get("risk_acks")
+            if not isinstance(acks, dict):
+                acks = {}
+                sub_obj["risk_acks"] = acks
+            acks[profile_id] = {
+                "version": SUBSCRIPTION_RISK_ACK_VERSION,
+                "at": int(time.time()),
+            }
         else:
             any_prof = any(
                 bool((profs.get(pid) or {}).get("enabled"))
@@ -12238,12 +12975,12 @@ def api_subscription_toggle():
 
     restarted = _apply_config_side_effects(
         cfg, ports_before, sub_sig_before, stop_mode_before, allow_before,
-        pause_reason="官方订阅一键切换",
+        pause_reason="CLI 代理一键切换",
     )
     if not REMOTE_MODE:
         _wait_subscription_sync(timeout=min(_START_READY_TIMEOUT, 15.0))
     _emit_log(
-        f"[panel] 官方订阅一键{'启用' if enabled else '停用'}: profile={profile_id} "
+        f"[panel] CLI 代理一键{'启用' if enabled else '停用'}: profile={profile_id} "
         f"sub_enabled={bool(cfg['subscription_proxy'].get('enabled'))} wrapper={wrapper_state}"
     )
     profiles, _wrappers = _subscription_profiles_payload(cfg.get("subscription_proxy"))

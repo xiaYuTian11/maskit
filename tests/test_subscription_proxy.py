@@ -523,6 +523,7 @@ class HybridStartupAndTlsFilterTests(unittest.TestCase):
         cfg_file = tmp / "config.json"
         cfg_data = panel.default_config()
         cfg_data["subscription_proxy"]["enabled"] = True
+        cfg_data["subscription_proxy"]["profiles"]["antigravity"]["enabled"] = True
         cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
         tr._cfg_mtime[0] = 0.0
         tr._maybe_reload(force=True)
@@ -586,6 +587,7 @@ class CcpaRequestAndMaskingTests(unittest.TestCase):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
         cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["profiles"]["antigravity"]["enabled"] = True
         cfg["capture_mode"] = "reverse"
         cfg["stream_response"] = True
         cfg["filter_enabled"] = True
@@ -1533,7 +1535,7 @@ class LocalCaptureSubscriptionConflictTests(unittest.TestCase):
         self.assertEqual(client.post("/api/subscription/prepare", headers=hdrs)
                          .get_json()["error"], "subscription_local_capture_not_supported")
         r_on = client.post("/api/subscription/toggle", headers=hdrs, json={
-            "profile_id": "antigravity", "enabled": True, "confirm": True})
+            "profile_id": "antigravity", "enabled": True, "confirm": True, "risk_ack_version": 1})
         self.assertEqual(r_on.status_code, 409)
         self.assertEqual(r_on.get_json()["error"], "subscription_local_capture_not_supported")
 
@@ -1645,7 +1647,7 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
             r_409 = client.post(
                 "/api/subscription/wrapper",
                 headers=hdrs,
-                json={"action": "install", "confirm": True},
+                json={"action": "install", "confirm": True, "risk_ack_version": 1},
             )
             self.assertEqual(r_409.status_code, 409)
             self.assertEqual(r_409.get_json()["error"], "existing_unmanaged_wrapper")
@@ -1654,7 +1656,7 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
             r_inst = client.post(
                 "/api/subscription/wrapper",
                 headers=hdrs,
-                json={"action": "install", "confirm": True, "overwrite_existing": True},
+                json={"action": "install", "confirm": True, "overwrite_existing": True, "risk_ack_version": 1},
             )
             self.assertEqual(r_inst.status_code, 200)
             sh_text = (bin_dir / "agy").read_text(encoding="utf-8")
@@ -1672,7 +1674,7 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
             r_reinst = client.post(
                 "/api/subscription/wrapper",
                 headers=hdrs,
-                json={"action": "install", "confirm": True},
+                json={"action": "install", "confirm": True, "risk_ack_version": 1},
             )
             self.assertEqual(r_reinst.status_code, 200)
             self.assertEqual((bin_dir / "agy.maskit.bak").read_bytes(), orig_sh_bytes)
@@ -1775,6 +1777,7 @@ class SubscriptionApisAndVerificationTests(unittest.TestCase):
         tmp = _isolate_panel_and_db(self)
         cfg = panel.default_config()
         cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["profiles"]["antigravity"]["enabled"] = True
         panel.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
         client = panel.app.test_client()
         hdrs = {"X-Shield-Token": panel.API_TOKEN, "Content-Type": "application/json"}
@@ -2235,6 +2238,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         cfg["capture_mode"] = "local"
         cfg["target_domains"] = ["daily-cloudcode-pa.googleapis.com", "api.openai.com"]
         cfg["subscription_proxy"]["enabled"] = True
+        cfg["subscription_proxy"]["profiles"]["antigravity"]["enabled"] = True
         cfg["filter_enabled"] = True
         cfg["fail_closed"] = True
         cfg["stream_response"] = True
@@ -2481,7 +2485,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
     def test_one_click_toggle_and_extensible_catalog_api(self):
         tmp = _isolate_panel_and_db(self)
         home_dir = tmp / "fake_home"
-        bin_dir = home_dir / ("bin" if panel.sys.platform == "win32" else ".local/bin")
+        bin_dir = home_dir / ("bin" if panel.sys.platform == "win32" else ".maskit/bin")
         bin_dir.mkdir(parents=True, exist_ok=True)
         real_exe = home_dir / "native_agy" / ("agy.exe" if panel.sys.platform == "win32" else "agy")
         real_exe.parent.mkdir(parents=True, exist_ok=True)
@@ -2513,15 +2517,15 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
 
             # 首次发现未托管脚本 -> 409 且配置未改
             r_409 = client.post("/api/subscription/toggle", headers=hdrs, json={
-                "profile_id": "antigravity", "enabled": True, "confirm": True,
+                "profile_id": "antigravity", "enabled": True, "confirm": True, "risk_ack_version": 1,
             })
             self.assertEqual(r_409.status_code, 409)
             self.assertEqual(r_409.get_json()["error"], "existing_unmanaged_wrapper")
             self.assertFalse(panel.load_config()["subscription_proxy"]["enabled"])
 
-            # 确认覆盖 -> 生成证书 + 备份 .maskit.bak + 写封装 + 开启 5802
+            # 确认覆盖 -> 生成证书 + 备份 .maskit.bak + 写封装 + 开启 5803
             r_on = client.post("/api/subscription/toggle", headers=hdrs, json={
-                "profile_id": "antigravity", "enabled": True, "confirm": True, "overwrite_existing": True,
+                "profile_id": "antigravity", "enabled": True, "confirm": True, "overwrite_existing": True, "risk_ack_version": 1,
             })
             self.assertEqual(r_on.status_code, 200)
             d_on = r_on.get_json()
@@ -2549,7 +2553,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
              mock.patch.object(panel, "_find_real_cli_binary", return_value=None), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             r_miss = client.post("/api/subscription/toggle", headers=hdrs, json={
-                "profile_id": "antigravity", "enabled": True, "confirm": True,
+                "profile_id": "antigravity", "enabled": True, "confirm": True, "risk_ack_version": 1,
             })
             self.assertEqual(r_miss.status_code, 200)
             self.assertEqual(r_miss.get_json()["wrapper_state"], "native_not_found")
@@ -2602,7 +2606,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
              mock.patch.object(panel, "_sync_subscription_proxy", side_effect=slow_sync), \
              mock.patch.object(panel, "_emit_log", lambda _m: None):
             r = client.post("/api/subscription/toggle", headers=hdrs, json={
-                "profile_id": "antigravity", "enabled": True, "confirm": True,
+                "profile_id": "antigravity", "enabled": True, "confirm": True, "risk_ack_version": 1,
             })
         self.assertEqual(r.status_code, 200)
         self.assertTrue(sync_finished.is_set(), "toggle 必须在订阅同步就绪后才返回，避免客户端立即可见 connection refused")

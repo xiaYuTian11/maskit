@@ -285,16 +285,31 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 > 面板端口的两个名字 `LLM_SHIELD_PANEL_PORT`（引擎侧）与 `SHIELD_ENGINE_PORT`
 > （壳层早期用法）现在都能被壳识别，优先前者。
 
-### 官方订阅显式通道（Beta，独立端口 5803）
+### CLI 代理接入通道（Beta，独立端口 5803）
 
-1. **单入口、进程隔离**：右上角总开关控制旧代理和已启用订阅；配置启用功能不会自行启动总开关。订阅采用独立子进程与探活、恢复、错误状态。端口冲突不杀占用者，订阅出口失败不重启旧代理；旧显式端口、反代出口和 LAN 监听保持原样。
-2. **仅本机作用域**：默认仅绑定 `127.0.0.1:5803`，不跟随 `lan_access`。仅订阅子进程使用配置的 SNI 白名单，非订阅 HTTPS 目标仍为原始隧道；旧代理不合并订阅白名单。不开系统代理、不写系统环境与第三方全局配置、不向系统证书库安装 CA；合并证书与 CLI 封装需用户确认，封装支持备份和恢复。
-3. **控制面与推理**：注册表列出的配额/控制面请求原样透传并记 BYPASS；推理与白名单宿主上的未知写请求经过 fail-closed 管线。签名/密文块仅在已识别的协议位置豁免，不能依据任意业务字段名称豁免。
-4. **暂停与退出**：暂停订阅时独立回环监听只返回 503，绝不连接上游；已有连接在停用后的请求也被阻断。退出应用完全回收该子进程与监听。旧通道的明文直连暂停策略保持不变，不承诺退出后继续转发。
-5. **Docker / 远程边界**：远程模式不启动订阅监听，一键启用返回不支持，禁止写宿主机 CLI 封装。容器回环地址和证书路径不能当宿主机接入参数；单纯映射端口不能修复该问题。仍支持现有反代与扩展，不开放无认证的 CONNECT 端口。
-6. **升级边界**：实验阶段旧共享 5802 封装不自动改写用户文件。旧试用者应先恢复封装，再启用独立通道；不得沿用旧封装并假设新订阅保护已生效。
+1. **单入口、进程隔离**：右上角总开关控制旧代理和已启用客户端；配置启用功能不会自行启动总开关。通道采用独立子进程与探活、恢复、错误状态。端口冲突不杀占用者，通道出口失败不重启旧代理；旧显式端口、反代出口和 LAN 监听保持原样。首批支持 Antigravity（agy）、Claude Code（claude）、Codex（codex）三个客户端配置档，默认全部关闭；旧配置仅在顶层开启且缺省旧配置档时迁移为继续启用 agy。
+2. **仅本机作用域**：默认仅绑定 `127.0.0.1:5803`，不跟随 `lan_access`。仅通道子进程使用当前已启用配置档的 SNI 白名单，非白名单 HTTPS 目标仍为原始隧道；旧代理不合并该白名单。不开系统代理、不写系统级 PATH、不写系统环境与第三方全局配置（不修改 `~/.claude/settings.json`、`~/.codex/config.toml`）、不向系统证书库安装 CA；合并证书与 CLI 封装需用户确认，封装支持备份和恢复。非 Windows 默认托管目录为 `~/.maskit/bin`，与官方 `~/.local/bin/claude` 隔离。
+3. **覆盖边界**：
+   - **Antigravity（agy）**：`daily-cloudcode-pa.googleapis.com` 的 CCPA 推理路径与既有控制面白名单。
+   - **Claude Code（claude）**：`api.anthropic.com` 的 `/v1/messages`（含 `count_tokens` 与 `?beta=true`）为推理路径；仅放通最小控制面子前缀（`/api/oauth/`、`/api/event_logging/`、`/api/claude_code/policy_limits` 等），不放通整棵 `/api/`；白名单宿主上的未知写请求走 fail-closed 管线。
+   - **Codex（codex）**：默认仅接管 `chatgpt.com`（不默认接管 `api.openai.com`），`/backend-api/codex/responses` 与 `/v1/responses` 为推理路径，`/backend-api/codex/responses` 支持 HTTP/1.1 WebSocket 逐帧脱敏与还原；`/backend-api/wham/` 等控制面放通；未知 POST 走 fail-closed。
+4. **控制面与推理**：注册表列出的配额/控制面请求原样透传并记 BYPASS；推理与白名单宿主上的未知写请求经过 fail-closed 管线。WebSocket 握手（GET）先于控制面/只读早退进入协议裁决，未声明路径与 RFC 8441 extended CONNECT 均返回 403，不形成明文隧道。签名/密文块仅在已识别的协议位置豁免，不能依据任意业务字段名称豁免。
+5. **Coding Agent 子进程环境变量边界**：局部封装与作用域片段对 `NO_PROXY` / `no_proxy` 采用**保留追加**（保留企业内网清单并追加回环地址）而非覆盖；claude/codex 默认不注入 `ALL_PROXY`（仅注入 HTTP/HTTPS 代理变量与证书）。`SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` 会指向合并根证书束，可能影响企业内网自签 CA 校验，如处于该类网络请合并自签根证书后再使用；Codex 额外保留 `CODEX_CA_CERTIFICATE`。Claude 后台会话（`claude agents` / `--bg`）不继承封装会话环境，需手动把高级设置中的作用域环境变量片段贴入其 env 配置。
+6. **Codex API Key 场景**：API Key 直连 `api.openai.com` 推荐优先使用「客户端管理」中的反向代理通道（零 TLS 解密、无账号封禁风险；端口以客户端管理配置为准，不写死）；确需经本通道时须由用户手动将 `api.openai.com` 加入 Codex 的 SNI 白名单。
+7. **CLI 自更新与封装漂移检测**：CLI 自动更新可能覆盖托管封装或迁移原生目标；状态接口通过 `wrapper_tampered`（已登记但封装标记丢失/失效）与 `target_missing`（登记的原生目标不存在）提示，页面提供重新启用/修复入口（需重走风险确认）。Windows 原生 CLI 位于系统级 PATH 时提示使用完整封装路径或高级设置中的 PowerShell 函数片段，不自动写入系统级 PATH。Windows 托管封装同时写入 `.cmd` 与 `.ps1`：PowerShell 解析同目录脚本时优先命中 `.ps1`，避免 PowerShell 向 `.cmd` 传参时剥损提示词内嵌双引号；旧版仅含 `.cmd`/POSIX 的托管封装仍识别为已安装，重新安装会补齐并登记 `.ps1`。
+8. **5803 HTTP/2 与 WebSocket 边界**：存在启用 WebSocket 推理路径的配置档（如 Codex）时，仅对 5803 sidecar 强制 `http2=false`（不改主代理和用户全局配置），避免客户端协商 RFC 8441 extended CONNECT 而命中 403 `ws_http2_unsupported`；如果仍然收到 HTTP/2 WebSocket 连接，保持显式拒绝而不是放行明文。
+9. **暂停与退出**：暂停通道时独立回环监听只返回 503，绝不连接上游；已有连接在停用后的请求也被阻断。退出应用完全回收该子进程与监听。旧通道的明文直连暂停策略保持不变，不承诺退出后继续转发。
+10. **Docker / 远程边界**：远程模式不启动通道监听，一键启用返回不支持，禁止写宿主机 CLI 封装。容器回环地址和证书路径不能当宿主机接入参数；单纯映射端口不能修复该问题。仍支持现有反代与扩展，不开放无认证的 CONNECT 端口。
+11. **升级边界**：实验阶段旧共享 5802 封装不自动改写用户文件。旧试用者应先恢复封装，再启用独立通道；不得沿用旧封装并假设新通道保护已生效。
+12. **透明捕获边界**：本机透明捕获默认仅排除捕获进程自身，新通道子进程的外连可能被重复捕获。Beta 在 `capture_mode=local`（或旧本机透明进程仍运行）时禁止通道启用，保持旧代理的系统网络选择器不变；支持反代或显式模式下的独立接入。
 
-7. **透明捕获边界**：本机透明捕获默认仅排除捕获进程自身，新订阅子进程的外连可能被重复捕获。Beta 在 `capture_mode=local`（或旧本机透明进程仍运行）时禁止订阅启用，保持旧代理的系统网络选择器不变；支持反代或显式模式下的独立接入。
+#### 账号风险与责任边界（CLI 代理接入）
+
+- 对白名单上游域名做 TLS 解密与脱敏/还原本质上是中间人代理；这可能违反上游服务条款或触发账号风控，存在被限流、封禁账号的风险。
+- 每次启用任一客户端（含首次与后续重新启用）前端均强制弹出「启用前请确认风险」模态框，必须勾选确认后才能提交，**不提供「不再提示」**；关闭/取消不发出请求。
+- 后端在 `/api/subscription/toggle`、`/api/config`、`/api/config/patch`、`/api/subscription/wrapper`（`install`）与 `/api/config/restore` 五个入口统一校验/剥离启用态：请求须携带与 `SUBSCRIPTION_RISK_ACK_VERSION` 一致的严格整数 `risk_ack_version`（排除 Python `bool`），否则返回 400 `risk_ack_required`；写入配置时记录 `risk_acks[profile_id] = {version, at}`。配置回滚到含启用态的旧备份时，只保留其余字段与 `risk_acks`，强制将总开关与全部 profile 置为停用并给出 warnings，需要用户在页面重新确认风险后启用。
+- **这不是密码学门禁**：上述确认是产品流程约束，能阻止页面误触与绕过接口直接启用；用户手动编辑本机 `config.json` 属用户自主行为，不在防护承诺内（本机同用户进程本来就在既有信任边界之外）。
+- Maskit 不承诺账号安全，不对封号、限流、扣费或数据损失等后果承担责任；是否启用由用户自行决定并自担全部风险。用户可随时点击「卸载并停用」还原本机封装并关闭通道。
 
 ### Beta 更新出站与隔离
 
@@ -348,7 +363,7 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 
 WebSocket 的失败闭合语义（默认 `fail_closed=true`）：不支持路径 → 握手 403；帧脱敏/还原异常 → `drop + inject error` 并 blocked；单连接上限 64、单连接寿命/空闲硬上限 12 小时；这些限制只影响可用性，不会把未脱敏帧送出去。显式关闭 `fail_closed` 时，未配置路径/未实现协议才允许退回透明直通（此时不再声称脱敏）。
 
-Codex 的覆盖口径：使用 API Key、把 `OPENAI_BASE_URL` 指到本机 `18701/v1` 的 Codex，走 `/v1/responses`（HTTP 或 WS）已覆盖；ChatGPT 订阅登录使用的 `chatgpt.com/backend-api/codex` 不属于默认上游，需要自行新增 host/path，且其 OAuth 流程不在本代理内。
+Codex 的覆盖口径：使用 API Key、把 `OPENAI_BASE_URL` 指到本机反向代理端口的 Codex，走 `/v1/responses`（HTTP 或 WS）已覆盖；ChatGPT 订阅登录使用的 `chatgpt.com/backend-api/codex` 不属于默认反向上游，推荐通过「CLI 代理接入」的 Codex 配置档启用（默认仅接管 `chatgpt.com`），或自行在反代上游中新增 host/path（其 OAuth 流程不在反代链路内）。
 
 **不引入「永久不可发送」路径，也不做来源登记（§A3，2026-10-03）**：
 

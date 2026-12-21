@@ -12484,18 +12484,25 @@ def _is_http2_websocket(flow) -> bool:
         return False
 
 
-def _ws_mode_for_path(path: str) -> str:
+def _ws_mode_for_path(path: str, profile=None) -> str:
     """只认 Responses 的 WS 端点；Realtime/Live 等音视频协议不冒充支持。
 
     2026-12-16 收紧：原先 `endswith("/responses")` 把任意 `/x/responses` 自建端点
     也当成 Responses 协议，帧会被按 Responses 解析——不是这个协议时表现为「整条
     连接被误判/误改」，而不是干净地在握手阶段拒绝。现在只认 `/v1/responses`
-    （各家官方与中转的常见形态）与裸 `/responses`；其它形态走 `MASKIT_WS_EXTRA_PATHS`
-    显式放行，其余一律进「不支持协议」分支（FAIL_CLOSED 下握手 403）。
+    （各家官方与中转的常见形态）与裸 `/responses`；订阅通道额外允许当前 profile
+    的 `ws_paths` 精确声明（如 Codex 的 `/backend-api/codex/responses`）；其它形态
+    走 `MASKIT_WS_EXTRA_PATHS` 显式放行，其余一律进「不支持协议」分支（FAIL_CLOSED
+    下握手 403）。
     """
     clean = (path or "").split("?", 1)[0].rstrip("/")
     if not clean:
         return ""
+    if isinstance(profile, dict):
+        for wp in (profile.get("ws_paths") or ()):
+            w = str(wp or "").split("?", 1)[0].rstrip("/")
+            if w and clean == w:
+                return "responses"
     if clean.endswith("/v1/responses") or clean == "/responses":
         return "responses"
     for extra in _WS_EXTRA_PATHS:
@@ -12527,7 +12534,7 @@ def _ws_block_handshake(flow, host, path, up_name, source, reason, status=403):
     return True
 
 
-def _ws_handle_handshake(flow, host, path, orig_path, up_name, source):
+def _ws_handle_handshake(flow, host, path, orig_path, up_name, source, profile=None):
     """在 HTTP request 钩子里接住 WS 握手。
 
     返回 True 表示已经处理（建立会话或明确阻断），调用方必须 return；
@@ -12556,7 +12563,7 @@ def _ws_handle_handshake(flow, host, path, orig_path, up_name, source):
         _emit_skip(host, "CONNECT", path, "ws_http2_unsupported_passthrough",
                    source=source, upstream=up_name)
         return True
-    mode = _ws_mode_for_path(path) or _ws_mode_for_path(orig_path)
+    mode = _ws_mode_for_path(path, profile=profile) or _ws_mode_for_path(orig_path, profile=profile)
     if not mode:
         # Realtime / Gemini Live / 任意自建 WS：没有逐帧协议实现就不能假装支持。
         # FAIL_CLOSED 下必须 403，否则帧会以明文穿过代理（这正是 issue #57 的现状）。
@@ -14324,14 +14331,18 @@ async def _request_impl(flow: http.HTTPFlow):
             flow.metadata["shield_upstream"] = up_name
             flow.metadata["shield_subscription_profile"] = up_name
             path_kind = classify_subscription_path(profile, path)
-            if path_kind == "control" and method in ("POST", "GET", "HEAD"):
-                flow.metadata["shield_subscription_bypass"] = True
-                _emit("BYPASS", host=host, method=method, path=path.split("?")[0],
-                      reason="subscription_control_plane", upstream=up_name, **source)
-                return
-            if path_kind != "inference" and method in _READONLY_METHODS:
-                _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
-                return
+            # WebSocket 握手是 GET，必须在控制面放行 / 只读早退之前拦下：这些路径
+            # 若提前 return 就绕过了下方 _ws_handle_handshake 的 403 裁决，形成明文
+            # WS 隧道。非 WS 请求维持原有放行语义。
+            if not _is_websocket_upgrade(flow):
+                if path_kind == "control" and method in ("POST", "GET", "HEAD"):
+                    flow.metadata["shield_subscription_bypass"] = True
+                    _emit("BYPASS", host=host, method=method, path=path.split("?")[0],
+                          reason="subscription_control_plane", upstream=up_name, **source)
+                    return
+                if path_kind != "inference" and method in _READONLY_METHODS:
+                    _emit_skip(host, method, path, "passthrough_unlisted_path", source=source, upstream=up_name)
+                    return
     elif CAPTURE_MODE == "reverse":
         flow.metadata["shield_orig_path"] = orig_path
         await _c1_ensure_started()  # C1 sidecar 惰性启动（takeover=true 时）
@@ -14431,7 +14442,8 @@ async def _request_impl(flow: http.HTTPFlow):
                   path=(orig_path or path).split("?")[0],
                   reason="filter_disabled", upstream=up_name, **source)
             return
-        _ws_handle_handshake(flow, host, path, orig_path, up_name, source)
+        _ws_handle_handshake(flow, host, path, orig_path, up_name, source,
+                             profile=matched_sub_profile)
         return
 
     # 只读方法没有请求体，无需脱敏，直接转发 —— 仍记 PASS（过网关必有日志）
