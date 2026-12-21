@@ -876,6 +876,8 @@ RULES = [
     # `tokens=`），JSON 数值字段如 `max_tokens` 由 `_MASK_SKIP_NUMERIC_KEYS` 在结构层豁免；
     # 含后缀或独立计数字段由 `_secret_value_ok()` 在值语义上收窄（只放行纯数字计数词、
     # 代码标识符，如 `tokens_remaining=100000` / `secretName: Uint8Array`）。
+    # 判值前必须用 `_secret_key_context()` 把关键词前紧邻的前缀补回 key_name，否则
+    # `input_tokens=123456` 只看到 `tokens=`，计数词豁免永不生效（2026-12-21 真机修）。
     # 后缀上限 64 将回溯钉死在常数级（`test_regressions.py` 对抗串用例锁定）。
     (re.compile(
         r"(?i)(?:(?:password|passwd|pwd|secret|token|api[_-]?key"
@@ -2172,6 +2174,43 @@ _PLURAL_TOKEN_COUNTER_PREFIXES = frozenset({
 # 形如标识符串（可带点路径）：`secretName` / `toBase64Url` / `a.b.c`
 _IDENTIFIER_LIKE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
+# SECRET 关键词前紧邻的标识符字符集（与正则关键词后的后缀量词 [A-Za-z0-9_.-] 同口径）。
+# 正则刻意从关键词起匹配（不加左边界，见 RULES 注释），`input_tokens` 的 match 从
+# `tokens` 开始 —— 判值前由 `_secret_key_context()` 把紧邻前缀补回 key_name。
+_SECRET_KEY_PREV_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+)
+# 前缀回看上限：与正则后缀量词 {0,64} 同口径，避免超长标识符上无界回溯。
+_SECRET_KEY_PREV_MAX = 64
+
+
+def _secret_key_context(text, start, value_start):
+    """取 SECRET 命中处的完整键名上下文：关键词前紧邻的标识符前缀 + 命中段到值之前。
+
+    为什么需要（2026-12-21 真机事件库复盘）：SECRET 正则从关键词本身起匹配
+    （`"input_tokens": 123456` 的 match 是 `tokens": 123456`，`m.start()` 落在
+    `tokens` 上），于是 `_secret_value_ok` 拿到的 key_name 只有 `tokens": `——
+    归一化后 `rest` 为空，计数词豁免分支判不出来。响应扫描扫的是 SSE 原文
+    （不走 JSON 结构层的 `_MASK_SKIP_NUMERIC_KEYS`），上下文涨到 10 万 token 后
+    每个 6 位的 `input_tokens` / `cache_read_input_tokens` 数值都会被误报成 SECRET
+    （真机近 30 天 9775 个 SCAN_WARN 命中项里 9629 个、98.5% 是这一类）。
+
+    只把紧邻的标识符字符（ASCII 字母数字与 `_.-`）纳入，最多回看 64 字符；
+    空格 / 引号 / 标点会截断，所以 `token=123456` 这类裸关键词拿到的仍是原样。
+    纯函数，永不抛异常（热路径，与 `_secret_value_ok` 同一纪律）。
+    """
+    try:
+        if not isinstance(text, str):
+            return ""
+        i = max(0, min(int(start), len(text)))
+        lo = max(0, i - _SECRET_KEY_PREV_MAX)
+        while i > lo and text[i - 1] in _SECRET_KEY_PREV_CHARS:
+            i -= 1
+        vs = max(i, min(int(value_start), len(text)))
+        return text[i:vs]
+    except Exception:
+        return ""
+
 
 # ===================== 高熵凭据检测（C-3）=====================
 #
@@ -2269,7 +2308,8 @@ def _secret_value_ok(value: str, key_name: str = "") -> bool:
 
     入参：
       value    — 规则捕获组 1（值本身，已由正则保证 6~64 位 ASCII 且含数字/符号）
-      key_name — 命中的键名部分（正则 match 中值之前的整段，可含前缀/后缀与分隔符）
+      key_name — 命中的键名上下文（用 `_secret_key_context(text, m.start(), m.start(1))`
+                 取：关键词前紧邻的标识符前缀 + 命中段到值之前，可含前缀/后缀与分隔符）
 
     返回 False = 放行（不脱敏），True = 按凭据脱敏。
 
@@ -2284,7 +2324,11 @@ def _secret_value_ok(value: str, key_name: str = "") -> bool:
         #    且**值必须是纯数字**（`token_used=abc123` / `token_budget=abc123` 等字母/符号值
         #    属于真实凭据，绝不能当计数词放行）；`used`/`remaining`/`available` 仅放行复数 `tokens`。
         if v.isdigit():
-            name = re.sub(r"[^A-Za-z0-9_]+", "_", str(key_name or "")).strip("_").lower()
+            # camelCase 先拆词再归一化：Gemini 的 usageMetadata（promptTokenCount /
+            # candidatesTokenCount）在旧口径下 key_name 从 Token 起算，rest 恰为
+            # `count` 被放行；补回前缀后若不拆词，rest 会粘成 `promptcount` 整块失配。
+            raw_name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key_name or ""))
+            name = re.sub(r"[^A-Za-z0-9_]+", "_", raw_name).strip("_").lower()
             for core in ("tokens", "token"):
                 if core in name:
                     rest = name.replace(core, "").strip("_")
@@ -8475,8 +8519,10 @@ def _mask_text(text, sid):
                     exempt_conn.append((m.start(), m.end()))
                 continue
             # SECRET 的值语义收窄：键名已改成前缀/后缀通配（见 RULES 里那条注释），
-            # 匹配面变大，靠值把计数词与代码标识符挡回去。key_name 取值之前的整段。
-            if label == "SECRET" and not _secret_value_ok(orig, text[m.start():m.start(1)]):
+            # 匹配面变大，靠值把计数词与代码标识符挡回去。key_name 必须带上关键词前
+            # 紧邻的前缀（`_secret_key_context`），否则 `max_tokens=100000` 只看到 `tokens=`。
+            if label == "SECRET" and not _secret_value_ok(
+                    orig, _secret_key_context(text, m.start(), m.start(1))):
                 continue
             if label == "EMAIL" and _overlaps_exempt_conn(m.start(), m.end(), exempt_conn):
                 continue
@@ -8560,7 +8606,8 @@ def _mask_text(text, sid):
                     elif _lbl == "USCC":
                         _ok = _uscc_ok(_hit_v)
                     elif _lbl == "SECRET":
-                        _ok = _secret_value_ok(_hit_v, _nview[_m.start():_m.start(_gi)])
+                        _ok = _secret_value_ok(
+                            _hit_v, _secret_key_context(_nview, _m.start(), _m.start(_gi)))
                     # IP 两条必须在这里补上（2026-10-26 修）：主扫描有、归一化扫描没有，
                     # 于是同一段文本仅因为含变形字符（全角数字/零宽）就让环回地址
                     # 127.0.0.1 / 私网段被当 IP_PUBLIC 遮掉，而纯 ASCII 叶子按
@@ -15502,14 +15549,18 @@ def _scan_response(flow, sid, host, method, path, source, streamed_text=None):
                 # 代码助手回复里讲解 `.env` 配置时写 `password=xxx` 示例，
                 # 复检把它当“上游泄漏了凭据”报 MEDIUM 告警——而它根本不是凭据。
                 #
-                # `key_name` 的取法必须与脱敏路径**逐字一致**：那边是
-                # `text[m.start():m.start(1)]`（从命中起点到**值捕获组**起点）。
-                # 这里用 `m.start(gidx)` —— `gidx` 是规则表里登记的值组号，
-                # SECRET 规则的值组是 1，所以两者等价。
+                # `key_name` 的取法必须与脱敏路径**逐字一致**：两边都走
+                # `_secret_key_context(text, m.start(), m.start(gidx))`（关键词前紧邻的
+                # 前缀 + 命中段到值捕获组起点）。`gidx` 是规则表里登记的值组号，
+                # SECRET 规则的值组是 1。
                 # 曾经写错过一次：把 `m.start(gidx)` 当成「组号」而写成
                 # `m.start() + gidx`，结果 key_name 只拿到 1 个字符，
                 # `_secret_value_ok` 因 key 名不完整把所有真凭据判成“不是凭据”（实测）。
-                if label == "SECRET" and not _secret_value_ok(orig, body[m.start():m.start(gidx)]):
+                # 2026-12-21：只取 `body[m.start():m.start(gidx)]` 仍会丢关键词前的前缀
+                # （`input_tokens` 只看到 `tokens": `），响应 SSE 里每个 6 位的
+                # input_tokens 计数都会报 SCAN_WARN；改走 `_secret_key_context` 补齐。
+                if label == "SECRET" and not _secret_value_ok(
+                        orig, _secret_key_context(body, m.start(), m.start(gidx))):
                     continue
                 if label == "CONNSTR" and not _connstr_ok(orig, m, body):
                     if len(exempt_conn) < _CONNSTR_EXEMPT_MAX:

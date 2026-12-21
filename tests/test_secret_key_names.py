@@ -214,6 +214,18 @@ class SecretFalsePositiveTests(_IsolatedCase):
         "cache_read_input_tokens=900",
         "cache_creation_input_tokens=120",
         "reasoning_tokens=300",
+        # ≥6 位的计数值（超过 SECRET 正则 {6,64} 的值长度下限，2026-12-21 修）
+        "max_tokens=1000000",
+        '"input_tokens": 123456',
+        "cache_read_input_tokens=654321",
+        # Gemini usageMetadata 的 camelCase 计数字段（拆分 camelCase 后才不误遮）
+        '"promptTokenCount": 123456',
+        '"candidatesTokenCount": 654321',
+        '"totalTokenCount": 999999',
+        '"cachedContentTokenCount": 123456',
+        '"thoughtsTokenCount": 123456',
+        '"inputTokens": 123456',
+        '"maxTokens": 123456',
         # 计数 / 速率类指标
         "token_count=12",
         "tokens_per_second=55",
@@ -293,6 +305,55 @@ class SecretFalsePositiveTests(_IsolatedCase):
                 tr._secret_value_ok(bad_val, bad_name),
                 f"{bad_name}{bad_val} 不应被计数词误放行",
             )
+
+    def test_long_counter_values_are_not_masked(self):
+        """计数值 ≥6 位（超过 SECRET 正则 {6,64} 下限）时也必须放行。
+
+        2026-12-21 真机复盘：上下文涨到 10 万 token 后 `input_tokens` 数值变成 6 位，
+        SECRET 正则从 `tokens` 起匹配、key_name 丢掉 `input_` 前缀，计数词豁免失效，
+        导致每个 usage 计数字段都被当凭据（响应扫描侧报 SCAN_WARN，脱敏侧误遮）。
+        """
+        for i, text in enumerate((
+            '"input_tokens": ' + "123" + "456",
+            '"cache_read_input_tokens": ' + "654" + "321",
+            "max_tokens=" + "1000" + "000",
+        )):
+            with self.subTest(text=text):
+                sid = f"sk-cntlong-{i}"
+                tr._new_session(sid)
+                self.assertEqual(tr.mask(text, sid), text, f"长计数值被误脱敏：{text!r}")
+
+        # 前缀不是计数词的真 token 字段：纯数字值也必须照常脱敏
+        for i, text in enumerate((
+            "token=" + "123" + "456",
+            "DB_TOKEN=" + "123" + "456",
+            "access_token=" + "123" + "456",
+            "refresh_token=" + "654" + "321",
+            "id_token=" + "234" + "567",
+            '"accessToken": ' + "123" + "456",
+            '"refreshToken": ' + "654" + "321",
+            '"idToken": ' + "234" + "567",
+        )):
+            with self.subTest(text=text):
+                sid = f"sk-toklong-{i}"
+                tr._new_session(sid)
+                out = tr.mask(text, sid)
+                self.assertIn("{{SECRET_", out, f"真 token 字段漏脱敏：{text!r} -> {out!r}")
+                self.assertEqual(tr.restore_final(out, sid), text)
+
+    def test_key_context_includes_adjacent_prefix_only(self):
+        """`_secret_key_context` 只补紧邻的标识符前缀，不跨空格/引号拼前缀。"""
+        body = '{"input_tokens": 123456}'
+        s = body.index("tokens")
+        v = body.index("123456")
+        self.assertEqual(tr._secret_key_context(body, s, v), 'input_tokens": ')
+        spaced = "the input_tokens: 123456"
+        s = spaced.index("tokens")
+        v = spaced.index("123456")
+        self.assertEqual(tr._secret_key_context(spaced, s, v), "input_tokens: ")
+        bare = "token=123456"
+        self.assertEqual(tr._secret_key_context(bare, 0, 6), "token=")
+        self.assertEqual(tr._secret_key_context(None, 0, 1), "")
 
     def test_suffix_counter_and_credential_tokens_end_to_end(self):
         """带 used/available/remaining/budget/size/len 后缀的真实凭据不能因计数词漏脱敏。"""

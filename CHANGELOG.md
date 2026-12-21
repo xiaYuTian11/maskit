@@ -17,6 +17,8 @@
 - Tightened the organization-name rule to skip sentence fragments such as "获取银行" / "前置机连不上银行" and English column headers that were matched across lines or as field labels, cutting context noise.
 - 模型自造或抄错后缀的占位符（如 `{{ORGNAME_ykhxjk}}`）现会计入“外来占位符”并归因为“占位符被改写”，不再错记为“模型没提占位符”；仍只统计、不还原。
 - Placeholders whose suffix falls outside the issued alphabet (e.g. `{{ORGNAME_ykhxjk}}`) are now counted as foreign and attributed as "placeholder rewritten" instead of "not mentioned"; they are still never restored.
+- 修复模型用量计数被误判为凭据的告警：`input_tokens` 等字段的 6 位数值不再触发误报，真正的 token / 密钥字段仍照常脱敏与告警。
+- Fixed usage counters being misread as credentials: six-digit values in fields such as `input_tokens` no longer trigger false alerts, while real token and secret fields are still masked and flagged.
 
 ## [0.24.1] - 2026-12-17
 
