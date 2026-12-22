@@ -886,8 +886,16 @@ class EnvWrapperAndDetectionTests(unittest.TestCase):
                 self.assertEqual(Path(found), local_claude.resolve())
                 info = panel._path_priority_info(wrapper_dir, str(local_claude), cli="claude")
                 self.assertTrue(info["wrapper_in_path"])
-                self.assertFalse(info["precedes_native"])
+                # 封装目录排在原生 claude 之前，应当压制原生入口
+                self.assertTrue(info["precedes_native"])
                 self.assertFalse(info["native_in_system_path"])
+            with mock.patch.dict(os.environ, {
+                "PATH": os.pathsep.join([str(local_claude.parent), str(wrapper_dir)]),
+            }, clear=False):
+                info2 = panel._path_priority_info(wrapper_dir, str(local_claude), cli="claude")
+                self.assertTrue(info2["wrapper_in_path"])
+                self.assertFalse(info2["precedes_native"])
+                self.assertFalse(info2["native_in_system_path"])
 
     def test_ps1_wrapper_preserves_quotes_and_multiline_in_pwsh(self):
         if sys.platform != "win32":
