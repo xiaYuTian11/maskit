@@ -2125,6 +2125,12 @@ const zh: Record<string, string> = {
   'subscription.codexHostsNotice': '默认仅接管 chatgpt.com（含 WebSocket 推理）。API Key 直连 api.openai.com 推荐走「客户端管理」中的反向代理；确需经本通道时请手动添加该域名。',
   'subscription.psFunctionLabel': 'PowerShell 函数片段（应对系统级 PATH 压制）',
   'subscription.psFunctionHint': '可自行决定是否粘贴到 $PROFILE；函数会直接调用 Maskit 封装，无需修改系统 PATH。',
+  'subscription.copyPsFnBtn': '复制 PowerShell 函数',
+  'subscription.psExecPolicyWarn': '检测到当前 PowerShell 执行策略禁止运行本地脚本（.ps1 托管封装将被拦截）。可在 PowerShell 执行放行命令，或改用 CMD / Git Bash 运行。',
+  'subscription.copyPsPolicyCmd': '复制放行命令',
+  'subscription.copyPathCmdBtn': '复制 PATH 配置命令',
+  'subscription.containerLocalHint': '当前处于本机容器模式：容器不会写入宿主机封装，请先下载合并证书并放到当前目录，再在宿主机终端使用下方高级设置中的作用域环境变量片段（证书路径已替换为 ./maskit-combined-ca.pem）。',
+  'subscription.downloadCaBtn': '下载合并证书',
   'extPopup.recentTitle': '本页最近请求',
   'extPopup.recentEmpty': '暂无记录',
   'extPopup.statusPassthrough': '引擎未运行，已直通',
@@ -4209,6 +4215,12 @@ const en: Record<string, string> = {
   'subscription.codexHostsNotice': 'By default only chatgpt.com is intercepted (including WebSocket inference). API-key traffic to api.openai.com should use the reverse proxy in Client Management; add it here manually only if needed.',
   'subscription.psFunctionLabel': 'PowerShell function snippet (for system PATH precedence)',
   'subscription.psFunctionHint': 'Optionally paste into your $PROFILE. The function calls the Maskit wrapper directly without changing the system PATH.',
+  'subscription.copyPsFnBtn': 'Copy PowerShell Function',
+  'subscription.psExecPolicyWarn': 'PowerShell ExecutionPolicy currently blocks local scripts (.ps1 wrappers). Run the allow command in PowerShell, or invoke the CLI from CMD / Git Bash.',
+  'subscription.copyPsPolicyCmd': 'Copy Allow Command',
+  'subscription.copyPathCmdBtn': 'Copy PATH Export',
+  'subscription.containerLocalHint': 'Running in local container mode: host wrappers are not modified. Download the combined CA into the current directory, then use the scoped environment snippets in Advanced Settings on your host (CA paths are rewritten to ./maskit-combined-ca.pem).',
+  'subscription.downloadCaBtn': 'Download Combined CA',
 }
 const DICTS: Record<Lang, Record<string, string>> = { zh, en }
 const STORAGE_KEY = 'dm-lang'

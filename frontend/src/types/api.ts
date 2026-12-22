@@ -105,6 +105,7 @@ export interface SubscriptionCliStatus {
   launch_kind?: 'exe' | 'cmd' | 'js' | ''
   wrapper_tampered?: boolean
   target_missing?: boolean
+  ps_execution_policy_blocked?: boolean
 }
 
 export interface SubscriptionProfileDescriptor {
@@ -159,6 +160,8 @@ export interface SubscriptionStatusResponse {
   combined_ca_exists: boolean
   combined_ca_sha256: string
   remote_mode: boolean
+  container_local_mode?: boolean
+  platform?: string
   cli_status: SubscriptionCliStatus
   env_preview: Record<string, string>
   snippets: {

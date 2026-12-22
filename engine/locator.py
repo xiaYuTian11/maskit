@@ -180,17 +180,18 @@ def _edge_clipped_match(want, got, rect, size):
     """裁图贴着图片边缘时，被图片边框切掉半个字的那个字符 OCR 会读成别的字。
 
     实测（2026-12-22）：截图左边缘的「三峰山镇」被裁掉左半，块文本被读成 `E峰山镇`；
-    复认又读回「三峰山镇」——两边**等长且只在贴边那 1 个字不同**。此时框已经覆盖到
-    图片边界，边界之外本就没有像素可漏，可以按通过处理。
-    只放行「等长 + 仅边界 1 字之差」：框偏窄切掉实字时识别结果会变短（少一位数字），
-    `len(got) != len(want)` 不命中；非贴边块也不命中（仍走 failed 兜底）。
+    复认又读回「三峰山镇」——只在贴边那 1 个字不同。此时框已经覆盖到图片边界，
+    边界之外本就没有像素可漏，可以按通过处理。
+    同时兼容非贴边一侧因 `pad` 或退到整行框带出的相邻文字（`len(got) >= len(want)`
+    且左贴边 `got[1:].startswith(want[1:])` / 右贴边 `got[:-1].endswith(want[:-1])`）；
+    框偏窄切掉实字时 `len(got) < len(want)` 仍不放行，非贴边块也不放行。
     """
-    if not got or len(want) < 2 or len(got) != len(want):
+    if not got or len(want) < 2 or len(got) < len(want):
         return False
     x1, _y1, x2, _y2 = rect
-    if x1 <= 0.5 and got[1:] == want[1:]:
+    if x1 <= 0.5 and got[1:].startswith(want[1:]):
         return True
-    if x2 >= float(size[0]) - 0.5 and got[:-1] == want[:-1]:
+    if x2 >= float(size[0]) - 0.5 and got[:-1].endswith(want[:-1]):
         return True
     return False
 
@@ -204,7 +205,7 @@ def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
     （见 `_edge_clipped_match`）。
 
     `recognize` 是**快通道**（只跑识别头，跳过 det）；`recognize_slow` 是完整
-    det+rec 的慢通道。快通道读出来不含 needle 时**必须再问一次慢通道**，否则会
+    det+rec 的慢通道。快通道读出来不满足通过判据时**必须再问一次慢通道**，否则会
     假阴性退到整行框：实测同一行裁图，快通道 11ms 但会把 11 位号码读成 10 位
     （11 位手机号少读一位），慢通道 85ms 读得对。宁可多花 85ms，
     也不要让"其实框得准"的实体被判成 `failed`（那会退整行、甚至块级兜底遮盖）。
@@ -218,6 +219,9 @@ def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
         except Exception:
             return ""
 
+    def _matches(got_text):
+        return (want in got_text) or _edge_clipped_match(want, got_text, rect, img.size)
+
     payload = _crop_png(img, rect)
     if not payload:
         return False
@@ -226,15 +230,17 @@ def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
         return False
     if crop_cache is not None and payload in crop_cache:
         got = crop_cache[payload]
-    else:
-        got = _run(recognize)
-        if want not in got and recognize_slow is not None:
-            got = _run(recognize_slow)
-        if crop_cache is not None:
-            crop_cache[payload] = got
-    if want in got:
-        return True
-    return _edge_clipped_match(want, got, rect, img.size)
+        if _matches(got):
+            return True
+        return False
+    got = _run(recognize)
+    if not _matches(got) and recognize_slow is not None:
+        got_slow = _run(recognize_slow)
+        if _matches(got_slow) or (got_slow and not got):
+            got = got_slow
+    if crop_cache is not None:
+        crop_cache[payload] = got
+    return _matches(got)
 
 
 def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,

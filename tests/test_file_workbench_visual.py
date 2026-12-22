@@ -677,6 +677,32 @@ finally:
             self.assertEqual(im.getpixel((30, 15)), (255, 255, 255))
             self.assertEqual(im.getpixel((140, 70)), fv._FILL)
 
+    def test_detect_boxes_keeps_failed_fallback_blocks_instead_of_blanking_page(self):
+        """定位失败但 locator 已产出失败块外扩框时，保留外扩框而不整页判 failed。"""
+        from unittest import mock
+        from PIL import Image
+
+        img = Image.new("RGB", (200, 100), "white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+        fallback_rect = fv.vr._locator.EntityRect((10.0, 20.0, 110.0, 50.0), (0, 0), "SENSITIVE", False, "failed")
+
+        with mock.patch.object(fv.vr, "_call_detect_blocks", return_value=([], {})), \
+             mock.patch.object(fv.vr._locator, "locate", return_value=([fallback_rect], {"failed": 1, "verified": 0, "line": 0})):
+            boxes = fv._detect_boxes(raw, img, "sid-fallback")
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(boxes[0]["fallback"], "failed")
+        self.assertEqual(boxes[0]["label"], "SENSITIVE")
+        self.assertAlmostEqual(boxes[0]["rect"][0], 0.05, places=3)
+
+        # failed>0 且无任何框时仍必须 fail-closed 抛 PageOcrFailed("locate_failed")
+        with mock.patch.object(fv.vr, "_call_detect_blocks", return_value=([], {})), \
+             mock.patch.object(fv.vr._locator, "locate", return_value=([], {"failed": 1, "verified": 0, "line": 0})):
+            with self.assertRaises(fv.PageOcrFailed) as ctx:
+                fv._detect_boxes(raw, img, "sid-empty-fail")
+        self.assertIn("locate_failed", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   KeyRound,
   Plus,
   RefreshCw,
@@ -42,6 +43,7 @@ import { PageHeader } from '@/components/patterns/PageHeader'
 import { Section } from '@/components/patterns/Section'
 import { Toolbar } from '@/components/patterns/Toolbar'
 import {
+  downloadSubscriptionCa,
   getConfig,
   getSubscriptionStatus,
   patchConfig,
@@ -198,10 +200,21 @@ export default function SubscriptionPage() {
   )
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>('antigravity')
+  const userPickedTabRef = useRef(false)
+  const autoFocusedRef = useRef(false)
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) ?? profiles[0],
     [profiles, selectedProfileId],
   )
+
+  useEffect(() => {
+    if (autoFocusedRef.current || !subData?.profiles?.length) return
+    autoFocusedRef.current = true
+    const firstActive = subData.profiles.find((p) => p.active)
+    if (firstActive && firstActive.id !== selectedProfileId) {
+      setSelectedProfileId(firstActive.id)
+    }
+  }, [subData?.profiles, selectedProfileId])
 
   const riskAckVersion = typeof subData?.risk_ack_version === 'number'
     && Number.isInteger(subData.risk_ack_version)
@@ -256,7 +269,8 @@ export default function SubscriptionPage() {
   const egressReachable = subData?.egress_reachable
   const subscriptionReady = subscriptionListening && Boolean(subData?.egress_source) && egressReachable !== false
   const proxyRunning = Boolean(status?.proxy_running ?? subData?.proxy_running)
-  const remoteMode = subData?.supported === false || Boolean(subData?.remote_mode)
+  const containerLocalMode = Boolean(subData?.container_local_mode)
+  const remoteMode = subData?.supported === false || (Boolean(subData?.remote_mode) && !containerLocalMode)
   const unsupportedHint = subData?.unsupported_reason === 'subscription_local_capture_not_supported'
     ? t('subscription.localCaptureUnsupported') : t('settings.subscription.remoteModeNotice')
   const portNum = subCfg.port || 5803
@@ -522,6 +536,24 @@ export default function SubscriptionPage() {
     }
   }
 
+  const handleDownloadCa = async () => {
+    try {
+      const resp = await downloadSubscriptionCa()
+      if (!resp.ok) throw new Error(String(resp.status))
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'maskit-combined-ca.pem'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      toast(`${t('settings.subscription.caPrepareFail')}: ${String(e)}`, 'error')
+    }
+  }
+
   const egressSourceLabel = (src: string) => {
     if (src === 'custom') return t('settings.subscription.egressSrcCustom')
     if (src === 'config_egress') return t('settings.subscription.egressSrcConfig')
@@ -533,10 +565,19 @@ export default function SubscriptionPage() {
   const envBlockText = (() => {
     if (!subData) return ''
     const preview = activeProfile?.env_preview ?? subData.env_preview ?? {}
-    if (envFmt === 'orca') return JSON.stringify(preview, null, 2)
-    const sh = envFmt === 'powershell' ? 'powershell' : envFmt === 'cmd' ? 'cmd' : 'bash'
-    const snippet = activeProfile?.snippets?.[sh] ?? subData.snippets?.[sh] ?? ''
-    return snippet.replaceAll('__MASKIT_CLI__', activeProfile?.cli || 'agy')
+    let text = ''
+    if (envFmt === 'orca') {
+      text = JSON.stringify(preview, null, 2)
+    } else {
+      const sh = envFmt === 'powershell' ? 'powershell' : envFmt === 'cmd' ? 'cmd' : 'bash'
+      const snippet = activeProfile?.snippets?.[sh] ?? subData.snippets?.[sh] ?? ''
+      text = snippet.replaceAll('__MASKIT_CLI__', activeProfile?.cli || 'agy')
+    }
+    const caPath = subData.combined_ca_path
+    if (containerLocalMode && caPath) {
+      text = text.replaceAll(caPath, './maskit-combined-ca.pem')
+    }
+    return text
   })()
 
   const verifyCommandFor = (profile: SubscriptionProfileDescriptor) => {
@@ -573,11 +614,21 @@ export default function SubscriptionPage() {
           {unsupportedHint}
         </p>
       )}
+      {containerLocalMode && (
+        <div role="status" className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <span>{t('subscription.containerLocalHint')}</span>
+          <Button size="xs" variant="outline" className="shrink-0" onClick={() => void handleDownloadCa()}>
+            <Download className="mr-1 h-3 w-3" />
+            {t('subscription.downloadCaBtn')}
+          </Button>
+        </div>
+      )}
 
       {/* 客户端标签页（由后端 DEFAULT_SUBSCRIPTION_PROFILES 表驱动） */}
       <Tabs
         value={activeProfile?.id ?? 'antigravity'}
         onValueChange={(v) => {
+          userPickedTabRef.current = true
           setSelectedProfileId(v)
           setNewHost('')
         }}
@@ -586,7 +637,18 @@ export default function SubscriptionPage() {
         {profiles.length > 1 && (
           <TabsList>
             {profiles.map((p) => (
-              <TabsTrigger key={p.id} value={p.id}>{p.name}</TabsTrigger>
+              <TabsTrigger key={p.id} value={p.id} className="gap-1.5">
+                {p.active && (
+                  <span
+                    className={cn(
+                      'inline-block h-1.5 w-1.5 rounded-full',
+                      subscriptionReady ? 'bg-emerald-500' : 'bg-amber-500',
+                    )}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{p.name}</span>
+              </TabsTrigger>
             ))}
           </TabsList>
         )}
@@ -731,23 +793,87 @@ export default function SubscriptionPage() {
                       </div>
                     )}
 
-                    {/* 原生 CLI 未找到或 PATH 优先级提醒 */}
-                    {profile.has_cli_adapter && !remoteMode && cliStatus && !cliStatus.native_binary && (
+                    {/* 原生 CLI 未找到或 PATH 优先级 / PowerShell 执行策略提醒 */}
+                    {profile.has_cli_adapter && !remoteMode && !containerLocalMode && cliStatus && !cliStatus.native_binary && (
                       <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-2xs text-muted-foreground">
                         {tf('subscription.nativeMissingNotice', { cli: profile.command_hint || profile.cli })}
                       </div>
                     )}
+                    {cliStatus?.installed && cliStatus.ps_execution_policy_blocked && (
+                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{t('subscription.psExecPolicyWarn')}</span>
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="shrink-0"
+                          onClick={() => void doCopy(
+                            `pspolicy-${profile.id}`,
+                            'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned',
+                          )}
+                        >
+                          {copiedKey === `pspolicy-${profile.id}` ? (
+                            <Check className="mr-1 h-3 w-3 text-success-ink" />
+                          ) : (
+                            <Copy className="mr-1 h-3 w-3" />
+                          )}
+                          {t('subscription.copyPsPolicyCmd')}
+                        </Button>
+                      </div>
+                    )}
                     {cliStatus?.installed && cliStatus.native_in_system_path && (
-                      <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink">
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>{tf('subscription.systemPathWarn', { dir: cliStatus.target_dir })}</span>
+                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{tf('subscription.systemPathWarn', { dir: cliStatus.target_dir })}</span>
+                        </div>
+                        {profile.snippets?.powershell_function && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="shrink-0"
+                            onClick={() => void doCopy(
+                              `psfn-warn-${profile.id}`,
+                              profile.snippets?.powershell_function ?? '',
+                            )}
+                          >
+                            {copiedKey === `psfn-warn-${profile.id}` ? (
+                              <Check className="mr-1 h-3 w-3 text-success-ink" />
+                            ) : (
+                              <Copy className="mr-1 h-3 w-3" />
+                            )}
+                            {t('subscription.copyPsFnBtn')}
+                          </Button>
+                        )}
                       </div>
                     )}
                     {cliStatus?.installed && !cliStatus.native_in_system_path
                       && (!cliStatus.wrapper_in_path || !cliStatus.precedes_native) && (
-                      <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink">
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>{tf('settings.subscription.pathOrderWarn', { dir: cliStatus.target_dir })}</span>
+                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{tf('settings.subscription.pathOrderWarn', { dir: cliStatus.target_dir })}</span>
+                        </div>
+                        {profile.snippets?.shell_path_hint && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="shrink-0"
+                            onClick={() => void doCopy(
+                              `pathhint-${profile.id}`,
+                              profile.snippets?.shell_path_hint ?? '',
+                            )}
+                          >
+                            {copiedKey === `pathhint-${profile.id}` ? (
+                              <Check className="mr-1 h-3 w-3 text-success-ink" />
+                            ) : (
+                              <Copy className="mr-1 h-3 w-3" />
+                            )}
+                            {t('subscription.copyPathCmdBtn')}
+                          </Button>
+                        )}
                       </div>
                     )}
 

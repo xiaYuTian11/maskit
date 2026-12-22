@@ -2765,6 +2765,86 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
         self.assertEqual(len(errs), 1, f"相同不可达错误不得周期性刷屏: {logs}")
         self.assertIn("连续", errs[0], "日志要写明是连续失败，便于区分单次抖动")
 
+    def test_wrapper_scripts_env_restore_and_no_proxy_dedup(self):
+        """Windows .ps1 需恢复父 Shell 环境变量且兼容 stderr；.cmd/.sh 需对 NO_PROXY 去重。"""
+        tmp = Path(tempfile.mkdtemp(prefix="maskit-wrap-spec-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        ca_path = tmp / "combined-ca.pem"
+        ca_path.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+        with mock.patch.object(panel.sys, "platform", "win32"):
+            win_specs = panel._wrapper_file_specs(tmp / "bin", tmp / "codex.cmd", ca_path, cli="codex")
+        ps1_text = win_specs[tmp / "bin" / "codex.ps1"]
+        cmd_text = win_specs[tmp / "bin" / "codex.cmd"]
+        self.assertIn("$__maskitPrev", ps1_text)
+        self.assertIn("try {", ps1_text)
+        self.assertIn("finally {", ps1_text)
+        self.assertIn("$ErrorActionPreference = 'Continue'", ps1_text)
+        self.assertIn("Remove-Item -LiteralPath", ps1_text)
+        self.assertIn('!NO_PROXY:127.0.0.1=!', cmd_text)
+
+        with mock.patch.object(panel.sys, "platform", "linux"):
+            posix_specs = panel._wrapper_file_specs(
+                tmp / "bin", PurePosixPath("/usr/local/bin/claude"), PurePosixPath("/tmp/ca.pem"), cli="claude"
+            )
+        sh_text = posix_specs[tmp / "bin" / "claude"]
+        self.assertIn("set -f", sh_text)
+        self.assertIn("__maskit_np=", sh_text)
+        self.assertNotIn("${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}", sh_text)
+
+    def test_ws_mode_for_path_strict_profile_isolation(self):
+        """5803 订阅通道 WS 路径必须严格按 profile 隔离，不向非 openai_responses 通道回落。"""
+        agy_prof = {"protocol": "google_code_assist", "ws_paths": ()}
+        claude_prof = {"protocol": "anthropic_messages", "ws_paths": ()}
+        codex_prof = {"protocol": "openai_responses", "ws_paths": ("/backend-api/codex/responses",)}
+
+        self.assertEqual(tr._ws_mode_for_path("/v1/responses", agy_prof), "")
+        self.assertEqual(tr._ws_mode_for_path("/responses", claude_prof), "")
+        self.assertEqual(tr._ws_mode_for_path("/backend-api/codex/responses", codex_prof), "responses")
+        self.assertEqual(tr._ws_mode_for_path("/v1/responses", codex_prof), "responses")
+        self.assertEqual(tr._ws_mode_for_path("/v1/other", codex_prof), "")
+        # 非订阅通道（profile=None）保持原行为
+        self.assertEqual(tr._ws_mode_for_path("/v1/responses", None), "responses")
+
+    def test_container_local_mode_and_ca_endpoint(self):
+        """Docker/远程模式默认禁 5803，仅在 MASKIT_SUBSCRIPTION_CONTAINER_LOCAL=1 时放开容器本机模式并支持 CA 下载。"""
+        tmp = _isolate_panel_and_db(self)
+        client = panel.app.test_client()
+        hdrs = {"X-Shield-Token": panel.API_TOKEN}
+
+        with mock.patch.object(panel, "REMOTE_MODE", True), \
+             mock.patch.dict(os.environ, {"MASKIT_SUBSCRIPTION_CONTAINER_LOCAL": "0"}, clear=False):
+            self.assertFalse(panel._subscription_container_local_allowed())
+            self.assertEqual(panel._subscription_support_reason(panel.default_config()), "remote_subscription_not_supported")
+
+        with mock.patch.object(panel, "REMOTE_MODE", True), \
+             mock.patch.dict(os.environ, {"MASKIT_SUBSCRIPTION_CONTAINER_LOCAL": "1"}, clear=False):
+            self.assertTrue(panel._subscription_container_local_allowed())
+            self.assertEqual(panel._subscription_support_reason(panel.default_config()), "")
+            st = client.get("/api/subscription/status", headers=hdrs).get_json()
+            self.assertTrue(st.get("container_local_mode"))
+            self.assertEqual(st.get("platform"), sys.platform)
+
+        ca_file = tmp / "maskit-ca-cert.pem"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        with mock.patch.object(panel, "_ensure_combined_ca", return_value={"path": str(ca_file)}):
+            resp = client.get("/api/subscription/ca", headers=hdrs)
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("TESTCA", resp.get_data(as_text=True))
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+    def test_windows_ps_execution_policy_probe_decodes_gbk_bytes(self):
+        """执行策略探测须按字节收输出并回退解码，避免中文 Windows 的 GBK 输出触发 UnicodeDecodeError。"""
+        old = dict(panel._PS_EXEC_POLICY_CACHE)
+        self.addCleanup(lambda: panel._PS_EXEC_POLICY_CACHE.update(old))
+        panel._PS_EXEC_POLICY_CACHE.update(checked=False, blocked=False)
+        fake = SimpleNamespace(returncode=0, stdout="Restricted\r\n".encode("gbk"), stderr=b"")
+        with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel.subprocess, "run", return_value=fake):
+            self.assertTrue(panel._windows_ps_execution_policy_blocked())
+        self.assertTrue(panel._PS_EXEC_POLICY_CACHE["checked"])
+        self.assertTrue(panel._PS_EXEC_POLICY_CACHE["blocked"])
+
 
 if __name__ == "__main__":
     unittest.main()

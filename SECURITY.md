@@ -209,6 +209,7 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 | `MASKIT_PANEL_HOST` | `127.0.0.1` | 面板监听地址；设 `0.0.0.0` 进入远程模式 | 远程模式只应暴露给可信网络 |
 | `MASKIT_LISTEN_HOST` | `127.0.0.1` | 反代/透传/兜底端口的监听地址 | 同上；Docker 下通常一起设为 `0.0.0.0` |
 | `MASKIT_SUBSCRIPTION_SIDECAR` | 不设置 | 仅由面板向独立订阅子进程注入 `1` | 内部进程隔离标记，不是系统环境开关；旧代理子进程会显式移除该标记 |
+| `MASKIT_SUBSCRIPTION_CONTAINER_LOCAL` | `0` | 容器/远程模式显式允许监听 5803 CLI 代理通道（仅本机 Docker 桌面开发用） | 默认关闭；开启后仍不写入宿主机封装，并且只应配合 compose 的 `127.0.0.1:5803` 映射，严禁暴露 `0.0.0.0` |
 | `MASKIT_PANEL_TOKEN` | 随机生成 | 固定面板令牌（<16 位直接忽略并回退随机） | 等价于面板控制权，勿写入镜像或仓库 |
 | `MASKIT_PANEL_TOKEN_FILE` | 无 | 从文件读取令牌（容器 secret 场景） | 文件权限须仅属主可读 |
 | `MASKIT_TRUST_PROXY` | `0` | 信任单跳 `X-Forwarded-Proto` / `X-Forwarded-Host` | **仅**在前置代理会覆盖（而非追加）这些头时开启 |

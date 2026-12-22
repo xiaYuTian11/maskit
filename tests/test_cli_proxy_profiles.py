@@ -561,7 +561,10 @@ class EnvWrapperAndDetectionTests(unittest.TestCase):
             claude_files = panel._wrapper_file_specs(Path("/tmp/bin"), real_claude, ca, cli="claude")
             claude_sh = claude_files[Path("/tmp/bin/claude")]
             self.assertIn("CLAUDE_PROXY", claude_sh)
-            self.assertIn('NO_PROXY="${NO_PROXY:+${NO_PROXY},}${no_proxy:+${no_proxy},}127.0.0.1,localhost,::1"', claude_sh)
+            self.assertIn("set -f", claude_sh)
+            self.assertIn('__maskit_np="$(', claude_sh)
+            self.assertIn('export NO_PROXY="$__maskit_np" no_proxy="$__maskit_np"', claude_sh)
+            self.assertNotIn("${NO_PROXY:+${NO_PROXY},}", claude_sh)
             self.assertNotIn("ALL_PROXY", claude_sh)
             self.assertNotIn("all_proxy", claude_sh)
 

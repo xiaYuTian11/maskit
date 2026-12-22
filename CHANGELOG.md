@@ -4,7 +4,7 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
-## [Unreleased]
+## [0.25.0-beta.1] - 2026-12-22
 
 ### 更新摘要 / Summary
 
@@ -23,6 +23,8 @@
 - Added NO_PROXY append-preserving behavior, Codex CODEX_CA_CERTIFICATE support, wrapper drift detection, non-Windows ~/.maskit/bin default isolation, and a PowerShell function snippet.
 - Windows 托管封装同时生成 `.ps1` 脚本，PowerShell 调用时保留含双引号与多行的提示词；旧版仅 `.cmd` 封装继续兼容。
 - Managed Windows wrappers now also generate a `.ps1` script so quoted and multi-line prompts survive PowerShell invocation; legacy `.cmd`-only wrappers remain compatible.
+- 容器/远程部署新增默认关闭的本机 CLI 代理开关（仅监听 5803、不写宿主机封装），并提供合并证书下载入口与按钮。
+- Added an opt-in local CLI-proxy switch for container/remote deployments (off by default, binds only to 5803, never writes host wrappers) plus a combined-CA download endpoint and button.
 
 ### 修复 / Fixed
 
@@ -32,6 +34,12 @@
 - Fixed WebSocket handshake failures for clients with WebSocket inference when HTTP/2 is enabled by forcing HTTP/2 off only on port 5803.
 - 修复图片脱敏在个别文本块无法定位时把整张截图涂成纯灰、模型只看到白板的问题：现在只遮盖定位失败的那一块，其余内容照常保留。
 - Fixed image masking turning an entire screenshot solid grey (leaving the model a blank image) when a single block could not be located; now only that block is covered and the rest of the image stays readable.
+- 修复 Windows PowerShell 封装把代理和证书环境变量留到调用终端、导致后续命令全部走 5803 的问题：退出后自动恢复原值并按需清理，同时对 NO_PROXY 去重，避免同终端后续断网。
+- Fixed PowerShell wrappers leaking proxy and CA variables into the calling terminal (which made later commands route through 5803); values now restore after exit and NO_PROXY is deduplicated so subsequent commands are not cut off.
+- 收紧 5803 通道 WebSocket 路径按客户端配置档隔离，补齐 macOS/Linux 图形启动下的 Node.js 探测路径，并修复中文 Windows 上执行策略探测的编码报错。
+- Scoped WebSocket path matching to the active client profile on port 5803, added Node.js lookup fallbacks for GUI launches on macOS/Linux, and made the ExecutionPolicy probe encoding-safe on Chinese Windows.
+- 图片定位现在兼容边缘裁剪外扩或整行框带出的相邻文字，文件工作台也复用失败块外扩兜底，不再因个别块失败把整页判错。
+- Image locating now tolerates adjacent text from edge padding or whole-line boxes, and the file workbench reuses failed-block expansion instead of failing the whole page.
 
 ## [0.24.2] - 2026-12-21
 

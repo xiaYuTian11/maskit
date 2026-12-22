@@ -383,6 +383,13 @@ export function prepareSubscriptionChannel(): Promise<SubscriptionPrepareRespons
   })
 }
 
+export function downloadSubscriptionCa(): Promise<Response> {
+  return shieldFetch<Response>('/api/subscription/ca', {
+    raw: true,
+    timeoutMs: 30000,
+  })
+}
+
 export function manageSubscriptionWrapper(
   payload: SubscriptionWrapperRequest,
 ): Promise<SubscriptionWrapperResponse> {

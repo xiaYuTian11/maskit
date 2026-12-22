@@ -12503,6 +12503,13 @@ def _ws_mode_for_path(path: str, profile=None) -> str:
             w = str(wp or "").split("?", 1)[0].rstrip("/")
             if w and clean == w:
                 return "responses"
+        # 5803 订阅通道严格按 profile 声明裁决：仅 openai_responses 协议额外允许
+        # /v1/responses（例如用户手动为 Codex 添加 api.openai.com 时），其它未声明
+        # ws_paths 的 profile（如 agy / claude）不穿透到通用 /v1/responses 兜底。
+        if str(profile.get("protocol") or "").strip().lower() == "openai_responses":
+            if clean.endswith("/v1/responses") or clean == "/responses":
+                return "responses"
+        return ""
     if clean.endswith("/v1/responses") or clean == "/responses":
         return "responses"
     for extra in _WS_EXTRA_PATHS:

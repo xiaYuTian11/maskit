@@ -114,7 +114,10 @@ def _detect_boxes(image_bytes, img, sid, deadline=None):
             recognize_slow=vr._recognize_full)
     except Exception as e:
         raise PageOcrFailed(str(e))
-    if stats.get("failed"):
+    # 与代理图片链路（visual_redactor）对齐：定位失败但 locator 已产出失败块外扩兜底框时，
+    # 不再把整页判为失败涂灰，只把失败块外扩框与其它已确认框一并输出（带 fallback 标记）；
+    # 仅在 failed>0 且没有任何框可涂时才退回整页遮盖（绝不放行）。
+    if stats.get("failed") and not rects:
         raise PageOcrFailed("locate_failed")
     out = []
     for r in rects:
@@ -122,9 +125,16 @@ def _detect_boxes(image_bytes, img, sid, deadline=None):
         x1, y1, x2, y2 = float(quad[0]), float(quad[1]), float(quad[2]), float(quad[3])
         x1, x2 = sorted((x1, x2))
         y1, y2 = sorted((y1, y2))
-        out.append({"rect": [max(0.0, x1 / width), max(0.0, y1 / height),
-                            min(1.0, (x2 - x1) / width), min(1.0, (y2 - y1) / height)],
-                    "label": getattr(r, "label", "") or "", "text": ""})
+        item = {
+            "rect": [max(0.0, x1 / width), max(0.0, y1 / height),
+                     min(1.0, (x2 - x1) / width), min(1.0, (y2 - y1) / height)],
+            "label": getattr(r, "label", "") or "",
+            "text": "",
+        }
+        fb = getattr(r, "fallback", "") or ""
+        if fb:
+            item["fallback"] = fb
+        out.append(item)
     return out
 
 

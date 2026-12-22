@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.24.2'
+__version__ = '0.25.0-beta.1'
 import ipaddress
 import json
 import codecs
@@ -4189,8 +4189,20 @@ def _start_proxy_locked():
     return True, None
 
 
+def _subscription_container_local_allowed():
+    """本机 Docker 桌面场景的显式开关：仅当用户明确设置环境变量时允许容器内启动 5803。
+
+    远程/公网部署绝不默认放开；开启后仍严禁写入宿主机封装，且 compose 示例要求仅绑定 127.0.0.1:5803。
+    """
+    return bool(
+        REMOTE_MODE
+        and str(os.environ.get("MASKIT_SUBSCRIPTION_CONTAINER_LOCAL") or "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
 def _subscription_support_reason(cfg):
-    if REMOTE_MODE:
+    if REMOTE_MODE and not _subscription_container_local_allowed():
         return "remote_subscription_not_supported"
     configured = (cfg or {}).get("capture_mode", "reverse")
     running_local = bool(proc.get("p") and proc["p"].poll() is None and state.get("capture_mode") == "local")
@@ -4276,11 +4288,12 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
     with _subscription_lock:
         try:
             unsupported = _subscription_support_reason(cfg)
+            allow_standby = (not REMOTE_MODE) or _subscription_container_local_allowed()
             if not sub["enabled"] or not state.get("proxy_requested") or unsupported:
                 if (sub["enabled"] and not unsupported and not _subscription_running()
                         and _subscription.get("standby") is not None and _subscription["port"] == sub["port"]):
                     return False
-                _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
+                _stop_subscription_proxy(standby=sub["enabled"] and allow_standby, cfg=cfg)
                 _subscription["last_error"] = unsupported if unsupported and sub["enabled"] else ""
                 _subscription["last_logged_error"] = ""
                 return False
@@ -4298,8 +4311,9 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             eg_url, eg_src, reachable = egress
             if not reachable:
                 raise ValueError("subscription_egress_unreachable")
+            listen_host = "0.0.0.0" if _subscription_container_local_allowed() else "127.0.0.1"
             args = _mitmdump_argv0() + ["-s", str(_BUNDLE_ROOT / "transparent.py"),
-                    "--listen-host", "127.0.0.1", "-p", str(port),
+                    "--listen-host", listen_host, "-p", str(port),
                     "--mode", f"upstream:{eg_url}" if eg_url else "regular",
                     "--set", "flow_detail=0", "--set", "termlog_verbosity=warn",
                     "--set", "connection_strategy=lazy",
@@ -4345,7 +4359,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                 time.sleep(0.15)
             raise RuntimeError("subscription_start_failed")
         except Exception as exc:
-            _stop_subscription_proxy(standby=sub["enabled"] and not REMOTE_MODE, cfg=cfg)
+            _stop_subscription_proxy(standby=sub["enabled"] and allow_standby, cfg=cfg)
             err = _safe_public_text(exc, 180)
             prev_logged = str(_subscription.get("last_logged_error") or "")
             _subscription["last_error"] = err
@@ -4357,7 +4371,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             if _streak >= _SUB_LOG_AFTER_FAILURES and err != prev_logged:
                 _subscription["last_logged_error"] = err
                 _emit_log(f"[panel] CLI 代理接入通道不可用（连续 {_streak} 次，原代理不受影响）: {err}")
-            if watch and state.get("proxy_requested") and sub["enabled"] and not REMOTE_MODE:
+            if watch and state.get("proxy_requested") and sub["enabled"] and allow_standby:
                 threading.Thread(target=_subscription_watchdog, args=(_subscription["generation"],), daemon=True).start()
             return False
 
@@ -11944,6 +11958,10 @@ _SUBSCRIPTION_CLI_SPECS = {
         "posix_candidates": lambda home: [
             home / ".local" / "bin" / "claude",
             home / ".claude" / "local" / "claude",
+            home / ".volta" / "bin" / "claude",
+            home / ".local" / "share" / "pnpm" / "claude",
+            home / ".npm-global" / "bin" / "claude",
+            home / ".bun" / "bin" / "claude",
             home / "bin" / "claude",
             Path("/opt/homebrew/bin/claude"),
             Path("/usr/local/bin/claude"),
@@ -11981,6 +11999,10 @@ _SUBSCRIPTION_CLI_SPECS = {
         "win_cmd_shim": True,
         "posix_candidates": lambda home: [
             home / ".local" / "bin" / "codex",
+            home / ".volta" / "bin" / "codex",
+            home / ".local" / "share" / "pnpm" / "codex",
+            home / ".npm-global" / "bin" / "codex",
+            home / ".bun" / "bin" / "codex",
             home / "bin" / "codex",
             Path("/opt/homebrew/bin/codex"),
             Path("/usr/local/bin/codex"),
@@ -12033,6 +12055,33 @@ def _looks_like_npm_cmd_shim(path, cli):
         return False
 
 
+def _nvm_node_candidates(home):
+    """按默认别名优先、其次版本号降序枚举 nvm 管理的 node 二进制。"""
+    out = []
+    nvm_dir = Path(os.environ.get("NVM_DIR") or (home / ".nvm"))
+    versions_dir = nvm_dir / "versions" / "node"
+    try:
+        if not versions_dir.is_dir():
+            return out
+        default_alias = nvm_dir / "alias" / "default"
+        if default_alias.is_file():
+            alias_val = default_alias.read_text(encoding="utf-8", errors="replace").strip()
+            if alias_val:
+                cand = versions_dir / (alias_val if alias_val.startswith("v") else f"v{alias_val}") / "bin" / "node"
+                if cand.is_file():
+                    out.append(cand)
+        def _ver_key(p):
+            nums = re.findall(r"\d+", p.name)
+            return tuple(int(x) for x in nums) if nums else (0,)
+        for d in sorted(versions_dir.iterdir(), key=_ver_key, reverse=True):
+            cand = d / "bin" / "node"
+            if cand.is_file() and cand not in out:
+                out.append(cand)
+    except Exception:
+        pass
+    return out
+
+
 def _resolve_node_binary():
     try:
         found = shutil.which("node")
@@ -12040,6 +12089,37 @@ def _resolve_node_binary():
             return str(Path(found).resolve()) if Path(found).exists() else found
     except Exception:
         pass
+    if sys.platform != "win32":
+        # macOS / Linux GUI 桌面启动时常继承最小 PATH（不含 Homebrew / nvm / volta / fnm），
+        # 补探常见安装路径，避免 claude.js / codex.js 被误判为 node_not_found。
+        home = Path.home()
+        fallbacks = []
+        for env_key in ("NVM_BIN", "FNM_MULTISHELL_PATH"):
+            val = str(os.environ.get(env_key) or "").strip()
+            if val:
+                # NVM_BIN 直接指向 bin 目录；fnm 的 multishell 目录把 node 放在其 bin/ 下。
+                fallbacks.append(Path(val) / "node")
+                fallbacks.append(Path(val) / "bin" / "node")
+        volta_home = str(os.environ.get("VOLTA_HOME") or "").strip()
+        if volta_home:
+            fallbacks.append(Path(volta_home) / "bin" / "node")
+        fallbacks.extend([
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+            home / ".volta" / "bin" / "node",
+            home / ".fnm" / "current" / "bin" / "node",
+            home / ".asdf" / "shims" / "node",
+            home / ".mise" / "shims" / "node",
+            home / ".local" / "share" / "mise" / "shims" / "node",
+            home / ".local" / "bin" / "node",
+        ])
+        fallbacks.extend(_nvm_node_candidates(home))
+        for cand in fallbacks:
+            try:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand.resolve())
+            except Exception:
+                continue
     return ""
 
 
@@ -12352,15 +12432,15 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     if inject_all:
         cmd_lines.append(f'set "all_proxy=%{proxy_var}%"')
     # NO_PROXY 保留追加：只用延迟展开读取原值（`set "X=%X%"` 在值含 & 时会被
-    # cmd 二次拆句），追加完立刻 DisableDelayedExpansion，避免影响后续 %* 参数
-    #（参数含 ! 时不能被延迟展开吞掉）。大写/小写标签各自独立防撞名。
+    # cmd 二次拆句），已含 127.0.0.1 时不重复追加，追加完立刻 DisableDelayedExpansion，
+    # 避免影响后续 %* 参数（参数含 ! 时不能被延迟展开吞掉）。大写/小写标签各自独立防撞名。
     cmd_lines.extend([
         "setlocal EnableDelayedExpansion",
         "if defined NO_PROXY goto :np_u_new",
         'set "NO_PROXY=127.0.0.1,localhost,::1"',
         "goto :np_u_done",
         ":np_u_new",
-        'set "NO_PROXY=!NO_PROXY!,127.0.0.1,localhost,::1"',
+        'if "!NO_PROXY!"=="!NO_PROXY:127.0.0.1=!" set "NO_PROXY=!NO_PROXY!,127.0.0.1,localhost,::1"',
         ":np_u_done",
         "if defined no_proxy goto :np_l_new",
         'set "no_proxy=127.0.0.1,localhost,::1"',
@@ -12413,12 +12493,17 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     else:
         sh_lines.append(f'export HTTP_PROXY="${{{proxy_var}}}" HTTPS_PROXY="${{{proxy_var}}}"')
         sh_lines.append(f'export http_proxy="${{{proxy_var}}}" https_proxy="${{{proxy_var}}}"')
+    # 子壳内禁用 glob（set -f）并按逗号去重合并 NO_PROXY / no_proxy，避免嵌套调用指数膨胀
     sh_lines.append(
-        'export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${no_proxy:+${no_proxy},}'
-        '127.0.0.1,localhost,::1" '
-        'no_proxy="${no_proxy:+${no_proxy},}${NO_PROXY:+${NO_PROXY},}'
-        '127.0.0.1,localhost,::1"'
+        '__maskit_np="$(set -f; IFS=\',\'; out=\'\'; '
+        'for item in ${NO_PROXY:-} ${no_proxy:-} 127.0.0.1 localhost ::1; do '
+        'item="${item#"${item%%[![:space:]]*}"}"; '
+        'item="${item%"${item##*[![:space:]]}"}"; '
+        '[ -z "$item" ] && continue; '
+        'case ",$out," in *,"$item",*) ;; *) out="${out:+${out},}${item}" ;; esac; '
+        'done; printf \'%s\' "$out")"'
     )
+    sh_lines.append('export NO_PROXY="$__maskit_np" no_proxy="$__maskit_np"')
     sh_lines.append(f"export SSL_CERT_FILE={shlex.quote(ca_bash)}")
     sh_lines.append(f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}")
     for ek, etpl in extra_env.items():
@@ -12436,58 +12521,102 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     files = {posix_name: "\n".join(sh_lines) + "\n"}
     if sys.platform == "win32":
         files[cmd_name] = "\r\n".join(cmd_lines) + "\r\n"
-        # PowerShell 7 解析同目录脚本时 .ps1 优先于 .cmd；直接读的 .cmd 会被
-        # PowerShell 的 legacy native 参数传入路径剥掉参数内嵌双引号，因此同目录
-        # 补一份 .ps1 托管封装，由 PowerShell 直接把原始参数数组交给真实 CLI。
+        # PowerShell 解析同目录脚本时 .ps1 优先于 .cmd；直接调 .cmd 会被 PowerShell 的
+        # legacy native 参数传入路径剥掉参数内嵌双引号，因此同目录补一份 .ps1 托管封装。
+        # 注意：.ps1 在调用方 PowerShell 进程内执行，必须快照并在 finally 还原所有改写的
+        # $env:*，否则代理与 CA 环境变量会永久泄漏到用户的交互式终端；同时调用原生 CLI 前
+        # 切回 $ErrorActionPreference = 'Continue'，避免 stderr/非零码被误判为终止异常。
         # 开头 BOM 保证 Windows PowerShell 5.1 也按 UTF-8 解析含中文的路径。
+        ps_tracked_keys = [
+            proxy_var, "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+            "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+        ]
+        if inject_all:
+            ps_tracked_keys.extend(["ALL_PROXY", "all_proxy"])
+        for ek in extra_env:
+            if ek and str(ek) not in ps_tracked_keys:
+                ps_tracked_keys.append(str(ek))
+        ps_keys_literal = ",".join(_ps_single_quote(k) for k in ps_tracked_keys)
         ps_lines = [
             "# " + _WRAPPER_MARKER + f": scoped proxy+CA for {cli}; does not alter global env or system proxy.",
             "$ErrorActionPreference = 'Stop'",
-            f"${proxy_var} = {_ps_single_quote(proxy_url)}",
-            f"$env:{proxy_var} = ${proxy_var}",
-            '$env:HTTP_PROXY = $' + proxy_var,
-            '$env:HTTPS_PROXY = $' + proxy_var,
+            f"$__maskitKeys = @({ps_keys_literal})",
+            "$__maskitPrev = @{}",
+            "foreach ($__k in $__maskitKeys) {",
+            "  $__item = Get-Item -LiteralPath ('Env:' + $__k) -ErrorAction SilentlyContinue",
+            "  if ($null -ne $__item) { $__maskitPrev[$__k] = @{ Exists = $true; Value = $__item.Value } }",
+            "  else { $__maskitPrev[$__k] = @{ Exists = $false; Value = $null } }",
+            "}",
+            "try {",
+            f"  ${proxy_var} = {_ps_single_quote(proxy_url)}",
+            f"  $env:{proxy_var} = ${proxy_var}",
+            "  $env:HTTP_PROXY = $" + proxy_var,
+            "  $env:HTTPS_PROXY = $" + proxy_var,
         ]
         if inject_all:
-            ps_lines.append('$env:ALL_PROXY = $' + proxy_var)
+            ps_lines.append("  $env:ALL_PROXY = $" + proxy_var)
         ps_lines.extend([
-            '$env:http_proxy = $' + proxy_var,
-            '$env:https_proxy = $' + proxy_var,
+            "  $env:http_proxy = $" + proxy_var,
+            "  $env:https_proxy = $" + proxy_var,
         ])
         if inject_all:
-            ps_lines.append('$env:all_proxy = $' + proxy_var)
+            ps_lines.append("  $env:all_proxy = $" + proxy_var)
         ps_lines.extend([
-            "$np = $env:NO_PROXY",
-            "if (-not $np) { $np = $env:no_proxy }",
-            "if ($np) { $np = $np + ',127.0.0.1,localhost,::1' } else { $np = '127.0.0.1,localhost,::1' }",
-            "$env:NO_PROXY = $np",
-            "$env:no_proxy = $np",
-            f"$env:SSL_CERT_FILE = {_ps_single_quote(ca_win)}",
-            f"$env:NODE_EXTRA_CA_CERTS = {_ps_single_quote(ca_win)}",
+            "  $__npParts = New-Object System.Collections.Generic.List[string]",
+            "  foreach ($__raw in @($env:NO_PROXY, $env:no_proxy)) {",
+            "    if ($__raw) {",
+            "      foreach ($__p in ($__raw -split ',')) {",
+            "        $__t = $__p.Trim()",
+            "        if ($__t -and -not $__npParts.Contains($__t)) { [void]$__npParts.Add($__t) }",
+            "      }",
+            "    }",
+            "  }",
+            "  foreach ($__lo in @('127.0.0.1','localhost','::1')) {",
+            "    if (-not $__npParts.Contains($__lo)) { [void]$__npParts.Add($__lo) }",
+            "  }",
+            "  $np = ($__npParts -join ',')",
+            "  $env:NO_PROXY = $np",
+            "  $env:no_proxy = $np",
+            f"  $env:SSL_CERT_FILE = {_ps_single_quote(ca_win)}",
+            f"  $env:NODE_EXTRA_CA_CERTS = {_ps_single_quote(ca_win)}",
         ])
         for ek, etpl in extra_env.items():
             if not ek:
                 continue
-            ps_lines.append(f"$env:{ek} = {_ps_single_quote(str(etpl).replace('{ca}', ca_win))}")
+            ps_lines.append(f"  $env:{ek} = {_ps_single_quote(str(etpl).replace('{ca}', ca_win))}")
         ps_lines.extend([
-            f"${real_var} = {_ps_single_quote(real_str)}",
-            f"if (-not (Test-Path -LiteralPath ${real_var})) {{ "
+            f"  ${real_var} = {_ps_single_quote(real_str)}",
+            f"  if (-not (Test-Path -LiteralPath ${real_var})) {{ "
             f"[Console]::Error.WriteLine({_ps_single_quote('[' + cli + ' maskit wrapper] missing ')} + ${real_var}); exit 127 }}",
         ])
         if launch_kind == "js":
             ps_lines.extend([
-                f"$nodeBin = {_ps_single_quote(node_bin)}",
-                "if (-not (Test-Path -LiteralPath $nodeBin)) { "
+                f"  $nodeBin = {_ps_single_quote(node_bin)}",
+                "  if (-not (Test-Path -LiteralPath $nodeBin)) { "
                 f"[Console]::Error.WriteLine({_ps_single_quote('[' + cli + ' maskit wrapper] missing Node.js runtime')}); exit 127 }}",
-                f'& $nodeBin ${real_var} @args',
+                "  $ErrorActionPreference = 'Continue'",
+                f"  & $nodeBin ${real_var} @args",
             ])
         elif launch_kind == "cmd":
-            ps_lines.append(f"& ${real_var} @args")
+            ps_lines.extend([
+                "  $ErrorActionPreference = 'Continue'",
+                f"  & ${real_var} @args",
+            ])
         else:
-            ps_lines.append(f"& ${real_var} @args")
+            ps_lines.extend([
+                "  $ErrorActionPreference = 'Continue'",
+                f"  & ${real_var} @args",
+            ])
         ps_lines.extend([
-            "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }",
-            "exit 0",
+            "  if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }",
+            "  exit 0",
+            "} finally {",
+            "  foreach ($__k in $__maskitKeys) {",
+            "    $__s = $__maskitPrev[$__k]",
+            "    if ($__s.Exists) { Set-Item -LiteralPath ('Env:' + $__k) -Value $__s.Value }",
+            "    else { Remove-Item -LiteralPath ('Env:' + $__k) -ErrorAction SilentlyContinue }",
+            "  }",
+            "}",
         ])
         files[ps1_name] = "\ufeff" + "\r\n".join(ps_lines) + "\r\n"
     return {target_dir / name: content for name, content in files.items()}
@@ -12580,8 +12709,74 @@ def _subscription_cli_status(cli="agy", target_dir=None):
         "launch_kind": _wrapper_launch_kind(real_bin or rec_native),
         "wrapper_tampered": bool(wrapper_tampered),
         "target_missing": bool(target_missing),
+        "ps_execution_policy_blocked": _windows_ps_execution_policy_blocked(),
         **path_info,
     }
+
+
+_PS_EXEC_POLICY_CACHE = {"checked": False, "blocked": False}
+
+
+def _windows_ps_execution_policy_blocked():
+    """探测 Windows PowerShell 执行策略是否会拦截本地托管 .ps1 封装（进程内缓存一次）。"""
+    if sys.platform != "win32":
+        return False
+    if _PS_EXEC_POLICY_CACHE["checked"]:
+        return bool(_PS_EXEC_POLICY_CACHE["blocked"])
+    blocked = False
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # 中文 Windows 的 Windows PowerShell 会按系统代码页（GBK）输出本地化错误，
+        # 不能用 text=True 让 Python 在 UTF-8 模式下硬解码；这里收字节后逐级回退解码。
+        ps_exe = str(Path(os.environ.get("SystemRoot") or r"C:\Windows")
+                     / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+        if not Path(ps_exe).is_file():
+            ps_exe = "powershell"
+        # 清掉从父进程继承的 PSMODULEPATH，避免某些宿主把 PowerShell 7 的模块路径
+        # 带入 Windows PowerShell 5.1 导致内置 Get-ExecutionPolicy 加载失败。
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", "Get-ExecutionPolicy"],
+            capture_output=True, timeout=3, creationflags=flags, env=env,
+        )
+        stdout = getattr(res, "stdout", b"")
+        if isinstance(stdout, str):
+            text = stdout
+        else:
+            raw = bytes(stdout or b"")
+            text = ""
+            for enc in ("utf-8", "mbcs", "gb18030"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except (UnicodeDecodeError, LookupError):
+                    continue
+            else:
+                text = raw.decode("utf-8", errors="replace")
+        policy = (text or "").strip().lower()
+        if not policy:
+            try:
+                import winreg
+                for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(
+                            root,
+                            r"SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell",
+                        ) as key:
+                            val, _ = winreg.QueryValueEx(key, "ExecutionPolicy")
+                            if str(val or "").strip():
+                                policy = str(val).strip().lower()
+                                break
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+        blocked = policy in {"restricted", "allsigned"}
+    except Exception:
+        blocked = False
+    _PS_EXEC_POLICY_CACHE["checked"] = True
+    _PS_EXEC_POLICY_CACHE["blocked"] = blocked
+    return blocked
 
 
 def _install_cli_wrapper(cli, target_dir, overwrite=False, ca_info=None):
@@ -12741,6 +12936,17 @@ def _subscription_profiles_payload(sub_cfg, combined_ca_path=None, include_env=T
                 snip_p["powershell_function"] = (
                     f"function global:{fn_name} {{\n  & '{ps_path}' @args\n}}"
                 )
+            elif spec is not None and sys.platform != "win32":
+                w_dir = str((wrappers.get(cid) or {}).get("target_dir") or _default_wrapper_dir())
+                shell_bin = os.path.basename(str(os.environ.get("SHELL") or "")).lower()
+                if "fish" in shell_bin:
+                    path_cmd = f"fish_add_path -p {shlex.quote(w_dir)}"
+                elif "zsh" in shell_bin or (not shell_bin and sys.platform == "darwin"):
+                    path_cmd = f"echo 'export PATH=\"{w_dir}:$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+                else:
+                    path_cmd = f"echo 'export PATH=\"{w_dir}:$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+                snip_p = dict(snip_p)
+                snip_p["shell_path_hint"] = path_cmd
         else:
             env_p, snip_p = ({}, {})
         enriched["env_preview"] = env_p
@@ -12803,11 +13009,33 @@ def api_subscription_status():
         "combined_ca_exists": comb_exists,
         "combined_ca_sha256": comb_sha,
         "remote_mode": bool(REMOTE_MODE),
+        "container_local_mode": _subscription_container_local_allowed(),
+        "platform": sys.platform,
         "cli_status": default_cli,
         "env_preview": env_preview,
         "snippets": snippets,
         "risk_ack_version": SUBSCRIPTION_RISK_ACK_VERSION,
     })
+
+
+@app.get("/api/subscription/ca")
+def api_subscription_ca():
+    """下载合并后的 combined-ca.pem（供本机 Docker 容器模式或手动作用域环境变量使用）。"""
+    reason = _subscription_support_reason(load_config())
+    if reason:
+        return jsonify({"ok": False, "error": reason}), 403
+    try:
+        ca_info = _ensure_combined_ca()
+        raw = Path(ca_info["path"]).read_bytes()
+    except FileNotFoundError as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    except Exception as e:
+        return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
+    resp = make_response(raw)
+    resp.mimetype = "application/x-pem-file"
+    resp.headers["Content-Disposition"] = 'attachment; filename="maskit-combined-ca.pem"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.post("/api/subscription/prepare")

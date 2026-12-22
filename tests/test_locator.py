@@ -345,6 +345,35 @@ class EdgeClippedVerifyTests(unittest.TestCase):
         rect = (0.0, 20.0, 20.0, 50.0)
         self.assertFalse(L._edge_clipped_match("E", "三", rect, (400, 100)))
 
+    def test_edge_clipped_match_tolerates_padding_or_whole_line(self):
+        """边缘外扩或整行兜底导致复认结果比待查串更长时，仍按首尾边界容忍 1 字。"""
+        left_rect = (0.0, 20.0, 80.0, 50.0)
+        self.assertTrue(L._edge_clipped_match("E峰山镇", "三峰山镇：", left_rect, (400, 100)))
+        right_rect = (320.0, 20.0, 400.0, 50.0)
+        self.assertTrue(L._edge_clipped_match("三峰山E", "地址：三峰山镇", right_rect, (400, 100)))
+        # 非边缘仍不允许
+        mid_rect = (40.0, 20.0, 120.0, 50.0)
+        self.assertFalse(L._edge_clipped_match("E峰山镇", "三峰山镇：", mid_rect, (400, 100)))
+
+    def test_verify_rect_skips_slow_channel_when_fast_edge_match_succeeds(self):
+        """快通道已满足边缘残字复认时，不再白跑慢通道，也不被慢通道空结果覆盖。"""
+        rect = (0.0, 20.0, 76.0, 50.0)
+        slow_calls = []
+
+        def slow(_payload, deadline=None):
+            slow_calls.append(1)
+            return ""
+
+        ok = L.verify_rect(
+            self._img(),
+            rect,
+            "E峰山镇",
+            lambda payload, deadline=None: "三峰山镇",
+            recognize_slow=slow,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(slow_calls, [])
+
 
 class MergeTests(unittest.TestCase):
     def test_adjacent_rects_merge(self):
