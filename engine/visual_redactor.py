@@ -27,11 +27,11 @@
 3. **裁图复认**：把框裁出来再识别一次，实体串必须完整落在框里；
    否则退整行框（计数 `vision_lines_masked`），再不行就阻断。
 
-## 失败语义（只有一种方向：阻断）
+## 失败语义
 
-扫不了 / 定位不了 → `503 + blocking`（扩展链路）或 `mask_pipeline_failed`（代理链路）。
-**不再有"整图遮盖"这条默认退路**——需求方明确：宁可不给图，也不给一张看不懂的废图。
-唯一例外是 PDF 单页（整份文档阻断代价更高），见 `pdf_redactor.py`。
+扫不了 → `vision_cover_mode`（默认 tile：失败条带按条带涂 / 彻底失败换说明图）；定位不全
+（`failed`>0）且 `allow_cover=True` → 只把**失败块外扩框**与已确认的框涂掉（2026-12-22 起
+不再整图涂灰：一个边缘残字块失败曾让整张截图变纯灰）。
 """
 
 import base64
@@ -75,6 +75,7 @@ MODE_BLOCKED = "BLOCKED"
 
 ST_CLEAN = "clean"
 ST_MASKED = "masked"
+# 定位不全的兜底遮盖（2026-12-22 起为**失败块级**遮盖；字符串保留历史名，兼容事件/统计）。
 ST_COVER_UNLOCALIZED = "full_cover_unlocalized"
 ST_COVER_UNSUPPORTED = "full_cover_unsupported"
 ST_NOT_APPLICABLE = "not_applicable"
@@ -1178,7 +1179,8 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
     - `stats`: `{entities, verified, line_fallback, failed, low_conf, backend, orientation, ms}`
     - `reason`: BLOCKED 时的原因码
 
-    `allow_cover`：定位失败（`failed`>0）时整图遮盖而不是阻断。PDF 页与图片链路都开。
+    `allow_cover`：定位失败（`failed`>0）时按**失败块外扩框**遮盖（并保留其它已确认框）
+    而不是阻断；PDF 页与图片链路都开。`cover_scope` 在 stats 里标 `"blocks"`。
     `cover_on_scan_fail`：**扫描本身失败**（OCR 未就绪/超时/解码失败/太大/动图）时
     也整图遮盖。默认为 False：那种情况我们不知道图里有什么，遮盖整图等于把所有
     图片变成灰块，比阻断更糟（用户会以为图坏了）。需要“宁可看不到图也不要有失败
@@ -1254,29 +1256,29 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
         stats["metadata_masked"] = meta_hits
 
     if stats.get("failed"):
-        if allow_cover:
-            # 整图/整页遮盖：确认有敏感内容但**定位不全**。
-            #
-            # 为什么允许遮盖而不是阻断（2026-11-03 定案）：定位失败不等于“没扫到”。
-            # `failed` 只统计「已判定为敏感、但裁图复认没能确认框住」的实体——
-            # 它意味着**我们已经知道这张图里有敏感值**，只是画不准那个框。
-            # 此时整图涂成灰色是**更彻底**的脱敏（像素零保留），安全性比阻断更高：
-            #   · 阻断 → 用户整条对话卡死（客户端只显示“请求失败”，不知道是网关拦的）；
-            #   · 整图遮盖 → 敏感值 100% 不上行，请求正常完成，用户只是看不到图。
-            # 代价对比：漏一个值 vs 整条链路不可用，后者不可补救。
-            #
-            # 注意：这条降级**只针对定位失败**。扫描本身失败（OCR 未就绪、解码失败、
-            # 超时、图片太大、动图）按 `vision_cover_mode` 走（默认说明图，见 U1/U2）。
-            # 原先只给 PDF 页开这个口子（整份合同阻断代价更高）；图片链路实测同样
-            # 会被深色背景截图触发（OCR 把 `l` 认成 `I` 导致占位符复认失败），
-            # 而终端/IDE 深色主题截图在开发场景里极其常见。
+        if not allow_cover:
+            return {"mode": MODE_BLOCKED, "reason": BLOCK_GEOMETRY, "stats": stats,
+                    "hit_count": 0, "bytes": b""}
+        # 定位失败兜底：**只涂失败块（locator 已按 FAILED_COVER_PAD_EM 外扩）+ 已确认的框**，
+        # 不再整图涂灰。
+        #
+        # 为什么不整图（2026-12-22 真机事故）：一张 2000×1099 的指标树截图，只因左边缘一个
+        # 被裁掉半个字的镇名块复认失败（OCR 读成 `E峰山镇`），整图被涂成 (128,128,128)
+        # 纯灰——模型只看到“白板”，其余 3 处命中与所有正常内容一起归零。定位失败不等于
+        # “整张图都不能用”：失败块本身仍要 100% 遮住（外扩框保证该块像素零保留），
+        # 但其余区域照常可用。粒度原则与按片降级（U1）一致：能按块就不按图。
+        #
+        # `covered` 继续记（事件 `vision_covered` 能区分“兜底遮盖”与“精确打码”），
+        # `cover_scope` 标出这次只遮了块。判定本身抛异常（MaskFailed）时 locator 也会
+        # 返回该块的外扩框——所有块都失败时等价于整图文本区域全遮。
+        if not rects:      # 防御：理论上 failed 必带兜底框；真没有就退回整图遮盖，绝不放行
             _paint(img, [(0, 0, img.size[0], img.size[1])])
             return _encoded_or_block(img, fmt_out, meta, {
                 "mode": MODE_REDACTED, "format": fmt_out,
                 "hit_count": stats.get("entities") or 1,
-                "stats": dict(stats, covered=True), "reason": ""})
-        return {"mode": MODE_BLOCKED, "reason": BLOCK_GEOMETRY, "stats": stats,
-                "hit_count": 0, "bytes": b""}
+                "stats": dict(stats, covered=True, cover_scope="image"), "reason": ""})
+        stats["covered"] = True
+        stats["cover_scope"] = "blocks"
 
     if failed_bands:
         # 失败片只涂条带：其余片照常精确打码。这样 7 片长图坏 1 片，仍有 6 片可用，
@@ -1445,9 +1447,9 @@ def process_image_multimodal(image_bytes, sid, tr, deadline=None, max_tokens=Non
     """独立图片（上传/截图/图片消息）。
 
     `allow_cover=True`（默认，2026-11-03 改）：**定位失败**（已判定敏感、但框不准）
-    时整图遮盖。这种情况遮盖比阻断更彻底也更安全（像素零保留），且不会让用户
-    整条对话卡死。深色背景截图（终端/IDE 深色主题）的 OCR 复认不稳定，旧行为
-    是每次遇到就 503，实测 6 分钟内 14 次。
+    时只把失败块外扩遮盖（2026-12-22 起：不再整图涂灰，其余区域照常可用），
+    不会让用户整条对话卡死。深色背景截图（终端/IDE 深色主题）的 OCR 复认不稳定，
+    旧行为是每次遇到就 503，实测 6 分钟内 14 次。
 
     `cover_on_scan_fail`：**扫描本身失败**（OCR 缺失/超时/解码失败）时也遮盖。
     默认 False——那类情况不知道图里有什么，遮成灰块等于图片功能整体不可用，
@@ -1498,7 +1500,7 @@ def mask_data_url(value, sid, tr, deadline=None, max_bytes=None, stats_out=None,
     调用方保持原有豁免逻辑。
 
     `allow_cover` / `cover_on_scan_fail` 语义见 `redact_image_bytes`：前者默认开
-    （定位失败→整图遮盖，不让对话卡死），后者默认关（扫描失败仍阻断）。
+    （定位失败→失败块外扩遮盖，不让对话卡死），后者默认关（扫描失败仍阻断）。
     """
     if not isinstance(value, str):
         return value, 0, ST_NOT_APPLICABLE
@@ -1540,8 +1542,8 @@ def mask_data_url(value, sid, tr, deadline=None, max_bytes=None, stats_out=None,
         # 把定位统计（自校验/退整行）带给调用方：代理链路的 "已遮但退成整行" 必须在
         # 事件里看得见，否则用户只看到"日志里一个数字"。
         stats_out.update(res.get("stats") or {})
-    # 整图遮盖也走这个出口：命中数至少 1，状态标为 COVER，让日志/统计区分
-    # “精确打码”与“图里确实有敏感内容但定位不全”。
+    # 兜底遮盖也走这个出口：命中数至少 1，状态标为 COVER，让日志/统计区分
+    # “精确打码”与“图里确实有敏感内容但定位不全”（2026-12-22 起只遮失败块）。
     _stats = res.get("stats") or {}
     if _stats.get("placeholder"):
         _status = ST_PLACEHOLDER

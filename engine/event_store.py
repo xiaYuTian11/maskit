@@ -586,7 +586,7 @@ _SUMMARY_KEEP_FIELDS = frozenset({
     "egress_passed",
     # 耗时（毫秒）、前缀保真诊断、扫描范围计数
     "mask_ms", "upstream_ms", "first_byte_ms", "queue_wait_ms", "aux_wait_ms",
-    # 图片 OCR 脱敏（2026-11-05）：打码张数 / 自校验 / 退整行 / 整图遮盖 / 图片耗时。
+    # 图片 OCR 脱敏（2026-11-05）：打码张数 / 自校验 / 退整行 / 兜底遮盖 / 图片耗时。
     # 全是计数与毫秒，不含图片内容；不进白名单的话默认上就是 summary 模式，
     # 这些字段直接不落库——用户报「图片请求为什么被拦 / 为什么这么慢」时日志里什么都查不到。
     "vision_masked", "vision_verified", "vision_lines_masked",

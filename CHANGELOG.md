@@ -30,6 +30,8 @@
 - Fixed WebSocket handshakes on control or read-only paths being passed through early on the CLI proxy channel; they are now validated and unsupported protocols are blocked.
 - 修复含 WebSocket 推理的客户端在开启 HTTP/2 时可能握手失败的问题，仅对 5803 通道自动关闭 HTTP/2。
 - Fixed WebSocket handshake failures for clients with WebSocket inference when HTTP/2 is enabled by forcing HTTP/2 off only on port 5803.
+- 修复图片脱敏在个别文本块无法定位时把整张截图涂成纯灰、模型只看到白板的问题：现在只遮盖定位失败的那一块，其余内容照常保留。
+- Fixed image masking turning an entire screenshot solid grey (leaving the model a blank image) when a single block could not be located; now only that block is covered and the rest of the image stays readable.
 
 ## [0.24.2] - 2026-12-21
 

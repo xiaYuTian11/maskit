@@ -10621,7 +10621,7 @@ def _vision_mask_media(value, sid):
     try:
         out, hits, status = vr.mask_data_url(
             value, sid, _VISION_SHIM, deadline=deadline, stats_out=vstats,
-            # 定位失败（已判定敏感、框不准）→ 整图遮盖，不阻断。
+            # 定位失败（已判定敏感、框不准）→ 按失败块外扩遮盖（2026-12-22 起不再整图涂灰），不阻断。
             # 这类失败在深色背景截图（终端/IDE 深色主题）上极常见：OCR 把占位符后缀
             # 读错一位就判复认失败，实测 6 分钟 14 次 503，用户以为是“网关坏了”。
             allow_cover=True,
@@ -10636,7 +10636,7 @@ def _vision_mask_media(value, sid):
     if status == vr.ST_NOT_APPLICABLE:
         return value, "not_applicable"
     # 成功判定必须走 `is_ok_status`，不能只认 ST_MASKED。
-    # 整图遮盖（`full_cover_unlocalized`）返回的是**已经涂好的新图**：像素零保留，
+    # 兜底遮盖（`full_cover_unlocalized`，2026-12-22 起为失败块外扩遮盖）返回的是**已经涂好的新图**：
     # 安全目标已达成，语义上就是成功。旧实现只认 ST_MASKED、其余一律
     # `raise _VisionBlocked(status)`，于是 2026-11-03「定位失败改整图遮盖」这条修复
     # 在代理链路上等于没生效——图已经涂了，请求仍被 503 打死（实测 2026-11-05
@@ -10663,7 +10663,7 @@ def _note_vision_mask(sid, hits=1, verified=0, line_fallback=0, covered=False, m
     它既不是豁免（图确实被扫了）也不是占位符命中，所以单独计，并在 MASK 事件里
     以 `vision_masked` 暴露——否则用户在统计里看到 hits=0，会以为这张图没被处理。
 
-    `covered`：这张图是**整图遮盖**（定位不全但已确认敏感），不是精确打码；
+    `covered`：这张图走了**兜底遮盖**（定位不全但已确认敏感；2026-12-22 起只遮失败块），不是精确打码；
     `degraded_tiles`：这张图有几个条带**没扫成**、只做了条带遮盖（2026-12-15 新增）；
     `placeholder`：这张图被换成了"已省略"说明图（彻底失败）；
     `ms`：这张图的耗时。几项都进 MASK 事件，否则下次「图片请求为什么 503」

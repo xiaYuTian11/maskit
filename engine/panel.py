@@ -9386,7 +9386,7 @@ def api_ext_mask():
                      # 媒体整块豁免计数（与代理链路同字段名）：扩展链路也要看得见
                      **(({"media_skipped": _media} if _media else {})),
                      # 图片像素打码张数（与代理链路同字段名）。
-                     # `vision_covered` = 其中整图遮盖的张数（定位不全但已涂灰），
+                     # `vision_covered` = 其中触发兜底遮盖的张数（定位不全的失败块/条带/说明图），
                      # `vision_ms` = 图片总耗时：扩展用户排障时不能只看 mask_ms 总量。
                      **(({"vision_masked": _vision} if _vision else {})),
                      **(({"vision_covered": _vision_covered} if _vision_covered else {})),

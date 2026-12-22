@@ -47,6 +47,12 @@ LINE_PAD_EM = 0.10
 # 截）和高位数字的上弧会露出笔画残边（2026-10-30 实测，复认 OCR 读不出但肉眼可见）。
 # 每侧 0.15em（em=行高）：足以盖住降部，又不会叠到上下相邻行（行间距通常 ≥0.3em）。
 VERT_PAD_EM = 0.15
+# 定位复认失败（failed）时的**块级兜底遮盖**外扩（em=行高）。失败说明「这块被判敏感，
+# 但裁图复认没能证明框住了它」——框可能偏紧、或边缘残字被 OCR 读成别的字符。既然
+# 不能证明框足够宽，就按整块四边外扩再涂：0.5em 足以盖住被切掉的半字/降部，又不会
+# 像整图遮盖那样把整张截图（其余正常内容）一起废掉。2026-12-22 真机：左边缘被裁掉
+# 半个字的镇名块复认失败 → 整图变纯灰，模型只看到「白板」。
+FAILED_COVER_PAD_EM = 0.5
 
 
 @dataclass(frozen=True)
@@ -57,7 +63,16 @@ class EntityRect:
     charspan: tuple        # 原始文本里的 [start, end)
     label: str
     verified: bool         # 是否通过"裁图复认"
-    fallback: str          # "" | "line"（退到整行框）
+    fallback: str          # "" | "line"（退到整行框）| "failed"（按块外扩的兜底遮盖框）
+
+
+def _failed_cover_rect(quad, size):
+    """定位失败块的兜底遮盖框：整块四边外扩 `FAILED_COVER_PAD_EM` 倍行高，夹回图像内。"""
+    x1, y1, x2, y2 = quad
+    w, h = size
+    pad = FAILED_COVER_PAD_EM * max(1.0, y2 - y1)
+    return (max(0.0, x1 - pad), max(0.0, y1 - pad),
+            min(float(w), x2 + pad), min(float(h), y2 + pad))
 
 
 def _eaw(ch):
@@ -161,18 +176,38 @@ def _crop_png(img, rect, margin=VERIFY_MARGIN):
     return buf.getvalue()
 
 
+def _edge_clipped_match(want, got, rect, size):
+    """裁图贴着图片边缘时，被图片边框切掉半个字的那个字符 OCR 会读成别的字。
+
+    实测（2026-12-22）：截图左边缘的「三峰山镇」被裁掉左半，块文本被读成 `E峰山镇`；
+    复认又读回「三峰山镇」——两边**等长且只在贴边那 1 个字不同**。此时框已经覆盖到
+    图片边界，边界之外本就没有像素可漏，可以按通过处理。
+    只放行「等长 + 仅边界 1 字之差」：框偏窄切掉实字时识别结果会变短（少一位数字），
+    `len(got) != len(want)` 不命中；非贴边块也不命中（仍走 failed 兜底）。
+    """
+    if not got or len(want) < 2 or len(got) != len(want):
+        return False
+    x1, _y1, x2, _y2 = rect
+    if x1 <= 0.5 and got[1:] == want[1:]:
+        return True
+    if x2 >= float(size[0]) - 0.5 and got[:-1] == want[:-1]:
+        return True
+    return False
+
+
 def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
                 recognize_slow=None):
     """裁图复认：`needle`（实体原文）是否完整落在这个框里。
 
     收紧成"去空白后包含"：OCR 复认常丢空格（实测 `Tax ID` → `TaxID`），
-    空格不算漏字，数字/字母/汉字才算。
+    空格不算漏字，数字/字母/汉字才算。裁图贴图片边缘时容忍边界 1 字之差
+    （见 `_edge_clipped_match`）。
 
     `recognize` 是**快通道**（只跑识别头，跳过 det）；`recognize_slow` 是完整
     det+rec 的慢通道。快通道读出来不含 needle 时**必须再问一次慢通道**，否则会
     假阴性退到整行框：实测同一行裁图，快通道 11ms 但会把 11 位号码读成 10 位
     （11 位手机号少读一位），慢通道 85ms 读得对。宁可多花 85ms，
-    也不要让"其实框得准"的实体被判成 `failed`（那会退整行、甚至整图遮盖）。
+    也不要让"其实框得准"的实体被判成 `failed`（那会退整行、甚至块级兜底遮盖）。
     """
     def _norm(s):
         return "".join(ch for ch in str(s or "") if not ch.isspace())
@@ -190,25 +225,30 @@ def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
     if not want:
         return False
     if crop_cache is not None and payload in crop_cache:
-        return want in crop_cache[payload]
-    got = _run(recognize)
-    if want not in got and recognize_slow is not None:
-        got = _run(recognize_slow)
-    if crop_cache is not None:
-        crop_cache[payload] = got
-    return want in got
+        got = crop_cache[payload]
+    else:
+        got = _run(recognize)
+        if want not in got and recognize_slow is not None:
+            got = _run(recognize_slow)
+        if crop_cache is not None:
+            crop_cache[payload] = got
+    if want in got:
+        return True
+    return _edge_clipped_match(want, got, rect, img.size)
 
 
 def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
            pad_em=DEFAULT_PAD_EM, deadline=None, recognize_slow=None):
     """`blocks` + 脱敏器 → `(rects, stats)`。
 
-    - `rects`: 去重/合并后的 `EntityRect` 列表（可直接拿去涂色）；
+    - `rects`: 去重/合并后的 `EntityRect` 列表（可直接拿去涂色）；`fallback`
+      为 `"failed"` 的是**按块外扩的兜底遮盖框**（`FAILED_COVER_PAD_EM`）；
     - `stats`: `{"entities", "verified", "line_fallback", "failed", "low_conf"}`
       供事件上报（`vision_masked` / `vision_verified` / `vision_lines_masked`）。
 
-    自校验失败时的退路：**实体框 → 整行框 → 记 failed**。退到整行框仍然要复认一次，
-    因为"整行框都框不住"说明块本身有问题（例如 det 框只盖住了半个词），此时上层必须阻断。
+    自校验失败时的退路：**实体框 → 整行框 → 记 failed 并返回块级外扩兜底框**。
+    退到整行框仍然要复认一次。复认全失败时不再让上层整图涂灰：只把这一块按
+    `_failed_cover_rect` 外扩涂掉（2026-12-22 真机：一个边缘残字块失败 → 整图纯灰）。
     """
     rects = []
     stats = {"entities": 0, "verified": 0, "line_fallback": 0, "failed": 0, "low_conf": 0}
@@ -223,8 +263,10 @@ def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
         try:
             spans = spans_from_mask(text, mask_fn)
         except MaskFailed:
-            # 判定失败：整块记失败，由上层阻断（绝不"当没命中"放行）
+            # 判定失败：整块按失败块兜底遮盖（不猜、绝不"当没命中"放行）
             stats["failed"] += 1
+            rects.append(EntityRect(_failed_cover_rect(block.quad, img.size),
+                                    (0, len(text)), "", False, "failed"))
             continue
         if not spans:
             continue
@@ -256,7 +298,8 @@ def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
                 rects.append(EntityRect(padded_line, (start, end), label, False, "line"))
                 continue
             stats["failed"] += 1
-            rects.append(EntityRect(tuple(line_rect), (start, end), label, False, "failed"))
+            rects.append(EntityRect(_failed_cover_rect(line_rect, img.size),
+                                    (start, end), label, False, "failed"))
 
     return _merge(rects), stats
 

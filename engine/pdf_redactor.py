@@ -584,7 +584,7 @@ def mask_pdf_bytes(raw_bytes, sid, tr, deadline=None):
             image.save(buf, format="JPEG", quality=90)
             page_jpeg = buf.getvalue()
 
-            # allow_cover=True：整页里"确认有敏感内容但定位不全"时盖整页，
+            # allow_cover=True：整页里"确认有敏感内容但定位不全"时只盖失败块（外扩），
             # 而不是把整份文档打回去（见 visual_redactor 模块注释）。
             res = _vr.process_image_multimodal(page_jpeg, sid, tr, deadline=deadline,
                                                max_tokens=PAGE_OCR_MAX_TOKENS,

@@ -141,13 +141,12 @@ class LogicTests(unittest.TestCase):
         self.assertTrue(res["bytes"].startswith(b"\xff\xd8"), "JPEG 被写成了别的格式")
 
     def test_geometry_failure_covers_instead_of_faking(self):
-        """定位失败 → **整图遮盖**（默认），绝不假称已打码。
+        """定位失败 → **失败块外扩遮盖**（默认），绝不假称已打码。
 
-        2026-11-03 改：旧契约是「图片一律 503 阻断」，实测代价太大——深色背景截图
-        （终端/IDE 深色主题）的 OCR 复认不稳定，6 分钟内 14 次阻断，用户客户端
-        只报「请求失败」，不知道是本地网关拦的。
-
-        遮盖并不降低安全：整图涂灰 = 像素零保留，比“精确遮几个框”更彻底。
+        2026-11-03 定案：定位失败时遮盖而不是阻断——深色背景截图的 OCR 复认不稳定，
+        6 分钟内 14 次阻断，用户客户端只报「请求失败」。
+        2026-12-22 修正：只涂失败块（含外扩），不再整图涂灰——一张 2000×1099 指标树
+        截图仅因左边缘一个残字块失败，整图变纯灰，模型只看到白板。
         本测试守住的是**不能假称成功**（`mode` 必须是 REDACTED，不是 CLEAN）。
         """
         _patch_blocks(self, [E.Block(quad=(10.0, 10.0, 300.0, 60.0),
@@ -155,8 +154,23 @@ class LogicTests(unittest.TestCase):
         _patch_recognize(self, lambda payload, deadline=None: "")   # 复认永远失败
         res = vr.process_image_multimodal(_png(), SID, tr)
         self.assertEqual(res["mode"], vr.MODE_REDACTED, "定位失败不能假称干净")
-        self.assertTrue(res["stats"].get("covered"), "必须标为整图遮盖")
-        self.assertEqual(_pixel(res["bytes"], (200, 50)), vr._FILL, "整图必须是遮盖色")
+        self.assertTrue(res["stats"].get("covered"), "必须标为兜底遮盖")
+        self.assertEqual(res["stats"].get("cover_scope"), "blocks")
+        self.assertEqual(_pixel(res["bytes"], (200, 50)), vr._FILL, "失败块必须是遮盖色")
+
+    def test_geometry_failure_only_covers_failed_block(self):
+        """定位失败只遮失败块，块外像素保持原样（2026-12-22 真机事故回归）。"""
+        _patch_blocks(self, [E.Block(quad=(10.0, 10.0, 300.0, 60.0),
+                                     text="手机：" + FAKE_PHONE, score=0.9)])
+        _patch_recognize(self, lambda payload, deadline=None: "")
+        res = vr.process_image_multimodal(_png((400, 100)), SID, tr)
+        self.assertEqual(res["mode"], vr.MODE_REDACTED)
+        self.assertTrue(res["stats"].get("covered"))
+        self.assertEqual(res["stats"].get("cover_scope"), "blocks")
+        # 失败块（含 0.5 行高外扩）必须涂灰
+        self.assertEqual(_pixel(res["bytes"], (150, 35)), vr._FILL)
+        # 远离失败块的区域保持原图，不被整图涂灰
+        self.assertEqual(_pixel(res["bytes"], (380, 90)), (255, 255, 255), "失败块外被误涂")
 
     def test_geometry_failure_can_still_block_when_cover_disabled(self):
         """`allow_cover=False` 仍保留旧行为（阻断）——给需要严格语义的调用方。"""

@@ -271,6 +271,81 @@ class SlowChannelTests(unittest.TestCase):
         self.assertEqual(rects[0].fallback, "failed")
 
 
+class FailedCoverTests(unittest.TestCase):
+    """定位失败返回「按块外扩」的兜底框，而不是空框让上层整图涂灰（2026-12-22）。"""
+
+    def _img(self, size=(900, 400)):
+        return Image.new("RGB", size, (255, 255, 255))
+
+    def _block(self):
+        return E.Block(quad=(60.0, 40.0, 600.0, 70.0),
+                       text="手机：13800138000 姓名：张测试", score=0.9)
+
+    def test_verify_failure_returns_padded_block_rect(self):
+        img = self._img()
+        block = self._block()
+        rects, stats = L.locate([block], _fake_mask, img=img,
+                                recognize=lambda payload, deadline=None: "")
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(rects[0].fallback, "failed")
+        self.assertEqual(rects[0].quad, L._failed_cover_rect(block.quad, img.size))
+        # 0.5 倍行高（行高 30px → 15px）外扩，且完整包住原块
+        x1, y1, x2, y2 = rects[0].quad
+        self.assertEqual((x1, y1, x2, y2), (45.0, 25.0, 615.0, 85.0))
+
+    def test_mask_failure_also_returns_padded_block_rect(self):
+        img = self._img()
+        block = self._block()
+
+        def broken(_text):
+            raise RuntimeError("rule engine down")
+
+        rects, stats = L.locate([block], broken, img=img,
+                                recognize=lambda payload, deadline=None: "手机：13800138000")
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(rects[0].fallback, "failed")
+        self.assertEqual(rects[0].quad, L._failed_cover_rect(block.quad, img.size))
+
+
+class EdgeClippedVerifyTests(unittest.TestCase):
+    """贴图片边缘的残字块：等长、仅边界 1 字之差可按复认通过；其余仍判失败。"""
+
+    def _img(self):
+        return Image.new("RGB", (400, 100), (255, 255, 255))
+
+    def test_left_edge_one_char_diff_passes(self):
+        rect = (0.0, 20.0, 76.0, 50.0)
+        self.assertTrue(L._edge_clipped_match("E峰山镇", "三峰山镇", rect, (400, 100)))
+        ok = L.verify_rect(self._img(), rect, "E峰山镇",
+                           lambda payload, deadline=None: "三峰山镇")
+        self.assertTrue(ok)
+
+    def test_right_edge_one_char_diff_passes(self):
+        rect = (324.0, 20.0, 400.0, 50.0)
+        self.assertTrue(L._edge_clipped_match("三峰山E", "三峰山镇", rect, (400, 100)))
+        ok = L.verify_rect(self._img(), rect, "三峰山E",
+                           lambda payload, deadline=None: "三峰山镇")
+        self.assertTrue(ok)
+
+    def test_non_edge_one_char_diff_still_fails(self):
+        rect = (10.0, 20.0, 86.0, 50.0)
+        self.assertFalse(L._edge_clipped_match("E峰山镇", "三峰山镇", rect, (400, 100)))
+
+    def test_length_mismatch_still_fails_at_edge(self):
+        """框太窄切掉实字（少一位数字/少一个字）不能被容错放行。"""
+        rect = (0.0, 20.0, 76.0, 50.0)
+        self.assertFalse(L._edge_clipped_match("三峰山镇", "三峰山", rect, (400, 100)))
+        self.assertFalse(L._edge_clipped_match("13800138000", "1380013800", rect, (400, 100)))
+
+    def test_middle_char_diff_still_fails_at_edge(self):
+        rect = (0.0, 20.0, 76.0, 50.0)
+        self.assertFalse(L._edge_clipped_match("三E山镇", "三峰山镇", rect, (400, 100)))
+
+    def test_single_char_needle_not_tolerated(self):
+        rect = (0.0, 20.0, 20.0, 50.0)
+        self.assertFalse(L._edge_clipped_match("E", "三", rect, (400, 100)))
+
+
 class MergeTests(unittest.TestCase):
     def test_adjacent_rects_merge(self):
         a = L.EntityRect((10, 10, 100, 30), (0, 5), "PHONE", True, "")
