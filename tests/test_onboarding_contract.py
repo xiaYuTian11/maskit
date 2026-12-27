@@ -313,6 +313,24 @@ class SubscriptionOnboardingContractsTests(unittest.TestCase):
         self.assertIn("help.page.subscription.title", help_src)
         self.assertIn("help.page.subscription.description", help_src)
 
+    def test_first_run_wizard_includes_software_language_step(self):
+        src = Path(__file__).resolve().parents[1] / 'frontend' / 'src'
+        read = lambda rel: (src / rel).read_text(encoding='utf-8')
+        wizard = read('components/onboarding/OnboardingWizard.tsx')
+        self.assertIn("onboarding.stepLang.title", wizard)
+        self.assertIn("onboarding.stepLang.description", wizard)
+        self.assertIn("onboarding.stepLang.zh", wizard)
+        self.assertIn("onboarding.stepLang.en", wizard)
+        self.assertIn("setLang(value)", wizard)
+        self.assertIn("aria-pressed={active}", wizard)
+
+        i18n = read('lib/i18n.tsx')
+        zh_block, en_block = i18n.split("const en:", 1)
+        for key in ('onboarding.stepLang.title', 'onboarding.stepLang.description',
+                    'onboarding.stepLang.label', 'onboarding.stepLang.zh', 'onboarding.stepLang.en'):
+            self.assertEqual(zh_block.count("'%s':" % key), 1, "zh 缺少 %s" % key)
+            self.assertEqual(en_block.count("'%s':" % key), 1, "en 缺少 %s" % key)
+
 
 if __name__ == '__main__':
     unittest.main()

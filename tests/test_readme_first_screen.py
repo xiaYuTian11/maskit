@@ -1,5 +1,7 @@
 """G731~G734：README 首屏必须能看到「下载入口」，且中英两份不得漂移。
 
+默认 README.md 为英文（GitHub 仓库首屏），中文版独立为 README_ZH.md；两份顶部互相提供语言切换链接。
+
 真机背景（2026-11-20）：中文第 145 行 / 英文第 145 行才是「下载与安装」。访客打开仓库页要先
 滑过架构图、4 段亮点、5 段接入代码（45 行）、6 张截图，滑 4 屏才看到 `.exe / .dmg`。
 
@@ -19,8 +21,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-README_ZH = ROOT / "README.md"
-README_EN = ROOT / "README_EN.md"
+README_ZH = ROOT / "README_ZH.md"
+README_EN = ROOT / "README.md"
 
 # 五种接入方式与六张截图：重排只搬位置，任何一项消失都是信息丢失。
 INTEGRATION_MARKERS = (
@@ -92,6 +94,17 @@ class G732ZhEnParityTests(unittest.TestCase):
         zh = [slot for slot, _ in _headings(_read(README_ZH))]
         en = [slot for slot, _ in _headings(_read(README_EN))]
         self.assertEqual(zh, en, "中英两份的章节顺序已经漂移（DOC_7102）")
+
+    def test_g732_language_switcher_links(self):
+        en = _read(README_EN)
+        zh = _read(README_ZH)
+        self.assertIn('href="README_ZH.md"', en, "英文 README 缺少切换到中文的链接（DOC_7102）")
+        self.assertIn('href="README.md"', zh, "中文 README 缺少切换到英文的链接（DOC_7102）")
+
+    def test_g732_legacy_readme_en_redirects_to_default(self):
+        legacy = ROOT / "README_EN.md"
+        self.assertTrue(legacy.exists(), "旧链接 README_EN.md 需要保留跳转页（DOC_7102）")
+        self.assertIn("README.md", _read(legacy), "README_EN.md 应指向默认英文 README（DOC_7102）")
 
 
 class G733NothingLostTests(unittest.TestCase):

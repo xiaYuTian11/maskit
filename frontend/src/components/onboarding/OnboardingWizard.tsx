@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, ChevronLeft, ChevronRight, KeyRound, ShieldCheck, Sparkles, TestTube2 } from 'lucide-react'
+import { ArrowRight, Check, ChevronLeft, ChevronRight, KeyRound, Languages, ShieldCheck, Sparkles, TestTube2 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,9 +25,9 @@ type OnboardingWizardProps = {
   backendCompleted?: boolean
 }
 
-/** 首次使用的四步引导：覆盖 API Key 反向代理与官方订阅一键接入两种最短可用路径，不自动修改任何配置。 */
+/** 首次使用的五步引导：先选择界面语言，再覆盖 API Key 反向代理与官方订阅一键接入两种最短可用路径，不自动修改任何配置。 */
 export function OnboardingWizard({ open, onOpenChange, firstRun, backendCompleted }: OnboardingWizardProps) {
-  const { t } = useI18n()
+  const { lang, setLang, t } = useI18n()
   const navigate = useNavigate()
   const [internalOpen, setInternalOpen] = useState(false)
   // 引导只自动弹一次：面板状态是异步拿到的，拿到后要能弹，但重渲染不得反复弹。
@@ -78,6 +78,14 @@ export function OnboardingWizard({ open, onOpenChange, firstRun, backendComplete
   }
 
   const steps = [
+    {
+      icon: Languages,
+      title: t('onboarding.stepLang.title'),
+      description: t('onboarding.stepLang.description'),
+      action: '',
+      path: '',
+      languagePicker: true,
+    },
     {
       icon: ShieldCheck,
       title: t('onboarding.step1.title'),
@@ -146,9 +154,31 @@ export function OnboardingWizard({ open, onOpenChange, firstRun, backendComplete
           <div className="rounded-xl border bg-muted/20 p-5">
             <h3 className="text-base font-semibold">{current.title}</h3>
             <p className="mt-2 text-sm leading-6 text-muted-foreground">{current.description}</p>
-            <Button variant="outline" size="sm" className="mt-4 gap-1.5" onClick={() => goTo(current.path)}>
-              {current.action}<ArrowRight className="h-3.5 w-3.5" />
-            </Button>
+            {'languagePicker' in current && current.languagePicker ? (
+              <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label={t('onboarding.stepLang.label')}>
+                {(['zh', 'en'] as const).map((value) => {
+                  const active = lang === value
+                  return (
+                    <Button
+                      key={value}
+                      type="button"
+                      size="sm"
+                      variant={active ? 'default' : 'outline'}
+                      aria-pressed={active}
+                      onClick={() => setLang(value)}
+                      className="gap-1.5"
+                    >
+                      {active ? <Check className="h-3.5 w-3.5" /> : <Languages className="h-3.5 w-3.5" />}
+                      {value === 'zh' ? t('onboarding.stepLang.zh') : t('onboarding.stepLang.en')}
+                    </Button>
+                  )
+                })}
+              </div>
+            ) : (
+              <Button variant="outline" size="sm" className="mt-4 gap-1.5" onClick={() => goTo(current.path)}>
+                {current.action}<ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
         </div>
 

@@ -4,6 +4,20 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [Unreleased]
+
+### 更新摘要 / Summary
+
+- README 默认改为英文并支持一键切换中文，仓库简介同步改为英文；首次启动引导新增界面语言选择步骤。
+- README now defaults to English with a one-click Chinese switch, the repository description is in English, and the first-run guide adds an interface language step.
+
+### 优化 / Improved
+
+- README 英文版改为默认 `README.md`，中文版独立为 `README_ZH.md`，两份顶部互相提供语言切换链接，旧 `README_EN.md` 保留跳转。
+- The English README is now the default `README.md` and the Chinese version lives in `README_ZH.md`, with language links at the top of both and a redirect kept at the legacy `README_EN.md`.
+- 首次启动引导新增「选择界面语言」步骤，可直接切换中文 / English，其余引导步骤与界面实时跟随语言变化。
+- The first-run onboarding wizard now includes an interface language step for switching between Chinese and English, with the rest of the guide updating immediately.
+
 ## [0.25.0-beta.1] - 2026-12-22
 
 ### 更新摘要 / Summary
