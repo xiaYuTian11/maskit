@@ -139,9 +139,16 @@ class EngineSpecCoverageTests(unittest.TestCase):
         shipped = {"_internal/" + name for name in re.findall(r"ENGINE_DIR / '([^']+)'", src)}
         if "_skill_bundle(ROOT_DIR)" in src:
             shipped.add("_internal/skill_bundle/")
-        if "_model_resources(ENGINE_DIR)" in src:
-            shipped.add("_internal/models/ner_mini_zh/")
+        # NER 模型（0.25 起）不再随桌面包分发，改为按需下载到数据目录
+        self.assertNotIn("_model_resources(ENGINE_DIR)", src)
         return shipped
+
+    def test_release_does_not_require_ner_model_in_desktop_bundle(self):
+        """轻量包约定：release.yml 的桌面产物断言不得再要求 NER 模型在包里。"""
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        required = set(re.findall(r"resources/engine/(\S+)", workflow))
+        self.assertNotIn("_internal/models/ner_mini_zh/model_quantized.onnx", required,
+                         "桌面安装包已改为按需下载模型，不能再断言包内必须有模型")
 
     def test_every_release_asserted_file_is_produced_by_the_spec(self):
         """`release.yml` 断言“包里必须有”的文件，spec 必须真的产出它。

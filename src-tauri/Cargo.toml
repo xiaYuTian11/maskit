@@ -1,18 +1,25 @@
 [package]
 name = "maskit"
-version = "0.25.0-beta.2"
+version = "0.25.0-beta.3"
 description = "数据面具 Maskit — 本地 LLM 敏感信息脱敏代理（Tauri 壳 + Python 引擎 sidecar）"
 authors = ["TMW"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/xiaYuTian11/maskit"
 edition = "2021"
 rust-version = "1.77.2"
+# 直接让 cargo 产出 Maskit.exe，避免 tauri-cli 在 Windows 上做仅大小写不同的
+# rename（部分文件系统会返回 os error 5 并丢掉可执行文件）。
+default-run = "Maskit"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
 name = "maskit_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "Maskit"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }

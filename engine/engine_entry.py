@@ -107,8 +107,8 @@ def _warn_if_ner_unavailable() -> None:
         panel._emit_log(
             "[engine] ⚠️ 语义识别（NER）已开启，但模型文件缺失 —— 实体识别不会生效。"
             f"当前后端：{backend}，期望路径：{st.get('model_dir')}（需要 {files}）。"
-            "内置后端可把模型拷进 engine/models/ner_mini_zh/，或在设置页点击「下载/更新模型」；"
-            "也可在设置页关闭语义识别。")
+            "内置后端请在设置页点击「下载/更新模型」（约 77MB，按需下载），"
+            f"或手动把模型三件套放到 {st.get('model_dir')}；也可在设置页关闭语义识别。")
     except Exception:  # noqa: BLE001
         pass          # 预检失败绝不阻断启动
 

@@ -108,18 +108,6 @@ elif sys.platform == "darwin":
 else:
     bundle_icon = None
 
-def _model_resources(engine_dir):
-    model_dir = engine_dir / 'models' / 'ner_mini_zh'
-    required = ('model_quantized.onnx', 'tokenizer.json', 'config.json')
-    if not any((model_dir / name).exists() for name in required):
-        return []
-    missing = [name for name in required
-               if not (model_dir / name).is_file() or (model_dir / name).stat().st_size == 0]
-    if missing:
-        raise SystemExit('Incomplete NER model bundle: ' + ', '.join(missing))
-    return [(str(model_dir), 'models/ner_mini_zh')]
-
-
 def _skill_bundle(root_dir):
     """占位符 Skill 包（agent-bundle/maskit-placeholders）随引擎分发。
 
@@ -127,7 +115,7 @@ def _skill_bundle(root_dir):
     装到 Program Files 的用户拿不到仓库文件，而这份契约是「模型看到占位符怎么用」的
     唯一来源（缺了它，模型会自己发明规则）。
 
-    与 `_model_resources` 的「可选模型」不同：本目录已入库，缺它就是打包事故，
+    与随包分发的模型资源不同：本目录已入库，缺它就是打包事故，
     必须让构建当场失败而不是出一个「面板下载按钮 500」的包。
     """
     bundle = root_dir / 'agent-bundle' / 'maskit-placeholders'
@@ -174,11 +162,11 @@ datas = (
        # 可选 OCR 组件的下载/校验/自检（ocr_engine 懒加载它注入 sys.path）
        , (str(ENGINE_DIR / 'ocr_runtime.py'), '.')
        , (str(ENGINE_DIR / 'config.example.json'), '.')]
-    # 本地 NER 模型（可选）：只在构建机确实有模型时才随包分发。
-    # 该目录被 .gitignore 排除（98MB 二进制不入库），CI/干净克隆上根本不存在——
-    # 无条件写进 datas 会让 PyInstaller 直接 SystemExit，把整个发版构建搞挂。
-    # 缺模型时引擎照常工作，只是语义实体识别不可用（UI 与 /api/health 会明确报出）。
-    + _model_resources(ENGINE_DIR)
+    # 本地 NER 模型（98MB）**不再随包分发**（0.25 起）：桌面安装包改为按需下载，
+    # 用户首次开启语义识别时下载到 %APPDATA%/Maskit/ner-models/ner_mini_zh。
+    # 老版本升级残留的内置模型由 ner_engine 启动时一次性迁移，不丢能力。
+    # OCR 重依赖（cv2 / rapidocr_onnxruntime，约 200MB）由已有 OCR 组件下载器
+    # （ocr_runtime，%APPDATA%/Maskit/ocr-runtime）提供，主包不再携带（见 excludes）。
     # 打包前端静态构建产物（若存在），支持在浏览器直接访问引擎端口展现 WebUI/登录页
     + ([(str(ROOT_DIR / 'frontend' / 'dist'), 'web_dist')] if (ROOT_DIR / 'frontend' / 'dist').exists() else [])
     # 占位符 Skill 包：面板 /api/skill/bundle 的数据源（见 _skill_bundle）
@@ -195,6 +183,11 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=['tkinter', 'pytest', 'webview', 'pystray',
+              # OCR 按需组件依赖（约 200MB）：桌面端由 ocr_runtime 下载器装进数据目录，
+              # 主包只保留 onnxruntime / numpy / tokenizers（NER 推理需要）。
+              # 不排除的话 PyInstaller 会顺着 ocr_engine 的懒 import 把 cv2 与
+              # rapidocr 整包拖进来（实测 cv2 一项就 137MB，安装包白胖一倍）。
+              'cv2', 'rapidocr_onnxruntime',
               'matplotlib', 'PyQt6', 'PyQt6.QtCore', 'PyQt6.QtGui', 'PyQt6.QtWidgets',
               # PyInstaller 的 excludes 是**大小写敏感**的模块名。
               # 原来只写了小写 'ipython'，而实际包名是 IPython —— 排除项形同虚设。

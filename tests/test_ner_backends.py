@@ -1,7 +1,13 @@
 """NER 后端注册与切换的最小门禁：不依赖模型文件/推理依赖。"""
+import hashlib
+import os
+import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -120,6 +126,206 @@ class NerBackendTests(unittest.TestCase):
             self.assertIsNone(tr._normalize_ner_entity(good_card, "CARD"))
         finally:
             tr.BUILTIN_RULES = old_rules
+
+
+class NerInstallTests(unittest.TestCase):
+    """按需下载：校验（大小 + SHA256）、坏包不毁旧模型、旧内置模型迁移、异步进度。"""
+
+    FILES = ("model_quantized.onnx", "tokenizer.json", "config.json")
+
+    def tearDown(self):
+        with ner_engine._INSTALL_STATE_LOCK:
+            ner_engine._INSTALL_STATE.update({
+                "active": False, "backend": "", "phase": "", "bytes": 0, "total": 0,
+                "started_at": 0.0, "finished_at": 0.0, "ok": None, "error": "",
+            })
+
+    def _make_zip(self, directory, content=b"synthetic model"):
+        archive = Path(directory) / "ner.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for name in self.FILES:
+                z.writestr(name, content if name.endswith(".onnx") else "{}")
+        data = archive.read_bytes()
+        return archive, len(data), hashlib.sha256(data).hexdigest()
+
+    def _builtin_source(self, archive, size, sha256):
+        return {
+            "type": "zip", "url": "https://example.invalid/ner_mini_zh.zip",
+            "size": size, "sha256": sha256,
+            "note": "synthetic",
+        }
+
+    def test_zip_install_verifies_size_and_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_root = root / "ner-models"
+            archive, size, sha = self._make_zip(root)
+            src = self._builtin_source(archive, size, sha)
+            info = dict(ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN], source=src)
+            seen_progress = []
+
+            def fake_download(url, dest, timeout=180, progress=None):
+                shutil.copyfile(archive, dest)
+                if progress:
+                    progress(size, size)
+                seen_progress.append((url, size))
+
+            with mock.patch.object(ner_engine, "_INSTALL_ROOT", install_root), \
+                 mock.patch.object(ner_engine, "_REQUESTED_BACKEND", "astrlink"), \
+                 mock.patch.dict(ner_engine.NER_BACKENDS, {ner_engine.BACKEND_BUILTIN: info}), \
+                 mock.patch.object(ner_engine, "_download_file", side_effect=fake_download):
+                result = ner_engine.install_backend(ner_engine.BACKEND_BUILTIN)
+                self.assertTrue(result["ok"])
+                target = install_root / "ner_mini_zh"
+                for name in self.FILES:
+                    self.assertTrue((target / name).is_file(), name)
+                self.assertEqual((target / "model_quantized.onnx").read_bytes(), b"synthetic model")
+                st = ner_engine.install_status()
+                self.assertFalse(st["active"])
+                self.assertTrue(st["ok"])
+                self.assertEqual(st["backend"], "builtin")
+
+    def test_bad_digest_or_size_keeps_previous_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_root = root / "ner-models"
+            archive, size, sha = self._make_zip(root, content=b"good model")
+            good = self._builtin_source(archive, size, sha)
+            info = dict(ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN], source=good)
+
+            def fake_download(url, dest, timeout=180, progress=None):
+                shutil.copyfile(url, dest) if str(url).startswith("file://") else shutil.copyfile(archive, dest)
+                if progress:
+                    progress(dest.stat().st_size, dest.stat().st_size)
+
+            with mock.patch.object(ner_engine, "_INSTALL_ROOT", install_root), \
+                 mock.patch.object(ner_engine, "_REQUESTED_BACKEND", "astrlink"), \
+                 mock.patch.dict(ner_engine.NER_BACKENDS, {ner_engine.BACKEND_BUILTIN: info}), \
+                 mock.patch.object(ner_engine, "_download_file", side_effect=fake_download):
+                ner_engine.install_backend(ner_engine.BACKEND_BUILTIN)
+                target = install_root / "ner_mini_zh"
+                self.assertEqual((target / "model_quantized.onnx").read_bytes(), b"good model")
+
+                # 1) SHA256 不符
+                bad_sha = self._builtin_source(archive, size, "0" * 64)
+                ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN]["source"] = bad_sha
+                with self.assertRaisesRegex(ValueError, "SHA256"):
+                    ner_engine.install_backend(ner_engine.BACKEND_BUILTIN)
+                self.assertEqual((target / "model_quantized.onnx").read_bytes(), b"good model")
+                st = ner_engine.install_status()
+                self.assertFalse(st["active"])
+                self.assertFalse(st["ok"])
+                self.assertIn("SHA256", st["error"])
+
+                # 2) 大小不符
+                bad_size = self._builtin_source(archive, size + 1, sha)
+                ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN]["source"] = bad_size
+                with self.assertRaisesRegex(ValueError, "大小不符"):
+                    ner_engine.install_backend(ner_engine.BACKEND_BUILTIN)
+                self.assertEqual((target / "model_quantized.onnx").read_bytes(), b"good model")
+                # 失败后目录里不残留 .download-* 临时目录
+                leftovers = [p.name for p in install_root.iterdir() if p.name.startswith(".download-")]
+                self.assertEqual(leftovers, [])
+
+    def test_migrate_legacy_bundled_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "legacy"
+            install_root = root / "ner-models"
+            ldir = legacy / "ner_mini_zh"
+            ldir.mkdir(parents=True)
+            for name in self.FILES:
+                (ldir / name).write_text("legacy-" + name, encoding="utf-8")
+
+            # 1) 迁移成功：搬进数据目录并清掉旧目录
+            moved = ner_engine._migrate_legacy_bundled_models(legacy, install_root)
+            self.assertEqual(moved, ["builtin"])
+            target = install_root / "ner_mini_zh"
+            for name in self.FILES:
+                self.assertEqual((target / name).read_text(encoding="utf-8"), "legacy-" + name)
+            self.assertFalse(ldir.exists())
+
+            # 2) 旧模型不完整：不动、返回空、保留旧目录
+            partial = root / "legacy2" / "ner_mini_zh"
+            partial.mkdir(parents=True)
+            (partial / "model_quantized.onnx").write_text("only-one", encoding="utf-8")
+            self.assertEqual(ner_engine._migrate_legacy_bundled_models(root / "legacy2", install_root), [])
+            self.assertTrue((partial / "model_quantized.onnx").exists())
+
+            # 3) 目标已完整：不覆盖新模型，只清理旧目录
+            legacy3 = root / "legacy3"
+            l3 = legacy3 / "ner_mini_zh"
+            l3.mkdir(parents=True)
+            for name in self.FILES:
+                (l3 / name).write_text("old-" + name, encoding="utf-8")
+            moved3 = ner_engine._migrate_legacy_bundled_models(legacy3, install_root)
+            self.assertEqual(moved3, [])
+            for name in self.FILES:
+                self.assertEqual((target / name).read_text(encoding="utf-8"), "legacy-" + name)
+            self.assertFalse(l3.exists())
+
+    def test_async_install_progress_and_mutual_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_root = root / "ner-models"
+            archive, size, sha = self._make_zip(root)
+            src = self._builtin_source(archive, size, sha)
+            info = dict(ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN], source=src)
+            gate = threading.Event()
+            entered = threading.Event()
+
+            def fake_download(url, dest, timeout=180, progress=None):
+                shutil.copyfile(archive, dest)
+                if progress:
+                    progress(size, size)
+                entered.set()
+                gate.wait(5)
+
+            with mock.patch.object(ner_engine, "_INSTALL_ROOT", install_root), \
+                 mock.patch.object(ner_engine, "_REQUESTED_BACKEND", "astrlink"), \
+                 mock.patch.dict(ner_engine.NER_BACKENDS, {ner_engine.BACKEND_BUILTIN: info}), \
+                 mock.patch.object(ner_engine, "_download_file", side_effect=fake_download):
+                try:
+                    started, state = ner_engine.start_install_backend(ner_engine.BACKEND_BUILTIN)
+                    self.assertTrue(started)
+                    self.assertTrue(state["active"])
+                    self.assertEqual(state["backend"], "builtin")
+                    self.assertTrue(entered.wait(5))
+                    # 已有任务在跑时再次启动：不抛错，返回 started=False 与当前状态
+                    started2, state2 = ner_engine.start_install_backend(ner_engine.BACKEND_BUILTIN)
+                    self.assertFalse(started2)
+                    self.assertTrue(state2["active"])
+                    snapshot = ner_engine.install_status()
+                    self.assertEqual(snapshot["phase"], "download")
+                    self.assertEqual(snapshot["bytes"], size)
+                    self.assertEqual(snapshot["total"], size)
+                finally:
+                    gate.set()
+                deadline = time.time() + 5
+                while time.time() < deadline and ner_engine.install_status()["active"]:
+                    time.sleep(0.02)
+                st = ner_engine.install_status()
+                self.assertFalse(st["active"])
+                self.assertTrue(st["ok"], st.get("error"))
+                self.assertEqual(st["phase"], "done")
+                self.assertTrue((install_root / "ner_mini_zh" / "model_quantized.onnx").is_file())
+
+    def test_download_candidates_override_and_mirrors(self):
+        builtin_url = ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN]["source"]["url"]
+        with mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": "", "MASKIT_NER_GH_MIRROR": ""}):
+            self.assertEqual(ner_engine._download_candidates(builtin_url), [builtin_url])
+        override = "https://example.invalid/custom-model.zip"
+        mirror = "https://mirror.invalid"
+        with mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": override,
+                                          "MASKIT_NER_GH_MIRROR": mirror}):
+            urls = ner_engine._download_candidates(builtin_url)
+            self.assertEqual(urls[0], override)
+            self.assertEqual(urls[1], builtin_url)
+            self.assertEqual(urls[2], mirror + "/" + builtin_url)
+        hf = "https://huggingface.co/example/repo/resolve/main/model.onnx"
+        with mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": "", "MASKIT_NER_GH_MIRROR": ""}):
+            self.assertEqual(ner_engine._download_candidates(hf),
+                             [hf, hf.replace("https://huggingface.co", "https://hf-mirror.com", 1)])
 
 
 if __name__ == "__main__":

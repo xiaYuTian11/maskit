@@ -13,32 +13,38 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class ModelBundleTests(unittest.TestCase):
-    def model_resources(self, directory):
-        spec = ast.parse((ROOT / "engine/maskit-engine.spec").read_text())
-        fn = next(n for n in spec.body if isinstance(n, ast.FunctionDef) and n.name == "_model_resources")
-        namespace = {}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), "model-resources", "exec"), namespace)
-        return namespace["_model_resources"](directory)
+class SlimBundleTests(unittest.TestCase):
+    """0.25 起桌面安装包瘦身：NER 模型与 OCR 重依赖（cv2/rapidocr）都不随包分发。"""
 
-    def test_absent_model_is_explicitly_lightweight(self):
-        with tempfile.TemporaryDirectory() as temp:
-            self.assertEqual(self.model_resources(Path(temp)), [])
+    @staticmethod
+    def _spec_source():
+        return (ROOT / "engine/maskit-engine.spec").read_text(encoding="utf-8")
 
-    def test_partial_or_empty_model_is_rejected(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            model = root / "models/ner_mini_zh"
-            model.mkdir(parents=True)
-            (model / "model_quantized.onnx").write_bytes(b"synthetic model")
-            with self.assertRaises(SystemExit):
-                self.model_resources(root)
-            (model / "tokenizer.json").write_text("{}")
-            (model / "config.json").touch()
-            with self.assertRaises(SystemExit):
-                self.model_resources(root)
-            (model / "config.json").write_text("{}")
-            self.assertEqual(self.model_resources(root), [(str(model), "models/ner_mini_zh")])
+    def test_spec_does_not_bundle_ner_model_or_ocr_deps(self):
+        src = self._spec_source()
+        tree = ast.parse(src)
+        self.assertNotIn("_model_resources", src,
+                         "spec 不应再把 NER 模型打进主包（改为按需下载到数据目录）")
+        string_constants = [n.value for n in ast.walk(tree)
+                            if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        self.assertNotIn("models/ner_mini_zh", string_constants,
+                         "spec 不应包含 NER 模型资源条目")
+        keyword_lists = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg in ("excludes", "datas", "hiddenimports"):
+                try:
+                    vals = ast.literal_eval(node.value)
+                except Exception:
+                    continue
+                if isinstance(vals, (list, tuple)):
+                    keyword_lists.setdefault(node.arg, set()).update(
+                        str(v) for v in vals)
+        excludes = keyword_lists.get("excludes", set())
+        self.assertIn("cv2", excludes, "spec excludes 必须排除 cv2（OCR 按需组件依赖）")
+        self.assertIn("rapidocr_onnxruntime", excludes,
+                      "spec excludes 必须排除 rapidocr_onnxruntime")
+        self.assertTrue(all("ner_mini_zh" not in d for d in keyword_lists.get("datas", set())),
+                        "datas 不应再携带 NER 模型")
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux build wrapper requires bash")
@@ -50,8 +56,7 @@ class LinuxBuildSafetyTests(unittest.TestCase):
                        "resources/engine/_internal/inspection.py",
                        "resources/engine/_internal/protocol_contracts.py",
                        "resources/engine/_internal/onboarding.py",
-                       "resources/engine/_internal/skill_bundle/SKILL.md",
-                       "resources/engine/_internal/models/ner_mini_zh/model_quantized.onnx")
+                       "resources/engine/_internal/skill_bundle/SKILL.md")
 
     def run_build(self, package_listing):
         """Run build.sh --release-only against a fake toolchain; return (result, root)."""
@@ -84,10 +89,10 @@ if name == "python":
         (out / "MaskitEngine").write_text("synthetic executable")
         (out / "MaskitEngine").chmod(0o755)
     elif args[:1] == ["tests/smoke_transport.py"]:
-        assert "--engine" in args and "--ner" in args
+        assert "--engine" in args and "--ner" not in args
         assert pathlib.Path(args[args.index("--engine") + 1]).is_file()
     elif args[:1] == ["tests/smoke_packaged_panel.py"]:
-        assert "--engine" in args and "--expect-ner" in args
+        assert "--engine" in args and "--expect-ner" not in args
         assert pathlib.Path(args[args.index("--engine") + 1]).is_file()
     elif args[:1] == ["scripts/verify-all.py"]:
         assert (root / "frontend/node_modules").is_dir(), "dependencies must precede gates"
@@ -149,13 +154,26 @@ elif name == "node":
         self.assertEqual(list((root / "tmpdir").iterdir()), [], "staging must not touch TMPDIR")
         self.assertTrue(any(name == "dpkg-deb" and args[:1] == ["-c"] for name, args in calls),
                         "package contents were never inspected")
+        # 源码态的模型目录不得被构建清理/移动
+        for name in ("model_quantized.onnx", "tokenizer.json", "config.json"):
+            self.assertTrue((root / "engine/models/ner_mini_zh" / name).is_file())
 
     def test_package_without_engine_aborts_release(self):
-        """包里没有引擎/模型时必须中止：这类产物体积正常、装完才在启动时报「引擎缺失」。"""
+        """包里没有引擎时必须中止：这类产物体积正常、装完才在启动时报「引擎缺失」。"""
         for listing in ("", self.deb_listing(*self.PACKAGE_ENTRIES[:2])):
             result, _ = self.run_build(listing)
             self.assertNotEqual(result.returncode, 0, "empty/incomplete package was released")
             self.assertIn("缺少", result.stdout + result.stderr)
+
+    def test_package_with_bundled_model_or_cv2_aborts_release(self):
+        """轻量包反向断言：混进 NER 模型或 cv2 时必须中止发版。"""
+        for extra in (
+            "resources/engine/_internal/models/ner_mini_zh/model_quantized.onnx",
+            "resources/engine/_internal/cv2/cv2.pyd",
+        ):
+            result, _ = self.run_build(self.deb_listing(*self.PACKAGE_ENTRIES, extra))
+            self.assertNotEqual(result.returncode, 0, "%s was released in slim bundle" % extra)
+            self.assertIn("不应包含", result.stdout + result.stderr)
 
 
 class NsisHookTests(unittest.TestCase):
@@ -165,6 +183,13 @@ class NsisHookTests(unittest.TestCase):
         pre = hooks.split("!macro NSIS_HOOK_PREINSTALL", 1)[1].split("!macroend", 1)[0]
         self.assertIn("MASKIT_KILL_BY_INSTALLROOT", pre)
         self.assertIn(r'RMDir /r "$INSTDIR\resources\engine\_internal\web_dist"', pre)
+        # 0.25 起 OCR 依赖（cv2/rapidocr）不再随包分发，升级时清掉旧版残留
+        self.assertIn(r'RMDir /r "$INSTDIR\resources\engine\_internal\cv2"', pre)
+        self.assertIn(r'RMDir /r "$INSTDIR\resources\engine\_internal\rapidocr_onnxruntime"', pre)
+        # NER 模型目录不能删：新引擎首次启动会把它迁移到 %APPDATA%\Maskit\ner-models
+        rmdir_lines = [ln.strip() for ln in pre.splitlines()
+                       if ln.strip().startswith("RMDir") and "ner_mini_zh" in ln]
+        self.assertEqual(rmdir_lines, [], "PREINSTALL 不应删除 NER 模型目录（需留给迁移逻辑）")
 
     def test_kill_by_installroot_skips_uninstaller_ancestors(self):
         """覆盖升级运行 `uninstall.exe _?=$INSTDIR` 时，不能把卸载器自身及安装向导一起杀掉。"""

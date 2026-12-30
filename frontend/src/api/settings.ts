@@ -48,10 +48,38 @@ export interface NerBackendInfo {
   recommended?: boolean
 }
 
+/** 按需下载 NER 模型的进度快照（GET /api/ner/backends 的 install 字段） */
+export interface NerInstallStatus {
+  active: boolean
+  backend: string
+  phase: string
+  bytes: number
+  total: number
+  started_at: number
+  finished_at: number
+  ok: boolean | null
+  error: string
+}
+
+export interface NerBackendsResponse {
+  ok: boolean
+  backends: NerBackendInfo[]
+  active: string
+  install?: NerInstallStatus
+  error?: string
+}
+
+/** 后端列表 + 当前下载进度（模型按需下载，页面据此轮询进度）。 */
+export function getNerBackends(): Promise<NerBackendsResponse> {
+  return shieldFetch<NerBackendsResponse>('/api/ner/backends')
+}
+
 export interface NerBackendInstallResponse {
   ok: boolean
-  backend: string
-  dir?: string
+  started?: boolean
+  backend?: string
+  status?: NerInstallStatus
+  install?: NerInstallStatus
   backends?: NerBackendInfo[]
   error?: string
 }

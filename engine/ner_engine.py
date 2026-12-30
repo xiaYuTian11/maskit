@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -66,8 +67,8 @@ NER_BACKENDS = {
         # 展示元数据：语义识别页按注册表渲染卡片，新增后端只加一条即可。
         # `*_en` 是可选的英文展示字段（引擎日志/错误文案仍用中文 `name`）：
         # 缺省时前端自动回退到中文字段，不会出现空行。
-        "desc": "中文人名、机构与具体地址识别，开箱即用。",
-        "desc_en": "Detects Chinese names, organisations, and street addresses. Works out of the box.",
+        "desc": "中文人名、机构与具体地址识别；首次使用前下载（约 77 MiB）。",
+        "desc_en": "Detects Chinese names, organisations, and street addresses. Download once on first use (~77 MiB).",
         "languages": "中文",
         "languages_en": "Chinese",
         "name_en": "Built-in Chinese NER (recommended)",
@@ -76,6 +77,10 @@ NER_BACKENDS = {
         "source": {
             "type": "zip",
             "url": "https://github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip",
+            # 安装包不再内置模型（0.25 起按需下载），校验必须覆盖大小与 SHA256：
+            # 下载下来的是会直接加载进 onnxruntime 的权重，被篡改/换包必须拒绝。
+            "size": 77076064,
+            "sha256": "f125beef98bc9a49bb92237d100818bad18579775e6242744a9a421440e8056d",
         },
     },
     BACKEND_ASTR: {
@@ -109,6 +114,70 @@ def _backend_dir(backend):
         if all((bundled / f).exists() for f in info["files"]):
             return bundled
     return installed
+
+
+def _migrate_legacy_bundled_models(legacy_root, install_root):
+    """把旧版安装包里自带的模型搬到用户数据目录（一次性）。
+
+    0.25 起桌面安装包不再携带 NER 模型（改按需下载到数据目录）。NSIS 覆盖升级
+    是 /UPDATE 模式、不先卸载旧版，旧模型仍留在 `_internal/models/<dir>`；
+    首次启动时搬进 `%APPDATA%/Maskit/ner-models/<dir>` 再删旧目录，老用户
+    无需重新下载、语义识别继续可用。任何一步失败都保留旧目录，由 `_backend_dir`
+    的兜底路径继续读取，不会把用户搞成「模型没了」。
+    """
+    moved = []
+    legacy_root = Path(legacy_root)
+    install_root = Path(install_root)
+    for backend, info in NER_BACKENDS.items():
+        legacy = legacy_root / info["dir"]
+        target = install_root / info["dir"]
+        if not all((legacy / f).is_file() for f in info["files"]):
+            continue
+        if all((target / f).is_file() for f in info["files"]):
+            # 目标目录已完整（用户之前下载过）：只清理旧版残留，回收安装目录空间。
+            try:
+                shutil.rmtree(legacy)
+            except Exception:
+                pass
+            continue
+        tmp = None
+        backup = None
+        try:
+            install_root.mkdir(parents=True, exist_ok=True)
+            tmp = Path(tempfile.mkdtemp(prefix=".migrate-%s-" % info["dir"], dir=str(install_root)))
+            for fname in info["files"]:
+                shutil.copy2(legacy / fname, tmp / fname)
+            if target.exists():
+                backup = target.with_name("%s.bak-%d" % (target.name, int(time.time())))
+                shutil.rmtree(backup, ignore_errors=True)
+                target.rename(backup)
+            try:
+                tmp.rename(target)
+            except Exception:
+                if backup is not None and backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+            moved.append(backend)
+            try:
+                shutil.rmtree(legacy)
+            except Exception:
+                pass
+        except Exception as e:  # noqa: BLE001 —— 迁移失败不能阻断导入
+            _logger.warning("NER 旧内置模型迁移失败（保留旧目录继续兜底）：%s", e)
+        finally:
+            if tmp is not None and tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+    return moved
+
+
+# 仅打包态执行迁移；源码态 `engine/models/ner_mini_zh` 是开发者本机模型，不能挪走。
+if getattr(sys, "frozen", False):
+    try:
+        _migrate_legacy_bundled_models(Path(__file__).parent / "models", _INSTALL_ROOT)
+    except Exception:
+        pass
 
 
 _ACTIVE_BACKEND = BACKEND_BUILTIN
@@ -315,7 +384,7 @@ def list_backends():
             "installed": _backend_installed(backend),
             "dir": str(_backend_dir(backend)),
             "files": list(info["files"]),
-            "download": "HF int8 ≈36 MiB" if backend == BACKEND_ASTR else "内置包 ≈98 MiB",
+            "download": "HF int8 ≈36 MiB" if backend == BACKEND_ASTR else "首次下载 ≈77 MiB",
             # 展示元数据（语义识别页卡片）：未登记的后端回退为空串/False，前端有兜底。
             "desc": info.get("desc", ""),
             "desc_en": info.get("desc_en", ""),
@@ -381,20 +450,93 @@ def set_backend(name):
     return _ACTIVE_BACKEND
 
 
-def _download_file(url, dest, timeout=180):
-    """下载模型文件；HF 直连失败时回退镜像，避免国内机器卡在 TLS。"""
+# ── 按需下载状态（面板轮询进度用）──────────────────────────────────────
+_INSTALL_STATE_LOCK = threading.Lock()
+_INSTALL_STATE = {
+    "active": False, "backend": "", "phase": "", "bytes": 0, "total": 0,
+    "started_at": 0.0, "finished_at": 0.0, "ok": None, "error": "",
+}
+
+
+def _install_update(**kw):
+    with _INSTALL_STATE_LOCK:
+        _INSTALL_STATE.update(kw)
+
+
+def install_status():
+    """当前/最近一次模型下载状态快照（纯数据）。"""
+    with _INSTALL_STATE_LOCK:
+        return dict(_INSTALL_STATE)
+
+
+def _install_begin(name, info):
+    with _INSTALL_STATE_LOCK:
+        if _INSTALL_STATE["active"]:
+            raise RuntimeError("已有 NER 模型下载任务在进行中")
+        try:
+            size = int((info.get("source") or {}).get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        _INSTALL_STATE.update({
+            "active": True, "backend": name, "phase": "download",
+            "bytes": 0, "total": size, "started_at": time.time(),
+            "finished_at": 0.0, "ok": None, "error": "",
+        })
+
+
+def _install_finish(ok, error=""):
+    with _INSTALL_STATE_LOCK:
+        _INSTALL_STATE.update({
+            "active": False, "ok": bool(ok),
+            "error": str(error or "")[:300],
+            "phase": "done" if ok else "error",
+            "finished_at": time.time(),
+        })
+
+
+def _download_candidates(url):
+    """候选下载地址：显式覆盖 > 原始地址 > GitHub 镜像 > HF 镜像。
+
+    镜像只在用户显式设置环境变量时启用，不内置任何第三方代理域名（出站清单
+    默认仍只有 GitHub / HuggingFace 两个官方源）。
+    """
     urls = [url]
+    builtin_url = NER_BACKENDS[BACKEND_BUILTIN]["source"]["url"]
+    override = (os.environ.get("MASKIT_NER_MODEL_URL") or "").strip()
+    if override and url == builtin_url:
+        urls.insert(0, override)
+    mirror = (os.environ.get("MASKIT_NER_GH_MIRROR") or "").strip()
+    if mirror and "github.com/" in url:
+        urls.append(mirror.rstrip("/") + "/" + url)
     if "huggingface.co" in url:
         urls.append(url.replace("https://huggingface.co", "https://hf-mirror.com", 1))
+    return urls
+
+
+def _download_file(url, dest, timeout=180, progress=None):
+    """下载模型文件；失败按候选地址依次重试（每地址 2 次），并回报字节进度。"""
     last = None
-    for candidate in urls:
-        try:
-            req = urllib.request.Request(candidate, headers={"User-Agent": "Maskit-NER-Downloader/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
-                shutil.copyfileobj(r, f, 1024 * 1024)
-            return
-        except Exception as e:
-            last = e
+    for candidate in _download_candidates(url):
+        for _attempt in range(2):
+            try:
+                req = urllib.request.Request(candidate, headers={"User-Agent": "Maskit-NER-Downloader/1.0"})
+                with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+                    try:
+                        total = int(r.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
+                    read = 0
+                    while True:
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        read += len(chunk)
+                        if progress:
+                            progress(read, total)
+                return
+            except Exception as e:
+                last = e
     raise last
 
 
@@ -407,16 +549,17 @@ def _safe_extract_zip(zip_path, target):
         z.extractall(target)
 
 
-def install_backend(name):
-    """下载/更新指定后端模型到 DATA_ROOT/ner-models，成功后再原子替换。
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    全程不碰当前在用的模型目录：先下载+校验到临时区，再 rename 交接。
-    任何一步失败都把旧的换回去（Windows 上偶发 rename 失败时不能把用户搞成无模型）。
-    """
+
+def _install_backend_inner(name, info):
+    """下载/校验/解压到 DATA_ROOT/ner-models，成功后再原子替换（不含状态机）。"""
     global _INIT_FAILED, _LAST_ERROR
-    info = NER_BACKENDS.get(name)
-    if not info:
-        raise ValueError("未知 NER 后端：%s" % name)
     _INSTALL_ROOT.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".download-%s-" % name, dir=str(_INSTALL_ROOT)))
     stage = tmp / "stage"
@@ -427,25 +570,43 @@ def install_backend(name):
         src = info["source"]
         if src["type"] == "zip":
             archive = tmp / "model.zip"
-            _download_file(src["url"], archive)
+            expected_size = int(src.get("size") or 0)
+            expected_sha = str(src.get("sha256") or "").strip().lower()
+
+            def _on_bytes(read, total):
+                _install_update(phase="download", bytes=read,
+                                total=int(total or expected_size or 0))
+
+            _download_file(src["url"], archive, progress=_on_bytes)
+            _install_update(phase="verify")
+            if expected_size and archive.stat().st_size != expected_size:
+                raise ValueError("模型包校验失败：大小不符")
+            if expected_sha and _file_sha256(archive).lower() != expected_sha:
+                raise ValueError("模型包校验失败：SHA256 不符")
+            _install_update(phase="extract")
             _safe_extract_zip(archive, stage)
         else:
+            _install_update(phase="download")
             checksums_path = stage / "CHECKSUMS.json"
             _download_file(src["base"] + src["checksums"], checksums_path)
             checksums = json.loads(checksums_path.read_text(encoding="utf-8"))
             for filename in info["files"]:
                 dest = stage / filename
-                _download_file(src["base"] + filename, dest)
+                _download_file(
+                    src["base"] + filename, dest,
+                    progress=lambda read, total: _install_update(
+                        phase="download", bytes=read, total=int(total or 0)))
                 meta = checksums.get(filename) or {}
                 if meta.get("size") and dest.stat().st_size != int(meta["size"]):
                     raise ValueError("模型文件校验失败：%s 大小不符" % filename)
                 if meta.get("sha256"):
-                    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+                    digest = _file_sha256(dest)
                     if digest != str(meta["sha256"]):
                         raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
         missing = [f for f in info["files"] if not (stage / f).is_file()]
         if missing:
             raise ValueError("模型包缺少文件：%s" % "、".join(missing))
+        _install_update(phase="replace")
         if target.exists():
             backup = target.with_name("%s.bak-%d" % (target.name, int(time.time())))
             target.rename(backup)
@@ -468,6 +629,51 @@ def install_backend(name):
         raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def install_backend(name):
+    """下载/更新指定后端模型到 DATA_ROOT/ner-models，成功后再原子替换。
+
+    全程不碰当前在用的模型目录：先下载+校验到临时区，再 rename 交接。
+    任何一步失败都把旧的换回去（Windows 上偶发 rename 失败时不能把用户搞成无模型）。
+    状态写入与后台线程安装（`start_install_backend`）完全一致。
+    """
+    info = NER_BACKENDS.get(name)
+    if not info:
+        raise ValueError("未知 NER 后端：%s" % name)
+    _install_begin(name, info)
+    try:
+        result = _install_backend_inner(name, info)
+    except Exception as e:
+        _install_finish(False, e)
+        raise
+    _install_finish(True)
+    return result
+
+
+def start_install_backend(name):
+    """后台线程下载（面板 202 + 进度轮询用）。
+
+    返回 (started, status)：已有任务在跑时 started=False（不抛错，UI 直接继续轮询）。
+    """
+    info = NER_BACKENDS.get(name)
+    if not info:
+        raise ValueError("未知 NER 后端：%s" % name)
+    try:
+        _install_begin(name, info)
+    except RuntimeError:
+        return False, install_status()
+
+    def _worker():
+        try:
+            _install_backend_inner(name, info)
+        except Exception as e:  # noqa: BLE001
+            _install_finish(False, e)
+        else:
+            _install_finish(True)
+
+    threading.Thread(target=_worker, daemon=True, name="ner-model-install").start()
+    return True, install_status()
 
 
 # 含汉字判定（编译一次）：整叶早返回与窗口级跳过共用，别在热路径上重复写字符比较。

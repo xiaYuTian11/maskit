@@ -2,6 +2,7 @@
  * 语义实体识别（NER）独立页：
  * - 总开关与运行状态（缺模型 / 缺依赖 / 已就绪）
  * - 识别后端卡片列表（注册表驱动，新增后端只改 ner_engine.NER_BACKENDS）
+ * - 按需下载模型（没有模型时不允许开启，先弹窗引导下载并展示进度）
  * - 运行参数（单请求预算 / 严格模式）
  * - 运行诊断（降级原因计数 / 缓存命中率 / 治理器实际生效值）
  *
@@ -9,7 +10,7 @@
  * （约 160 行条件渲染、Select + 下载按钮 + 预算输入挤在 1/3 宽度内）。
  * 后端数量按注册表扩展后，设置页那张卡已承载不了「多后端对比与切换」这件事。
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2, Download, Layers, Sparkles } from 'lucide-react'
 
@@ -20,6 +21,14 @@ import { PageHeader } from '@/components/patterns/PageHeader'
 import { Section } from '@/components/patterns/Section'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -60,7 +69,12 @@ export default function NerPage() {
   const queryClient = useQueryClient()
   const { hidden } = useVisibility()
   const [busyKey, setBusyKey] = useState('')
-  const [installing, setInstalling] = useState('')
+  const [downloadTarget, setDownloadTarget] = useState('')
+  const [enableAfterInstall, setEnableAfterInstall] = useState(false)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [startingInstall, setStartingInstall] = useState(false)
+  const [installError, setInstallError] = useState('')
+  const observedActiveRef = useRef(false)
 
   const { data: cfg } = useQuery({
     queryKey: ['config'],
@@ -70,7 +84,12 @@ export default function NerPage() {
   const { data: status } = useQuery({
     queryKey: ['proxyStatus'],
     queryFn: getStatus,
-    refetchInterval: hidden ? false : 10000,
+    refetchInterval: (query) => {
+      if (hidden) return false
+      // 模型按需下载期间加快轮询（1s）以展示进度，平时保持 10s。
+      const st = query.state.data
+      return st?.ner?.install?.active ? 1000 : 10000
+    },
   })
 
   const enabled = !!cfg?.ner_enabled
@@ -82,6 +101,14 @@ export default function NerPage() {
   const requested = cfg?.ner_backend || ner?.requested_backend || 'builtin'
   const active = ner?.backend || requested
   const fallback = ner?.backend_fallback || ''
+  const install = ner?.install
+  const installActive = !!install?.active
+  const activeInstallBackend = installActive ? (install?.backend || '') : ''
+  const installPct = (() => {
+    if (!install || !install.active) return null
+    if (!install.total || install.total <= 0) return null
+    return Math.max(0, Math.min(100, Math.round((install.bytes / install.total) * 100)))
+  })()
 
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ['config'] })
@@ -109,19 +136,77 @@ export default function NerPage() {
     }
   }
 
-  const install = async (backend: string) => {
-    if (installing) return
-    setInstalling(backend)
+  /** 启动后台下载（接口返回 202；进度由 /api/status 的 ner.install 轮询）。 */
+  const startInstall = async (backend: string, enableAfter: boolean) => {
+    if (startingInstall || installActive) return
+    setStartingInstall(true)
+    setInstallError('')
     try {
       const res = await installNerBackend(backend)
       if (!res.ok) throw new Error(res.error || 'unknown error')
-      toast(t('settings.sw.nerBackendInstallOk'), 'success')
+      const st = res.install || res.status
+      if (st?.active) {
+        observedActiveRef.current = true
+        setDownloadTarget(backend)
+        if (enableAfter) setEnableAfterInstall(true)
+        toast(t('ner.backends.installStarted'), 'default')
+      }
       refresh()
     } catch (e) {
-      toast(tf('settings.sw.nerBackendInstallFail', { error: e instanceof Error ? e.message : String(e) }), 'error')
+      const msg = e instanceof Error ? e.message : String(e)
+      setInstallError(msg)
+      toast(tf('ner.download.toastFailed', { error: msg }), 'error')
     } finally {
-      setInstalling('')
+      setStartingInstall(false)
     }
+  }
+
+  // 下载完成/失败的处理：主动观察过 active=true 之后，转入终态只处理一次。
+  useEffect(() => {
+    if (!install) return
+    if (install.active) {
+      observedActiveRef.current = true
+      return
+    }
+    if (!observedActiveRef.current || install.ok == null) return
+    observedActiveRef.current = false
+    if (install.ok) {
+      setInstallError('')
+      if (enableAfterInstall) {
+        setEnableAfterInstall(false)
+        setDialogOpen(false)
+        setDownloadTarget('')
+        void save({ ner_enabled: true }, 'ner-enabled', t('ner.download.toastDone'))
+      } else {
+        toast(t('ner.backends.installDone'), 'success')
+        refresh()
+      }
+    } else {
+      const err = install.error || 'unknown error'
+      setInstallError(err)
+      toast(tf('ner.backends.installFailed', { error: err }), 'error')
+    }
+    // 只在安装状态进入终态时触发；save/refresh 每次渲染新建，不纳入依赖避免重复执行
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [install?.active, install?.ok, install?.finished_at])
+
+  /** 开启开关前检查当前后端模型是否已安装；未安装先弹窗引导下载。 */
+  const handleToggle = (next: boolean) => {
+    if (!next) {
+      void save({ ner_enabled: false }, 'ner-enabled')
+      return
+    }
+    const target = backends.find((b) => b.id === active)
+    // 后端列表尚未加载完成时不放行，避免绕过「未安装必须先下载」的校验。
+    if (!target) return
+    if (!target.installed) {
+      setDownloadTarget(target.id)
+      setEnableAfterInstall(true)
+      setInstallError('')
+      setDialogOpen(true)
+      return
+    }
+    void save({ ner_enabled: true }, 'ner-enabled')
   }
 
   // 状态徽章：关闭 / 不可用（带原因）/ 就绪（首次请求时加载）/ 运行中
@@ -150,6 +235,23 @@ export default function NerPage() {
   const cache = ner?.cache || {}
   const hitRate = cache.hit_rate == null ? null : Math.round(Number(cache.hit_rate) * 100)
 
+  const dialogInstalling = installActive && install?.backend === downloadTarget
+  const anotherInstalling = installActive && !dialogInstalling
+  const phaseText = (() => {
+    if (!install) return t('ner.download.preparing')
+    if (install.phase === 'verify') return t('ner.download.verify')
+    if (install.phase === 'extract') return t('ner.download.extract')
+    if (install.phase === 'replace') return t('ner.download.replace')
+    if (install.total > 0 && installPct != null) {
+      return tf('ner.download.progress', {
+        pct: String(installPct),
+        mb: (install.bytes / 1048576).toFixed(1),
+        total: (install.total / 1048576).toFixed(0),
+      })
+    }
+    return tf('ner.download.progressUnknown', { mb: (install.bytes / 1048576).toFixed(1) })
+  })()
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -167,7 +269,7 @@ export default function NerPage() {
               id="ner-enabled"
               checked={enabled}
               disabled={!!busyKey}
-              onCheckedChange={(v) => void save({ ner_enabled: v }, 'ner-enabled')}
+              onCheckedChange={(v) => handleToggle(v)}
             />
           </div>
         }
@@ -194,7 +296,8 @@ export default function NerPage() {
             {backends.map((b) => {
               const isActive = b.id === active
               const isRequested = b.id === requested
-              const busy = installing === b.id
+              const busy = activeInstallBackend === b.id
+              const startingThis = startingInstall && downloadTarget === b.id
               return (
                 <div
                   key={b.id}
@@ -239,11 +342,19 @@ export default function NerPage() {
                   <p className="truncate font-mono text-2xs text-muted-foreground" title={b.dir || ''}>
                     {b.dir}
                   </p>
+                  {busy && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={cn('h-full rounded-full bg-primary transition-all', installPct == null && 'w-1/3 animate-pulse')}
+                        style={installPct == null ? undefined : { width: `${installPct}%` }}
+                      />
+                    </div>
+                  )}
                   <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
                     <Button
                       size="sm"
                       variant={isRequested ? 'secondary' : 'default'}
-                      disabled={isActive || !b.installed || !!busyKey}
+                      disabled={isActive || !b.installed || !!busyKey || installActive}
                       onClick={() => void save({ ner_backend: b.id as 'builtin' | 'astrlink' }, `use-${b.id}`)}
                     >
                       {isActive ? t('ner.backends.active') : t('ner.backends.use')}
@@ -251,12 +362,21 @@ export default function NerPage() {
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={!!installing}
-                      loading={busy}
-                      onClick={() => void install(b.id)}
+                      disabled={installActive || startingInstall}
+                      loading={busy || startingThis}
+                      onClick={() => {
+                        setInstallError('')
+                        setDownloadTarget(b.id)
+                        setEnableAfterInstall(false)
+                        void startInstall(b.id, false)
+                      }}
                     >
-                      {!busy && <Download className="h-3.5 w-3.5" />}
-                      {busy ? t('settings.sw.nerBackendInstalling') : t('settings.sw.nerBackendDownload')}
+                      {!(busy || startingThis) && <Download className="h-3.5 w-3.5" />}
+                      {busy
+                        ? (installPct != null
+                          ? tf('ner.backends.downloading', { pct: String(installPct) })
+                          : t('settings.sw.nerBackendInstalling'))
+                        : t('settings.sw.nerBackendDownload')}
                     </Button>
                   </div>
                 </div>
@@ -395,6 +515,67 @@ export default function NerPage() {
           )}
         </div>
       </Section>
+
+      {/* 没下载模型就不允许开启：先弹窗确认下载（约 77MB），完成后自动开启 */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Download className="h-4 w-4" />
+              {t('ner.download.title')}
+            </DialogTitle>
+            <DialogDescription>
+              {downloadTarget === 'builtin' ? t('ner.download.desc') : t('ner.download.descAstr')}
+            </DialogDescription>
+          </DialogHeader>
+          {dialogInstalling ? (
+            <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-foreground/90">{phaseText}</span>
+                {installPct != null && <span className="font-mono text-muted-foreground">{installPct}%</span>}
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className={cn('h-full rounded-full bg-primary transition-all', installPct == null && 'w-1/3 animate-pulse')}
+                  style={installPct == null ? undefined : { width: `${installPct}%` }}
+                />
+              </div>
+              <p className="text-2xs leading-snug text-muted-foreground">{t('ner.download.backgroundHint')}</p>
+            </div>
+          ) : installError ? (
+            <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="break-all">{tf('ner.download.failed', { error: installError })}</span>
+            </div>
+          ) : anotherInstalling ? (
+            <p className="text-xs text-warning-ink">{t('ner.download.anotherRunning')}</p>
+          ) : (
+            <p className="text-2xs text-muted-foreground">{t('ner.download.needBeforeEnable')}</p>
+          )}
+          <DialogFooter>
+            {dialogInstalling ? (
+              <Button variant="outline" size="sm" onClick={() => setDialogOpen(false)}>
+                {t('ner.download.later')}
+              </Button>
+            ) : (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setDialogOpen(false)}>
+                  {t('ner.download.cancel')}
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={startingInstall || anotherInstalling || !downloadTarget}
+                  loading={startingInstall}
+                  onClick={() => void startInstall(downloadTarget, enableAfterInstall)}
+                >
+                  {!startingInstall && <Download className="h-3.5 w-3.5" />}
+                  {installError ? t('ner.download.retry') : t('ner.download.confirm')}
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

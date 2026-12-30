@@ -198,23 +198,6 @@ jobs:
           npm --prefix frontend ci
           npm --prefix frontend run build
 
-      - name: Fetch NER model for All-in-One bundle
-        shell: bash
-        run: |
-          mkdir -p engine/models/ner_mini_zh
-          curl -sSL https://github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip -o ner_mini_zh.zip
-          # windows-latest 镜像已不再自带 unzip（2026-12-12 实测 exit 127，
-          # 发版因此卡在打包前）；本 job 一定装过 setup-python，改用 python 解包兜底。
-          if command -v unzip >/dev/null 2>&1; then
-            unzip -q -o ner_mini_zh.zip -d engine/models/ner_mini_zh
-          else
-            python -c "import zipfile; zipfile.ZipFile('ner_mini_zh.zip').extractall('engine/models/ner_mini_zh')"
-          fi
-          rm -f ner_mini_zh.zip
-          for model_file in model_quantized.onnx tokenizer.json config.json; do
-            test -s "engine/models/ner_mini_zh/$model_file"
-          done
-
       - name: Build PyInstaller sidecar (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -229,7 +212,7 @@ jobs:
           Copy-Item dist_engine\MaskitEngine\MaskitEngine.exe "$target\MaskitEngine.exe"
           $count = (Get-ChildItem "$target\_internal" -Recurse -File | Measure-Object).Count
           if (-not (Test-Path "$target\MaskitEngine.exe") -or $count -lt 100) { throw "sidecar incomplete ($count files)" }
-          python tests/smoke_transport.py --engine "$target\MaskitEngine.exe" --ner
+          python tests/smoke_transport.py --engine "$target\MaskitEngine.exe"
           if ($LASTEXITCODE -ne 0) { throw "frozen sidecar smoke failed" }
 
       - name: Build PyInstaller sidecar (Unix)
@@ -245,8 +228,8 @@ jobs:
           chmod +x src-tauri/resources/engine/MaskitEngine
           test -x src-tauri/resources/engine/MaskitEngine
           test "$(find src-tauri/resources/engine/_internal -type f | wc -l)" -ge 100
-          python3 tests/smoke_transport.py --engine src-tauri/resources/engine/MaskitEngine --ner
-          python3 tests/smoke_packaged_panel.py --engine src-tauri/resources/engine/MaskitEngine --expect-ner
+          python3 tests/smoke_transport.py --engine src-tauri/resources/engine/MaskitEngine
+          python3 tests/smoke_packaged_panel.py --engine src-tauri/resources/engine/MaskitEngine
 
       - name: Select updater mode (Windows)
         if: runner.os == 'Windows'
@@ -366,7 +349,14 @@ jobs:
             resources/engine/_internal/upstream_retry.py
             resources/engine/_internal/credential_labels.py
             resources/engine/_internal/skill_bundle/SKILL.md
-            resources/engine/_internal/models/ner_mini_zh/model_quantized.onnx
+          )
+          # 轻量桌面包：NER 模型与 OCR 依赖（cv2）必须按需下载，不得随包分发。
+          # 前缀用变量拼接，避免门禁把它当成「必须存在」的清单。
+          engine_prefix="resources/engine"
+          banned=(
+            "${engine_prefix}/_internal/models/ner_mini_zh/"
+            "${engine_prefix}/_internal/cv2/"
+            "${engine_prefix}/_internal/rapidocr_onnxruntime/"
           )
           listing="$RUNNER_TEMP/package-listing.txt"
           found=0
@@ -383,7 +373,16 @@ jobs:
               echo 'installer ships without a complete engine; aborting release' >&2
               exit 1
             fi
-            echo "ok: $(basename "$deb") ships the frozen engine and the NER model"
+            present=()
+            for entry in "${banned[@]}"; do
+              grep -q "/${entry}" "$listing" && present+=("$entry")
+            done
+            if [ ${#present[@]} -gt 0 ]; then
+              echo "$(basename "$deb") must not ship: ${present[*]}" >&2
+              echo 'NER model / OCR deps must be downloaded on demand; aborting release' >&2
+              exit 1
+            fi
+            echo "ok: $(basename "$deb") ships the frozen engine (slim, on-demand models)"
           done
           if [ "$found" -eq 0 ]; then
             echo 'no .deb was produced' >&2

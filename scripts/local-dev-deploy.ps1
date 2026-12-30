@@ -97,6 +97,11 @@ function Remove-PathWithRetry {
             return
         } catch {
             $last = $_.Exception.Message
+            # PS7 在长路径目录上偶发 Remove-Item「目录不是空的」，用 cmd rmdir 兜底
+            if (Test-Path -LiteralPath $Path -PathType Container) {
+                cmd /c rmdir /s /q "$Path" 2>$null | Out-Null
+                if (-not (Test-Path -LiteralPath $Path)) { return }
+            }
             Start-Sleep -Milliseconds 400
         }
     }
@@ -139,6 +144,41 @@ function Install-EngineDir {
     Move-Item -Path $stage -Destination $DestDir
     if (-not (Test-Path (Join-Path $DestDir "MaskitEngine.exe"))) {
         throw "替换后校验失败，缺少 $DestDir\MaskitEngine.exe"
+    }
+}
+
+# ─── 旧内置 NER 模型迁移（0.25 起模型不再随包分发）───
+# 本脚本的 Install-EngineDir 是整目录替换（不像 NSIS 覆盖升级会留旧文件），
+# 不先搬走的话旧安装目录里的 ner_mini_zh 会随之消失、老用户被迫重新下载 77MB。
+# 等价于打包态引擎首次启动自动做的迁移（ner_engine._migrate_legacy_bundled_models），
+# 这里在替换引擎之前先搬好。
+function Move-LegacyNerModels {
+    param([Parameter(Mandatory)][string]$InstallDir)
+    $legacy = Join-Path $InstallDir "resources\engine\_internal\models\ner_mini_zh"
+    if (-not (Test-Path $legacy)) { return }
+    $required = @("model_quantized.onnx", "tokenizer.json", "config.json")
+    if (($required | Where-Object { -not (Test-Path (Join-Path $legacy $_)) }).Count -gt 0) { return }
+    $dataRoot = if ($env:LLM_SHIELD_DATA_DIR) { $env:LLM_SHIELD_DATA_DIR } else { Join-Path $env:APPDATA "Maskit" }
+    $target = Join-Path $dataRoot "ner-models\ner_mini_zh"
+    $targetOk = ($required | Where-Object { -not (Test-Path (Join-Path $target $_)) }).Count -eq 0
+    if ($targetOk) {
+        Remove-Item -Recurse -Force $legacy -ErrorAction SilentlyContinue
+        Write-Host "已清理旧安装目录残留模型（数据目录已有模型）: $target" -ForegroundColor DarkGray
+        return
+    }
+    try {
+        Remove-PathWithRetry $target 20
+        New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+        Copy-Item -Recurse -Force $legacy $target
+        if (($required | Where-Object { -not (Test-Path (Join-Path $target $_)) }).Count -eq 0) {
+            Remove-Item -Recurse -Force $legacy -ErrorAction SilentlyContinue
+            Write-Host "✓ 已把旧内置 NER 模型迁移到数据目录: $target" -ForegroundColor Green
+        } else {
+            throw "迁移校验失败：$target 缺少模型文件"
+        }
+    } catch {
+        # 本脚本随后会整目录替换引擎，迁移失败若继续会直接丢掉旧模型，必须中止并让守卫回滚。
+        throw "NER 模型迁移失败（保留旧安装目录与备份）：$($_.Exception.Message)"
     }
 }
 
@@ -310,6 +350,7 @@ if (-not $Full) {
     $destEngine = Join-Path $TargetDir "resources\engine"
     Write-Host "正在替换引擎文件 -> $destEngine..." -ForegroundColor Cyan
     Invoke-SwapGuarded -Label "引擎替换到安装目录" {
+        Move-LegacyNerModels -InstallDir $TargetDir
         Install-EngineDir -SourceDir (Join-Path $Root "dist_engine\MaskitEngine") -DestDir $destEngine
     }
 
@@ -330,8 +371,8 @@ if ($LASTEXITCODE -ne 0) { Set-Location $Root; Write-Error "前端构建失败";
 Set-Location $Root
 
 # 2. 打包引擎
-if (Test-Path "dist_engine") { Remove-Item -Recurse -Force "dist_engine" }
-if (Test-Path "build_engine") { Remove-Item -Recurse -Force "build_engine" }
+if (Test-Path "dist_engine") { Remove-PathWithRetry "dist_engine" 60 }
+if (Test-Path "build_engine") { Remove-PathWithRetry "build_engine" 60 }
 Write-Host "打包 PyInstaller 引擎..." -ForegroundColor Yellow
 $oldEAP = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -377,6 +418,7 @@ Stop-RunningApp
 Write-Host "正在替换安装目录全部文件 -> $TargetDir..." -ForegroundColor Cyan
 $destEngine = Join-Path $TargetDir "resources\engine"
 Invoke-SwapGuarded -Label "全量替换到安装目录" {
+    Move-LegacyNerModels -InstallDir $TargetDir
     Copy-FileWithRetry (Join-Path $Root "src-tauri\target\release\Maskit.exe") (Join-Path $TargetDir "Maskit.exe")
     Install-EngineDir -SourceDir (Join-Path $Root "dist_engine\MaskitEngine") -DestDir $destEngine
 }

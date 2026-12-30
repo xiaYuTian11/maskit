@@ -4,6 +4,25 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [0.25.0-beta.3] - 2026-12-30
+
+### 更新摘要 / Summary
+
+- 安装包大幅瘦身：本地语义识别模型与图片文字识别的依赖改为首次使用时按需下载，安装包不再包含这些大文件；老版本升级后无需重新下载模型。
+- The installer is now much smaller: the local semantic model and image-text recognition dependencies download on demand on first use, and upgrades keep working without re-downloading the model.
+
+### 新增 / Added
+
+- 语义识别模型改为按需下载（约 77 MB），界面展示下载进度，校验失败可重试；未安装模型时开启开关会先弹窗引导下载，下载完成后自动开启。支持通过环境变量配置镜像与自定义下载地址。
+- Semantic recognition models now download on demand (about 77 MB) with progress display and retry; enabling the switch without a model prompts a download first and turns on automatically when done. Mirror and custom download URLs can be configured via environment variables.
+- 升级安装时自动把旧版本内置模型迁移到用户数据目录，无需重新下载；模型下载会校验文件大小与 SHA256，坏包不会覆盖已有模型。
+- Upgrades automatically migrate the previously bundled model into the user data directory without re-downloading; downloads verify size and SHA256, and a bad package never overwrites an existing model.
+
+### 优化 / Improved
+
+- 桌面安装包不再携带语义识别模型与图片文字识别的本地依赖，显著减小安装与更新体积；容器镜像保持全量内置。
+- Desktop installers no longer bundle the semantic model or the native dependencies of image-text recognition, greatly reducing download and update size; container images remain all-in-one.
+
 ## [0.25.0-beta.2] - 2026-12-29
 
 ### 更新摘要 / Summary

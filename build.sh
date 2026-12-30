@@ -164,16 +164,9 @@ else
 fi
 
 # 7. 构建只按 spec 白名单收集资源，绝不删除源码态配置、凭据或事件库。
-NER_MODEL_DIR="engine/models/ner_mini_zh"
-NER_READY=true
-for model_file in model_quantized.onnx tokenizer.json config.json; do
-  if [ ! -s "$NER_MODEL_DIR/$model_file" ]; then NER_READY=false; fi
-done
-if [ "$NER_READY" = true ]; then
-  success "NER 本地语义模型已就绪，将构建【全功能一体包】"
-else
-  warn "本地语义模型不完整；spec 会拒绝半套模型，完全缺失时才构建轻量规则包"
-fi
+# 轻量桌面包（0.25 起）：NER 模型与 OCR 重依赖（cv2/rapidocr）不随包分发，
+# 改为首次使用时按需下载（模型进 ~/.local/share/maskit/ner-models）。
+info "轻量包模式：NER 模型与 OCR 依赖均不随包分发（按需下载）"
 
 # 8. 前端构建
 info "构建前端静态资源..."
@@ -222,12 +215,8 @@ if [ ! -x "$SRC_ENGINE/MaskitEngine" ]; then
 fi
 
 # 10. 验证实际打包产物；不安装、不调用生产面板、不依赖源码 PYTHONPATH。
-SMOKE_ARGS=(--engine "$SRC_ENGINE/MaskitEngine")
-if [ "$NER_READY" = true ]; then SMOKE_ARGS+=(--ner); fi
-"$PYTHON_BIN" tests/smoke_transport.py "${SMOKE_ARGS[@]}"
-PANEL_SMOKE_ARGS=(--engine "$SRC_ENGINE/MaskitEngine")
-if [ "$NER_READY" = true ]; then PANEL_SMOKE_ARGS+=(--expect-ner); fi
-"$PYTHON_BIN" tests/smoke_packaged_panel.py "${PANEL_SMOKE_ARGS[@]}"
+"$PYTHON_BIN" tests/smoke_transport.py --engine "$SRC_ENGINE/MaskitEngine"
+"$PYTHON_BIN" tests/smoke_packaged_panel.py --engine "$SRC_ENGINE/MaskitEngine"
 
 # 11. 通过资源映射打包，不替换源码态或已安装的 resources/engine。
 # src-tauri/resources/engine 现在只被 `tauri dev` 与 local-dev-deploy.sh --restore 读取；
@@ -280,11 +269,10 @@ fi
 
 # 只查「产物存在 + 体积」是不够的：bundle.resources 一旦不生效，包照样生成、体积
 # 照样上百 MB，用户侧表现是启动即「引擎缺失」（src-tauri/src/lib.rs 那句报错），
-# 而这一步之前完全静默。所以逐个产物把内容列出来，按路径断言引擎与模型在包里。
+# 而这一步之前完全静默。所以逐个产物把内容列出来，按路径断言引擎在包里，
+# 并反向断言 NER 模型与 OCR 依赖（cv2）没有被打进去（轻量包）。
 REQUIRED_ENTRIES=("resources/engine/MaskitEngine" "resources/engine/_internal/transparent.py" "resources/engine/_internal/inspection.py" "resources/engine/_internal/protocol_contracts.py" "resources/engine/_internal/onboarding.py" "resources/engine/_internal/skill_bundle/SKILL.md")
-if [ "$NER_READY" = true ]; then
-  REQUIRED_ENTRIES+=("resources/engine/_internal/models/ner_mini_zh/model_quantized.onnx")
-fi
+BANNED_ENTRIES=("resources/engine/_internal/models/ner_mini_zh/" "resources/engine/_internal/cv2/")
 
 verify_bundle_contents() {  # $1 = 产物路径
   local listing="$ENGINE_WORK/bundle-listing.txt"
@@ -315,17 +303,22 @@ verify_bundle_contents() {  # $1 = 产物路径
   for entry in "${REQUIRED_ENTRIES[@]}"; do
     grep -q "/${entry}\$" "$listing" || missing+=("$entry")
   done
+  local banned=()
+  for entry in "${BANNED_ENTRIES[@]}"; do
+    grep -q "/${entry}" "$listing" && banned+=("$entry")
+  done
   rm -f "$listing"
   if [ ${#missing[@]} -gt 0 ]; then
     error "$(basename "$1") 内缺少：${missing[*]}"
     error "安装包不含完整引擎，用户启动会直接报「引擎缺失」，终止发布。"
     return 1
   fi
-  if [ "$NER_READY" = true ]; then
-    success "$(basename "$1") 内容校验通过（引擎 + NER 模型）"
-  else
-    success "$(basename "$1") 内容校验通过（引擎，轻量规则包）"
+  if [ ${#banned[@]} -gt 0 ]; then
+    error "$(basename "$1") 内不应包含：${banned[*]}"
+    error "NER 模型与 OCR 依赖必须按需下载，不能随包分发；检查 spec 的 excludes/datas。"
+    return 1
   fi
+  success "$(basename "$1") 内容校验通过（引擎，轻量包：不含模型与 OCR 依赖）"
 }
 
 for out in "${OUTPUTS[@]}"; do

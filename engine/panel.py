@@ -15,7 +15,7 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
-__version__ = '0.25.0-beta.2'
+__version__ = '0.25.0-beta.3'
 import ipaddress
 import json
 import codecs
@@ -7682,27 +7682,29 @@ def _maybe_auto_sync_prices():
 
 @app.get("/api/ner/backends")
 def api_ner_backends():
-    """列出可下载/切换的 NER 后端与安装状态。"""
+    """列出可下载/切换的 NER 后端、安装状态与当前下载进度。"""
     try:
         import ner_engine
         return jsonify({"ok": True, "backends": ner_engine.list_backends(),
-                        "active": ner_engine._ACTIVE_BACKEND})
+                        "active": ner_engine._ACTIVE_BACKEND,
+                        "install": ner_engine.install_status()})
     except Exception as e:
         return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 500
 
 
 @app.post("/api/ner/backends/install")
 def api_ner_backend_install():
-    """下载指定 NER 后端模型；成功后仍需把 ner_backend 配置切过去才生效。"""
+    """后台下载指定 NER 后端模型（202 + 轮询 /api/ner/backends 的 install 进度）。"""
     try:
         import ner_engine
         data = request.get_json(silent=True) or {}
         backend = _normalize_ner_backend(data.get("backend"))
         if backend not in ner_engine.NER_BACKENDS:
             return jsonify({"ok": False, "error": "未知 NER 后端"}), 400
-        result = ner_engine.install_backend(backend)
-        result["backends"] = ner_engine.list_backends()
-        return jsonify(result)
+        started, state = ner_engine.start_install_backend(backend)
+        return jsonify({"ok": True, "started": started, "backend": backend,
+                        "status": state, "install": state,
+                        "backends": ner_engine.list_backends()}), 202
     except Exception as e:
         return jsonify({"ok": False, "error": _safe_public_text(e, 240)}), 502
 
@@ -8960,6 +8962,7 @@ def _ner_status_payload(cfg):
         info["requested_backend"] = getattr(ner_engine, "_REQUESTED_BACKEND", backend)
         info["backend_fallback"] = str(getattr(ner_engine, "_BACKEND_FALLBACK", "") or "")
         info["backends"] = ner_engine.list_backends()
+        info["install"] = ner_engine.install_status()
     except Exception:
         info["backend"] = _normalize_ner_backend((cfg or {}).get("ner_backend"))
         info["backends"] = []

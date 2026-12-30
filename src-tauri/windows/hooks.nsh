@@ -61,6 +61,12 @@
   ; 清理上一版本遗留的前端静态构建目录（含带内容 hash 的 JS/CSS），
   ; 避免覆盖升级在 $INSTDIR 下长期堆积历史版本文件。
   RMDir /r "$INSTDIR\resources\engine\_internal\web_dist"
+  ; 0.25 起 OCR 依赖（cv2 / rapidocr，约 200MB）不再随包分发，由 OCR 组件下载器
+  ; 装进数据目录；这里清掉旧版残留，回收安装目录空间。
+  RMDir /r "$INSTDIR\resources\engine\_internal\cv2"
+  RMDir /r "$INSTDIR\resources\engine\_internal\rapidocr_onnxruntime"
+  ; 注意：_internal\models\ner_mini_zh **不在此删除**——新引擎首次启动会把它
+  ; 迁移到 %APPDATA%\Maskit\ner-models 再自行清理，老用户无需重新下载模型。
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

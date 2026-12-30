@@ -18,6 +18,9 @@ param([switch]$ReleaseOnly, [string]$Version = "", [switch]$Unsigned)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
+# tauri.conf.json 把 resources/engine 声明为资源目录；干净检出或无旧构建产物时目录可能不存在，
+# cargo check / verify-all 的 rust 组会直接报 resource path doesn't exist。先保证目录存在。
+New-Item -ItemType Directory -Force -Path "src-tauri\resources\engine" | Out-Null
 
 # 只终止本项目进程（Maskit.exe 壳 / MaskitEngine.exe 引擎 / 旧版同名 / 其 mitmdump 子进程树）
 function Stop-ShieldProcesses {
@@ -277,22 +280,21 @@ $py313 = $pyTest
 & $py313 -c "import PyInstaller" 2>$null
 if ($LASTEXITCODE -ne 0) { Restore-Version; Write-Error "打包解释器缺少 PyInstaller: $py313（pip install -r requirements-dev.txt）"; exit 1 }
 # spec 只收集显式资源白名单；打包不删除源码态配置、凭据或事件库。
-# 打包前自检：模型三件套缺失时 NER 在正式包里不可用，而源码态仍然正常——
-# 这是最难排查的一类「打包态漂移」。只告警不终止：不带模型打包是合法选项。
-$nerMissing = @("model_quantized.onnx", "tokenizer.json", "config.json") | Where-Object { -not (Test-Path (Join-Path "engine\models\ner_mini_zh" $_)) }
-if ($nerMissing.Count -gt 0) {
-    Write-Host ("警告：NER 模型不完整（缺 " + ($nerMissing -join "、") + "），本次打包不含语义实体识别 [轻量规则包]") -ForegroundColor Yellow
-} else {
-    $onnxPath = "engine\models\ner_mini_zh\model_quantized.onnx"
-    $onnxSize = (Get-Item $onnxPath).Length
-    if ($onnxSize -lt 50MB) {
-        Write-Host "警告：$onnxPath 体积异常 ($([math]::Round($onnxSize/1MB, 1))MB < 50MB)，可能是损坏文件或未拉取的指针文件！" -ForegroundColor Red
-    } else {
-        Write-Host "✓ NER 本地语义模型已就绪 ($([math]::Round($onnxSize/1MB, 1))MB)，本次将构建【全功能一体化安装包 (All-in-One)】" -ForegroundColor Green
+# 轻量桌面包（0.25 起）：NER 模型与 OCR 重依赖（cv2/rapidocr）不随包分发，
+# 改为首次使用时按需下载（模型进 %APPDATA%\Maskit\ner-models）。
+Write-Host "轻量包模式：NER 模型与 OCR 依赖均不随包分发（按需下载）" -ForegroundColor Cyan
+foreach ($buildDir in @("dist_engine", "build_engine")) {
+    if (Test-Path $buildDir) {
+        # PS7 在长路径目录上偶发 Remove-Item「目录不是空的」，用 cmd rmdir 兜底重试
+        for ($try = 0; $try -lt 5 -and (Test-Path $buildDir); $try++) {
+            try { Remove-Item -Recurse -Force $buildDir -ErrorAction Stop } catch {
+                cmd /c rmdir /s /q "$buildDir" 2>$null | Out-Null
+                if (Test-Path $buildDir) { Start-Sleep -Milliseconds 500 }
+            }
+        }
+        if (Test-Path $buildDir) { Restore-Version; Write-Error "无法清理 $buildDir（文件被占用？）"; exit 1 }
     }
 }
-if (Test-Path "dist_engine") { Remove-Item -Recurse -Force "dist_engine" }
-if (Test-Path "build_engine") { Remove-Item -Recurse -Force "build_engine" }
 # PyInstaller 的进度与告警同样走 stderr（同上）
 $oldEAP4 = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -306,7 +308,6 @@ if (-not (Test-Path "dist_engine\MaskitEngine\MaskitEngine.exe")) {
 
 # 在独立数据目录与随机端口验证真正的 frozen 产物，不触碰已安装客户端。
 $frozenSmokeArgs = @("tests\smoke_transport.py", "--engine", "dist_engine\MaskitEngine\MaskitEngine.exe")
-if ($nerMissing.Count -eq 0) { $frozenSmokeArgs += "--ner" }
 & $py313 @frozenSmokeArgs
 if ($LASTEXITCODE -ne 0) { Restore-Version; Write-Error "打包态流式/连接/NER 冒烟失败"; exit 1 }
 
@@ -319,7 +320,16 @@ if ($LASTEXITCODE -ne 0) { Restore-Version; Write-Error "打包态流式/连接/
 # 不是这里，所以不违反「先构建完再杀进程替换」红线。
 Write-Host "同步引擎到打包源目录..." -ForegroundColor Cyan
 $srcEngine = "src-tauri\resources\engine"
-if (Test-Path $srcEngine) { Remove-Item -Recurse -Force $srcEngine }
+if (Test-Path $srcEngine) {
+    # 实测 PS7 在长路径目录上偶发 Remove-Item「目录不是空的」；失败时用 cmd rmdir 兜底重试
+    for ($try = 0; $try -lt 5 -and (Test-Path $srcEngine); $try++) {
+        try { Remove-Item -Recurse -Force $srcEngine -ErrorAction Stop } catch {
+            cmd /c rmdir /s /q "$srcEngine" 2>$null | Out-Null
+            if (Test-Path $srcEngine) { Start-Sleep -Milliseconds 500 }
+        }
+    }
+    if (Test-Path $srcEngine) { Restore-Version; Write-Error "无法清理打包源目录 $srcEngine（文件被占用？）"; exit 1 }
+}
 New-Item -ItemType Directory -Force -Path $srcEngine | Out-Null
 Copy-Item -Recurse "dist_engine\MaskitEngine\_internal" "$srcEngine\_internal"
 Copy-Item "dist_engine\MaskitEngine\MaskitEngine.exe" "$srcEngine\MaskitEngine.exe"
@@ -329,14 +339,18 @@ if (-not (Test-Path "$srcEngine\MaskitEngine.exe") -or $srcCount -lt 100) {
 }
 Write-Host "打包源目录引擎已同步: $srcCount 文件" -ForegroundColor Yellow
 
-# 验证模型是否成功同步进打包源目录
-$syncedModel = "$srcEngine\_internal\models\ner_mini_zh\model_quantized.onnx"
-if (Test-Path $syncedModel) {
-    $syncedSize = [math]::Round((Get-Item $syncedModel).Length / 1MB, 1)
-    Write-Host "✓ NER 语义模型已成功同步至打包源目录 ($syncedSize MB) [全功能一体包就绪]" -ForegroundColor Green
-} else {
-    Write-Host "提示：打包源目录不含 NER 模型 [轻量规则包]" -ForegroundColor DarkGray
+# 轻量包校验：模型与 OCR 依赖（cv2）绝不能出现在打包源目录——它们会直接
+# 进 NSIS 安装包，让「按需下载」的瘦身白做。
+$bannedBundlePaths = @(
+    "$srcEngine\_internal\models\ner_mini_zh",
+    "$srcEngine\_internal\cv2"
+)
+foreach ($banned in $bannedBundlePaths) {
+    if (Test-Path $banned) {
+        Restore-Version; Write-Error "打包源目录不应包含 $banned（NER 模型/OCR 依赖必须按需下载）"; exit 1
+    }
 }
+Write-Host "✓ 轻量包校验通过：不含 NER 内置模型与 OCR 依赖（cv2）" -ForegroundColor Green
 
 # 6. Tauri bundle（尝试构建，exe 文件锁时才杀进程——打包红线：构建不碰运行进程）
 Write-Host "Tauri 打包（先尝试不杀进程）..." -ForegroundColor Cyan
