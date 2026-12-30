@@ -27,6 +27,44 @@ import sys
 import threading
 import time
 
+
+def _run_ocr_probe_subcommand() -> None:
+    """OCR 可用性/自检的隔离子进程入口（必须在 import panel 与流保护之前执行）。
+
+    为什么不走 `python -c`：PyInstaller 打包态的 sys.executable 是 MaskitEngine.exe，
+    引导器不解析 `-c`（会忽略该参数并启动整个面板主进程，抢端口并重复自启代理）。
+    子进程探完用 `os._exit(0)` 立即退出，让 OS 立刻回收 OpenCV 与 OCR 模型的全部内存页，
+    绝不把模型会话留在面板进程里。当前打包为 onedir，无 onefile 临时目录清理负担。
+    """
+    import json as _json
+    mode = sys.argv[2] if len(sys.argv) > 2 else "available"
+    site_dir = sys.argv[3] if len(sys.argv) > 3 else ""
+    payload = {"ok": False, "why": "probe_failed"}
+    try:
+        if mode not in ("available", "selftest"):
+            raise ValueError("bad probe mode")
+        if site_dir and site_dir not in sys.path:
+            sys.path.insert(0, site_dir)
+        if mode == "selftest":
+            import ocr_runtime
+            ok_s, why_s = ocr_runtime._selftest_local()
+            payload = {"ok": bool(ok_s), "why": str(why_s or "")}
+        else:
+            import ocr_engine
+            ok_a, why_a = ocr_engine.available()
+            payload = {"ok": bool(ok_a), "why": str(why_a or "")}
+    except Exception as e:
+        payload = {"ok": False, "why": type(e).__name__ + ": " + str(e)[:120]}
+    try:
+        os.write(1, (_json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    os._exit(0)
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--ocr-probe":
+    _run_ocr_probe_subcommand()
+
 # OpenBLAS 默认按核数预分配每线程内存池（实测单进程虚增约 480MB Private Bytes 提交内存），
 # 而本地语义识别与 OCR 推理均由 onnxruntime 自带 MLAS 执行（不走 OpenBLAS），限制为 1
 # 既省内存又避免线程争抢。必须在任何可能懒加载 numpy 的模块导入前生效。
@@ -121,38 +159,6 @@ def _warn_if_ner_unavailable() -> None:
         pass          # 预检失败绝不阻断启动
 
 
-def _warmup_ner_async() -> None:
-    """后台预热语义模型（只在配置开启且模型就绪时）。
-
-    为什么放后台线程：模型加载 + 首窗推理要数秒，放在主线程会拖晚面板可用；
-    而懒加载会把这份钱记在**第一个用户请求**的 `mask_ms` 上（长会话下还会直接
-    撞 `CALL_BUDGET_S` → 刚启动那几轮漏码）。预热失败不影响任何功能，
-    请求侧仍会懒加载重试。
-    """
-    def _run() -> None:
-        try:
-            import ner_engine
-            cfg = panel.load_config()
-            if not cfg.get("ner_enabled"):
-                return
-            # 预热必须按配置的后端：不先 set_backend 就会预热默认（内置）模型，
-            # 而用户选的是 AstrLink —— 首个请求仍要冷启，预热的钱白花。
-            try:
-                ner_engine.set_backend(str(cfg.get("ner_backend") or "builtin"))
-            except Exception:
-                pass
-            if not ner_engine.is_ner_available():
-                return
-            started = time.monotonic()
-            ok = ner_engine.warmup()
-            panel._emit_log("[engine] 语义识别预热%s（%.1fs）"
-                            % ("完成" if ok else "未生效", time.monotonic() - started))
-        except Exception:  # noqa: BLE001 —— 预热失败绝不影响引擎可用性
-            pass
-
-    threading.Thread(target=_run, daemon=True, name="maskit-ner-warmup").start()
-
-
 def main() -> None:
     # -1. mitmdump 子进程模式：必须在任何 panel 初始化之前判断并接管，
     #     否则会在代理子进程里又起一个 Flask 面板、抢同一个端口。
@@ -172,14 +178,12 @@ def main() -> None:
     except Exception:  # noqa: BLE001
         pass
 
-    # 0.7 语义识别可用性预检（C-3）：模型缺失时**显式告警**。
-    # 为什么放在启动而不是等用户触发：ner 开关打开但模型不在（自建镜像忘了拷
-    # models/、容器挂载漏了）时，功能会静默降级成"开了但没做"，用户只能靠
-    # 结果反推 —— 启动日志 + 自检 S21 两处同时说清楚。
+    # 0.7 语义识别可用性预检（C-3）：模型缺失时**显式告警**（纯文件检查，不加载模型）。
     _warn_if_ner_unavailable()
 
-    # 0.8 语义识别预热（批次 8）：开了 NER 才做，后台线程，不阻塞面板启动。
-    _warmup_ner_async()
+    # 0.8 面板主进程不在启动时预热 NER（模型会话约 160MB，流量脱敏由 mitmdump 子进程执行）。
+    # 代理进程的预热在 transparent.load() 的后台线程中执行；面板内文件工作台/试验台
+    # 若用到 NER 则由 extract_entities 按需懒加载，功能完整保留且平时零模型内存占用。
 
     # 1.5 代理自启/fallback：Flask 主线程阻塞期间由后台线程触发
     threading.Thread(target=_autostart, daemon=True).start()

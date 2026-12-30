@@ -9771,12 +9771,32 @@ def _multimodal_hint(reason):
 
 
 def _vision_ready():
-    """图片脱敏是否**可用**（开关 + 后端都就绪）。异常一律按不可用处理。"""
+    """图片脱敏是否**可用**（开关 + 后端都就绪）。异常一律按不可用处理。
+
+    控制面专用：与 `visual_redactor.available()` 判定口径等价，但本地 OCR 可用性
+    改走 `ocr_runtime.engine_probe()` 的隔离子进程缓存探测——绝不在面板进程里调
+    `ocr_engine.available()`（它会在面板常驻 83MB OpenCV 与整套 RapidOCR 会话）。
+    浏览器扩展每 60s ping 一次本接口，缓存命中时零子进程开销。
+    """
     if not _ext_cfg().get("multimodal_vision", False):
         return False
     try:
         import visual_redactor
-        return bool(visual_redactor.available()[0])
+        image, _draw = visual_redactor._pil()
+        if image is None:
+            return False
+        pref = visual_redactor.engine_pref()
+        if pref in ("auto", "local"):
+            import ocr_runtime
+            ok = bool(ocr_runtime.engine_probe().get("ok"))
+            if ok:
+                return True
+            if pref == "local":
+                return False
+        if pref in ("auto", "http"):
+            url, _why = visual_redactor.ocr_endpoint()
+            return bool(url)
+        return False
     except Exception:
         return False
 

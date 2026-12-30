@@ -204,6 +204,7 @@ class LogModeProjectionTests(unittest.TestCase):
         self.assertTrue(event_store.log_trace_state()["active"])
         import transparent
         with mock.patch.object(transparent, "_maybe_reload"), \
+                mock.patch.object(transparent, "_warmup_ner_async"), \
                 mock.patch.object(transparent, "_warmup_recent_from_db"), \
                 mock.patch.object(transparent, "_prune_debug_logs"), \
                 mock.patch.object(transparent, "_log"):

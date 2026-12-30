@@ -18354,8 +18354,34 @@ def _prune_debug_logs(max_days=7):
         pass
 
 
+def _warmup_ner_async():
+    """在代理子进程后台预热 NER 模型（只在 mitmproxy load() 时触发，不在面板进程跑）。
+
+    面板进程日常不做流量脱敏，之前把预热放在面板入口，导致面板白白常驻一份约 160MB
+    的模型会话，而真正做脱敏的 mitmdump 子进程反而把模型加载成本算进第一个用户请求。
+    后台 daemon 线程预热：不阻塞代理端口监听，模型就绪后首个请求直接命中热模型。
+    """
+    if not NER_ENABLED:
+        return
+
+    def _run():
+        try:
+            import ner_engine
+            if not ner_engine.is_ner_available():
+                return
+            t0 = time.monotonic()
+            ok = ner_engine.warmup()
+            _log("[LLM Shield] NER 预热%s（%.1fs，pid=%s）"
+                 % ("完成" if ok else "未生效", time.monotonic() - t0, os.getpid()))
+        except Exception:  # noqa: BLE001 —— 预热失败不影响懒加载兜底
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="maskit-ner-warmup").start()
+
+
 def load(l):
     _maybe_reload(force=True)
+    _warmup_ner_async()
     _warmup_recent_from_db()
     _prune_debug_logs()
     _upstream_retry.patch()

@@ -41,6 +41,8 @@
 
 ### 优化 / Improved
 
+- 面板控制进程不再常驻语义模型与图像识别引擎，组件状态探测与安装自检改在短生命周期隔离子进程中执行，模型预热移至代理进程后台，显著降低闲置内存占用。
+- Stopped keeping semantic and OCR models resident in the control-panel process: component probes and self-tests now run in short-lived isolated subprocesses and model warm-up moved to the proxy process.
 - 桌面引擎包剔除未使用的终端控制台与网页管理模块并关闭 UPX；桌面发布构建启用精简符号剥离与链接优化，进一步减小包体与启动开销。
 - Removed unused console and web admin modules from the desktop engine bundle, disabled UPX, and enabled symbol-stripped optimized release linking to reduce package size and startup overhead.
 - 限制本地数值计算库默认线程数，降低多进程并发时的 CPU 争抢与内存膨胀；新增环境变量可关闭模型下载的第三方镜像回退。

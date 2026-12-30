@@ -52,12 +52,13 @@ class _Base(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = val
-        # 引擎可用性：默认"组件目录存在才可用"，与真实世界一致，且不受本机预装影响
+        # 引擎可用性：默认"组件目录存在才可用"，与真实世界一致，且不受本机预装影响。
+        # status() 只通过隔离子进程 engine_probe() 探测引擎，测试替身打在 engine_probe 上，
+        # 绝不让测试为了查状态在测试进程里实例化 RapidOCR。
         self.engine_ok = None
-        patcher = mock.patch.object(ocr_engine, "available", side_effect=self._fake_available)
+        patcher = mock.patch.object(R, "engine_probe", side_effect=self._fake_engine_probe)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # 真 warmup 会加载模型（0.6s/次），这里只验状态机
         warm = mock.patch.object(ocr_engine, "warmup", return_value=True)
         warm.start()
         self.addCleanup(warm.stop)
@@ -71,10 +72,12 @@ class _Base(unittest.TestCase):
         else:
             os.environ[key] = old
 
-    def _fake_available(self):
+    def _fake_engine_probe(self, force=False):
         if self.engine_ok is not None:
-            return self.engine_ok
-        return (True, "") if R.resolve_runtime_path() else (False, "ocr_runtime_missing")
+            ok, why = self.engine_ok
+            return {"ok": bool(ok), "why": str(why or "")}
+        ok = bool(R.resolve_runtime_path())
+        return {"ok": ok, "why": "" if ok else "ocr_runtime_missing"}
 
     def _patch_download(self, payload, manifest=None, progress_steps=(), gate=None):
         def fake(url, on_progress=None):
@@ -336,6 +339,63 @@ class LifecycleTests(_Base):
             R.rollback()
         self.assertEqual(ctx.exception.reason, "no_previous_version")
         self.assertEqual(R.status()["version"], "v1")
+
+    def test_status_never_imports_ocr_into_panel_process(self):
+        """红线：status() 只做子进程探测，绝不在当前（面板）进程 import OCR/建模型/改 sys.path。"""
+        import ast
+        src = Path(R.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "status")
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("ocr_engine", alias.name)
+                    self.assertNotIn("rapidocr", alias.name)
+                    self.assertNotIn("cv2", alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotIn("ocr_engine", node.module or "")
+            elif isinstance(node, ast.Call):
+                f = node.func
+                name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+                self.assertNotIn(name, ("_ensure_on_syspath", "available"), name)
+        sys_path_before = list(sys.path)
+        eng_before = getattr(ocr_engine, "_ENGINE", None)
+        ocr_mods_before = tuple(m in sys.modules for m in ("cv2", "rapidocr_onnxruntime"))
+        R._probe_cache_clear()
+        st = R.status()
+        self.assertIn(st["state"], (R.STATE_DISABLED, R.STATE_ENABLED, R.STATE_ERROR))
+        self.assertEqual(sys.path, sys_path_before)
+        self.assertIs(getattr(ocr_engine, "_ENGINE", None), eng_before)
+        self.assertEqual(tuple(m in sys.modules for m in ("cv2", "rapidocr_onnxruntime")), ocr_mods_before)
+
+    def test_probe_command_uses_ocr_probe_flag_not_dash_c_when_frozen(self):
+        """打包态 sys.executable 是 MaskitEngine.exe，绝不能用 `-c`（会被忽略并误启动面板）。"""
+        import subprocess
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0,
+                                                stdout='{"ok": true, "why": ""}\n', stderr="")
+        captured = {}
+
+        def _fake_run(cmd, **kw):
+            captured["cmd"] = list(cmd)
+            return fake_proc
+
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch("subprocess.run", side_effect=_fake_run):
+            res = R._run_probe_subprocess("available", "C:/ocr/site-packages", timeout_s=5)
+        self.assertTrue(res["ok"])
+        cmd = captured["cmd"]
+        self.assertNotIn("-c", cmd, "PyInstaller exe 不支持 -c，会忽略它直接启动面板主进程")
+        self.assertIn("--ocr-probe", cmd)
+        self.assertEqual(cmd[-2:], ["available", "C:/ocr/site-packages"])
+
+    def test_selftest_runs_in_subprocess_without_loading_local_engine(self):
+        """对外 `_selftest()` 走子进程 selftest 模式，不直接在当前进程跑 _selftest_local。"""
+        fake = {"ok": True, "why": R._SELFTEST_TEXT}
+        with mock.patch.object(R, "_run_probe_subprocess", return_value=fake) as m, \
+                mock.patch.object(R, "_selftest_local", side_effect=AssertionError("不应在本地自检")):
+            ok, detail = R._selftest()
+        self.assertTrue(ok)
+        self.assertEqual(m.call_args[0][0], "selftest")
 
     def test_uninstall_disables(self):
         self._install("v1")

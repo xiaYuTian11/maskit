@@ -901,6 +901,18 @@ class EndpointTests(_ExtClientBase):
         # 本机装了 OCR 运行时 → 就绪；没装则 False（两种情况都不允许"开关开着就发图"）
         self.assertEqual(body2["vision_ready"], bool(vr.available()[0]))
 
+    def test_ping_capability_does_not_load_ocr_in_panel_process(self):
+        """扩展每 60s ping 一次：_vision_ready 只能走子进程缓存探测，不能触发面板进程建模型。"""
+        from unittest import mock as _mock
+        self._save_cfg({"multimodal_vision": True, "ocr_engine": "local", "ocr_endpoint": ""})
+        headers = {"X-Shield-Token": self.EXT_TOKEN}
+        import ocr_runtime
+        with _mock.patch.object(ocr_runtime, "engine_probe", return_value={"ok": True, "why": ""}), \
+                _mock.patch.object(vr, "available", side_effect=AssertionError("ping 不得调用进程内 available")):
+            body = self.client.get("/api/ext/ping", headers=headers).get_json()
+        self.assertTrue(body["multimodal"])
+        self.assertTrue(body["vision_ready"])
+
 
 class DocxEmbeddedTests(_ExtClientBase):
     def test_embedded_image_masked_and_counted(self):
