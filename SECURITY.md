@@ -96,7 +96,7 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 | 模型价格目录同步（`price_sync_url`，默认 `mask.ciyuanroute.com`，失败回退 openrouter.ai） | **关** | 仅 GET，不带任何用户数据 | 设置 → 高级 → 价格同步 |
 | 版本检查 / 更新下载（桌面版经 Tauri Updater；Web / Docker 版先由**浏览器**直连 GitHub API，失败再退到**服务端** `/api/update/check`） | **自动**：启动后约 8 秒静默查一次，之后每 6 小时复查；点「检查更新」可立即触发 | 当前版本号 | 无法关闭；仅探测版本号与元数据，不发送任何使用数据，下载仅在点击「安装」后发生 |
 | OCR 组件下载（`github.com/xiaYuTian11/maskit/releases/download/ocr-runtime/`，固定 Pre-release tag） | **关**：仅在设置页点「安装 / 检查更新」时访问 | 多平台清单 `latest-ocr.json` + 组件 zip（GET，不带任何用户数据） | 不点按钮就零出站；清单地址可用 `MASKIT_OCR_MANIFEST_URL` 指向内网镜像；组件启用前必过 sha256 校验 + 真识别自检 |
-| 语义模型下载（内置中文模型 `github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip`；AstrLink 可选后端经 `huggingface.co`，失败回退 `hf-mirror.com`） | **关**：仅在语义识别页点击「下载/更新模型」或开启开关时引导下载（桌面安装包已不内置模型） | 模型压缩包 / 权重文件与校验清单（GET，不带任何用户数据） | 不点下载就零出站；压缩包安装前必过大小与 SHA256 校验；可用 `MASKIT_NER_MODEL_URL` 覆盖内置模型地址、`MASKIT_NER_GH_MIRROR` 指定 GitHub 镜像 |
+| 语义模型下载（内置中文模型 `github.com/xiaYuTian11/maskit/releases/download/v0.3.0/ner_mini_zh.zip`；AstrLink 可选后端经 `huggingface.co` 固定 commit 拉取，失败回退第三方镜像 `hf-mirror.com`） | **关**：仅在语义识别页点击「下载/更新模型」或开启开关时引导下载（桌面安装包已不内置模型）。注意：只要触发下载，直连 HuggingFace 失败后默认会回退 `hf-mirror.com` | 模型压缩包 / 权重文件（GET，不带任何用户数据；内置模型 zip 固定大小与 SHA256，AstrLink 固定 commit 与 5 个本地硬编码 SHA256，**不再下载或信任远端 `CHECKSUMS.json`**） | 不点下载就零出站；所有文件落地前必过本地钉死的大小与 SHA256 校验（镜像字节不符直接拒绝）；可用 `MASKIT_NER_MODEL_URL` 覆盖内置模型地址、`MASKIT_NER_GH_MIRROR` 指定 GitHub 镜像，设 `MASKIT_NER_DISABLE_MIRROR=1` 禁用 `hf-mirror.com` 回退 |
 
 > Web / Docker 版先由浏览器直连 `api.github.com`（该源已在面板 CSP `connect-src` 放行）；
 > 直连失败（浏览器到 GitHub 不通）时退到服务端 `/api/update/check`，源顺序为
@@ -218,7 +218,9 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 | `MASKIT_OCR_ENGINE` | `auto` | OCR 后端偏好（auto/local/http）。`local` 强制本地引擎，`http` 走兼容路径 | 只影响后端选择，不降低任何安全判据 |
 | `MASKIT_OCR_MANIFEST_URL` | 面板注入官方清单地址（`releases/download/ocr-runtime/latest-ocr.json`） | “OCR 组件”下载清单地址（`version`/`url`/`sha256`），空字符串 = 不注入默认、拒绝联网安装 | 组件包必须带 sha256，并在启用前跑一次真识别自检；镜像/内网自建清单时覆盖此变量 |
 | `MASKIT_NER_MODEL_URL` | 空 | 覆盖内置中文语义模型的下载地址（内网镜像/离线分发场景），仅对内置模型生效 | 下载的压缩包仍必须通过内置的大小与 SHA256 校验，校验不过不会安装；只填可信来源 |
-| `MASKIT_NER_GH_MIRROR` | 空 | GitHub 下载镜像前缀（用于内置模型与 AstrLink 后端的 GitHub 资源，自动拼接原地址） | 仅当你信任该镜像时设置；下载内容仍经过大小/SHA256 或 CHECKSUMS 校验 |
+| `MASKIT_NER_GH_MIRROR` | 空 | GitHub 下载镜像前缀（用于内置模型与 AstrLink 后端的 GitHub 资源，自动拼接原地址） | 仅当你信任该镜像时设置；下载内容仍须通过本地硬编码的大小/SHA256 校验 |
+| `MASKIT_NER_DISABLE_MIRROR` | 空（默认启用 `hf-mirror.com` 回退） | 设为 `1` 时禁止 AstrLink 等 HuggingFace 模型在官方源失败后回退到第三方镜像 `hf-mirror.com` | 严格出站合规/企业内网白名单场景建议设为 `1` |
+| `MASKIT_OPENBLAS_THREADS` | 未设置时默认把 `OPENBLAS_NUM_THREADS` 限为 `1` | OpenBLAS 线程数覆盖（避免 numpy/OpenBLAS 按核数预分配约 480 MiB 线程缓冲池；模型推理由 onnxruntime 自有运行时执行） | 显式设置该变量才覆盖默认值 |
 | `MASKIT_OCR_MODEL` | `xiaomi-ocr-0` | OCR 请求里的模型名（走兼容端点/自建网关时换成视觉模型 id） | 与端点/密钥同属一组部署事实；只从环境变量读 |
 | `MASKIT_OCR_API_KEY` | 无 | OCR 服务的 Bearer 密钥（自建网关 / 兼容端点需要时） | **只从环境变量读**：不进 config.json、不进 `/api/config`、不进事件库（与上游 API key 同级） |
 | `MASKIT_OCR_ENDPOINT` | `http://127.0.0.1:8082/v1/chat/completions` | 覆盖配置项 `ocr_endpoint`（图片/文档/PDF 脱敏用的本机 OCR 地址），优先级高于 config.json | **只接受环回地址**（`localhost` / `127.0.0.0/8` / `::1`）；填远端主机时该能力被整体禁用——这个请求的载荷是**图片原件**，允许外发等于开一条绕开脱敏管线的通道 |
@@ -338,6 +340,7 @@ Data Maskit 是一个**本地脱敏代理**：拦截本机 LLM API 请求，敏�
 - Anthropic 服务端检索结果 `web_search_tool_result.content[].encrypted_content`（`web_search_result` 记录）——只锁该密文字段，标题与正文照常扫描。
 - OpenAI Responses `input[]` 里 `type = "reasoning"` 项的 `encrypted_content`——必须是真实数组元素（同名的 `input` 对象不豁免），只锁该密文字段。
 - Gemini `contents[].parts[]`（model 轮）上的 `thoughtSignature` / `thought_signature`——只锁签名本身，`functionCall.args` 里的业务参数与同名键照常扫描。
+- Gemini 经 OpenAI 兼容端点（如 `/v1beta/openai/chat/completions`）返回的 `messages[].tool_calls[].extra_content.google.thought_signature` / `thoughtSignature`（或消息级 `extra_content.google.*`，仅 `assistant`/`model` 角色）——`slot` 作用域只锁该签名字段，同对象兄弟字段、`function.arguments` 业务 JSON 内的同名结构及 user 角色伪造结构一律照常扫描；签名原样上行不扫描，按漏检豁免计入 `signed_blocks_skipped`（依据：https://ai.google.dev/gemini-api/docs/thought-signatures）。
 - LiteLLM `messages[].thinking_blocks[]` 与 OpenRouter `message.reasoning_details[]`（`reasoning.text` 带 `signature`、`reasoning.encrypted` 带 `data`，assistant 轮）——整块不脱敏；`reasoning.summary` 等无签名内容照常扫描。
 - **明确不豁免的位置**（对抗夹具锁死，见 `tests/test_protocol_contracts.py`）：user 轮的同名块、`tool_result` 内嵌块、`tool_use.input` / `functionCall.args` 里的同名键、字符串里内嵌的 JSON、未知协议容器。它们照常扫描——"字段名像"从来不是放行理由。
 - **这是漏检面，如实上报**：命中豁免时计数进 MASK 事件的 `signed_blocks_skipped`（本版起覆盖全部载体），不静默跳过；事件页显示的该数字就是「按协议契约故意未扫」的块数，被豁免块内部不做任何扫描。

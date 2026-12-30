@@ -1648,7 +1648,7 @@ export default function FilesPage() {
                                       {hit.can_keep ? (
                                         <label className="flex shrink-0 items-center gap-1.5 text-[11.5px]">
                                           <Switch
-                                            className="scale-75"
+                                            className="shrink-0"
                                             checked={kept}
                                             onCheckedChange={(v) => setMergedKeep(hit, v)}
                                           />
@@ -2031,7 +2031,7 @@ export default function FilesPage() {
                                           {hit.can_keep ? (
                                             <label className="flex shrink-0 items-center gap-1.5 text-[11.5px]">
                                               <Switch
-                                                className="scale-75"
+                                                className="shrink-0"
                                                 checked={getSingleKeep(hit)}
                                                 onCheckedChange={(v) => setJobKeep(selected.id, hit.hit_id, v)}
                                               />

@@ -56,7 +56,7 @@ export function WindowControls({ maximized = false, focused = true, className }:
       <button
         type="button"
         onClick={() => void windowClose()}
-        title={t('layout.winClose')}
+        title={t('layout.winCloseHint')}
         aria-label={t('layout.winClose')}
         className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-destructive hover:text-destructive-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >

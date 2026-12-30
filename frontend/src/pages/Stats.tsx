@@ -525,7 +525,7 @@ function RankCard({
         </div>
         {onTogglePlain && (
           <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
-            <Switch checked={showPlain} onCheckedChange={onTogglePlain} className="scale-75" />
+            <Switch checked={showPlain} onCheckedChange={onTogglePlain} className="shrink-0" />
             <span className="select-none">{t('stats.showPlain')}</span>
           </label>
         )}

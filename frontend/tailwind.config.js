@@ -64,6 +64,8 @@ module.exports = {
         // 结果 box-shadow: none，卡片完全没有阴影，且变量改了也看不出变化。
         card: 'var(--shadow-card)',
         'card-hover': 'var(--shadow-card-hover)',
+        popover: 'var(--shadow-popover)',
+        modal: 'var(--shadow-modal)',
       },
       fontSize: {
         // 11px 是这套 UI 的「唯一小字号」（脚注/子项/徽章），此前散成 255 处
@@ -72,11 +74,14 @@ module.exports = {
         '2xs': '11px',
       },
       borderRadius: {
-        // radius 阶梯严格递增：sm(8) < md(10) < lg(12) = xl(12)。
-        // 原来的 lg=14 比 xl=12 还大，`rounded-lg` 用在导航项上反而比卡片更圆。
-        lg: 'var(--radius)',
-        md: 'calc(var(--radius) - 2px)',
-        sm: 'calc(var(--radius) - 4px)',
+        // 圆角阶梯严格递增且不撞车（--radius = 12px）：
+        // sm(6) < md(8) < lg(10) < xl(12) < 2xl(16)。
+        // 此前 lg=12 与默认 xl=12 同值，卡片和内部按钮/菜单一样圆，缺少层级。
+        lg: 'calc(var(--radius) - 2px)',
+        md: 'calc(var(--radius) - 4px)',
+        sm: 'calc(var(--radius) - 6px)',
+        xl: 'var(--radius)',
+        '2xl': 'calc(var(--radius) + 4px)',
       },
       fontFamily: {
         sans: [

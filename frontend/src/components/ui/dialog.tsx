@@ -51,7 +51,7 @@ const DialogContent = React.forwardRef<
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
-          "anim-dialog-in fixed left-[50%] top-[50%] z-[58] grid w-[calc(100vw-2rem)] max-w-lg max-h-[90vh] overflow-y-auto translate-x-[-50%] translate-y-[-50%] gap-4 border border-border/80 bg-card p-5 shadow-[0_20px_50px_-12px_rgba(0,0,0,0.22),0_0_0_1px_rgba(0,0,0,0.06)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.08)] sm:rounded-xl",
+          "anim-dialog-in dialog-surface fixed left-[50%] top-[50%] z-[58] flex max-h-[90vh] w-[calc(100vw-2rem)] max-w-lg translate-x-[-50%] translate-y-[-50%] flex-col overflow-hidden rounded-2xl border border-border/70 p-0 shadow-modal",
           className
         )}
         onPointerDownOutside={(event) => {
@@ -70,8 +70,14 @@ const DialogContent = React.forwardRef<
         }}
         {...props}
       >
-        {children}
-        <DialogPrimitive.Close className="absolute right-4 top-4 rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-accent data-[state=open]:text-muted-foreground">
+        {/*
+          外壳 overflow-hidden 固定不滚（同时不改动 children 之间的父子关系，保护 <form> 内 submit）。
+          内层滚动容器负责滚动；DialogHeader / DialogFooter 的 sticky 相对该滚动容器吸顶/吸底。
+        */}
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-x-hidden overflow-y-auto px-5 pt-5 sm:px-6 sm:pt-6 [&>*:last-child:not(.dialog-footer-chrome)]:mb-5 sm:[&>*:last-child:not(.dialog-footer-chrome)]:mb-6">
+          {children}
+        </div>
+        <DialogPrimitive.Close className="absolute right-3.5 top-3.5 z-20 inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent/85 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 disabled:pointer-events-none">
           <X className="h-4 w-4" />
           <span className="sr-only">{tt('common.close')}</span>
         </DialogPrimitive.Close>
@@ -87,7 +93,7 @@ const DialogHeader = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      "flex flex-col space-y-1.5 text-center sm:text-left",
+      "dialog-chrome sticky top-0 z-10 -mx-5 -mt-5 flex flex-col space-y-1.5 rounded-t-2xl border-b border-border/50 px-5 pb-3.5 pr-12 pt-5 text-left sm:-mx-6 sm:-mt-6 sm:px-6 sm:pt-6",
       className
     )}
     {...props}
@@ -101,7 +107,7 @@ const DialogFooter = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      "flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2",
+      "dialog-chrome dialog-footer-chrome sticky bottom-0 z-10 -mx-5 mt-1 flex flex-col-reverse gap-2 border-t border-border/50 px-5 pb-5 pt-3.5 sm:-mx-6 sm:flex-row sm:items-center sm:justify-end sm:px-6 sm:pb-6",
       className
     )}
     {...props}
@@ -116,7 +122,7 @@ const DialogTitle = React.forwardRef<
   <DialogPrimitive.Title
     ref={ref}
     className={cn(
-      "text-lg font-semibold leading-none tracking-tight",
+      "pr-1 text-base font-semibold leading-snug tracking-tight sm:text-lg",
       className
     )}
     {...props}

@@ -38,6 +38,14 @@
 import concurrent.futures
 import io
 import os
+
+# OpenBLAS 内存池收敛：onnxruntime 推理使用自带 MLAS，限制 OpenBLAS 为单线程避免 numpy
+# 导入时预分配大量提交内存；支持 MASKIT_OPENBLAS_THREADS 覆盖。
+if os.environ.get("MASKIT_OPENBLAS_THREADS"):
+    os.environ["OPENBLAS_NUM_THREADS"] = os.environ["MASKIT_OPENBLAS_THREADS"]
+else:
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import threading
 import time
 from dataclasses import dataclass

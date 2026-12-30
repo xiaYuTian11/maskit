@@ -18,6 +18,7 @@ import { Globe, Copy, RefreshCw, AlertTriangle, FileText, CheckCircle2, XCircle 
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Hint } from '@/components/common/Hint'
 import { Button } from '@/components/ui/button'
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Switch } from '@/components/ui/switch'
 import {
   Dialog,
@@ -76,13 +77,13 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
   const copyToken = useCallback(async () => {
     if (!token) return
     try {
-      await navigator.clipboard.writeText(token)
+      // 复用 copyText（带 WebView2 / 非 HTTPS 局域网访问回退），避免 navigator.clipboard 直接抛错
+      await copyText(token)
       toast(t('settings.extBridge.copied'))
     } catch {
-      // 非安全上下文下 clipboard 不可用：退化成提示用户手动点「显示」复制，
-      // 不要静默失败（用户会以为复制成功了）。
+      // 复制不可用：展开明文并提示手动复制，绝不静默失败（用户会以为复制成功了）
       setRevealed(true)
-      toast(t('settings.extBridge.tokenHint'))
+      toast(t('settings.extBridge.tokenHint'), 'warning')
     }
   }, [token, t])
 
@@ -118,6 +119,31 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
       <CardContent className="space-y-4">
         <p className="text-xs leading-relaxed text-muted-foreground">{t('settings.extBridge.desc')}</p>
 
+        {/* 扩展令牌失配提醒：扩展正持旧 token 被 403 拒绝（直通未脱敏）时给出明确指引 */}
+        {ping.data?.token_rejects?.active && (
+          <Alert
+            variant="warning"
+            icon={<AlertTriangle className="h-4 w-4" />}
+            action={
+              <Button
+                size="xs"
+                variant="outline"
+                className="border-warning/40 bg-card/80"
+                disabled={!token}
+                onClick={copyToken}
+              >
+                <Copy className="mr-1 h-3 w-3" />
+                {t('extAuth.copyToken')}
+              </Button>
+            }
+          >
+            <AlertTitle>{t('extAuth.title')}</AlertTitle>
+            <AlertDescription className="text-foreground/85">
+              {tf('extAuth.desc', { count: ping.data.token_rejects.count_recent ?? 0 })}
+            </AlertDescription>
+          </Alert>
+        )}
+
         {/* 总开关 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-1.5 py-2.5">
           <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
@@ -129,7 +155,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
             disabled={saving}
             onCheckedChange={(v) => toggle('ext_bridge_enabled', v)}
             aria-label={t('settings.extBridge.enabled')}
-            className="scale-75"
+            className="shrink-0"
           />
         </div>
 
@@ -191,7 +217,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
             disabled={saving}
             onCheckedChange={(v) => toggle('ext_block_when_engine_down', v)}
             aria-label={t('settings.extBridge.blockWhenDown')}
-            className="scale-75"
+            className="shrink-0"
           />
         </div>
 
@@ -208,7 +234,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
             disabled={saving || !enabled}
             onCheckedChange={(v) => toggle('ext_convert_legacy_office', v)}
             aria-label={t('settings.extBridge.convertLegacyOffice')}
-            className="scale-75"
+            className="shrink-0"
           />
         </div>
 

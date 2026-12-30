@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import {
   Dialog,
   DialogContent,
@@ -757,13 +758,22 @@ export default function SubscriptionPage() {
                     )}
 
                     {!remoteMode && proxyRunning && !subscriptionReady && subCfg.enabled && (Boolean(subErrorRaw) || egressReachable === false || !startingGrace) && (
-                      <div
-                        role="status"
-                        className="flex items-start gap-2 rounded-md border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning-ink"
-                      >
-                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span>{egressReachable === false && !subErrorRaw ? t('subscription.errEgressUnreachable') : subErrorText}</span>
-                      </div>
+                      subData?.egress_degraded ? (
+                        <Alert variant="warning" icon={<AlertTriangle className="h-4 w-4" />}>
+                          <AlertTitle>{t('subscription.egressDegradedTitle')}</AlertTitle>
+                          <AlertDescription className="text-foreground/85">
+                            {t('subscription.egressDegradedDesc')}
+                          </AlertDescription>
+                        </Alert>
+                      ) : (
+                        <div
+                          role="status"
+                          className="flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/[0.07] px-3.5 py-2.5 text-xs text-warning-ink"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{egressReachable === false && !subErrorRaw ? t('subscription.errEgressUnreachable') : subErrorText}</span>
+                        </div>
+                      )
                     )}
 
                     {/* 封装漂移告警：CLI 自动更新可能覆盖托管封装或迁移原生目标 */}

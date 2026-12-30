@@ -15,6 +15,15 @@ Data Maskit 控制面板 - 本地 Flask 服务
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
+import os as _early_os
+
+# OpenBLAS 线程池预分配内存收敛：onnxruntime 推理走自带 MLAS，不依赖 OpenBLAS 多线程。
+# 放在最前面确保早于任何 numpy 懒加载；支持 MASKIT_OPENBLAS_THREADS 显式覆盖。
+if _early_os.environ.get("MASKIT_OPENBLAS_THREADS"):
+    _early_os.environ["OPENBLAS_NUM_THREADS"] = _early_os.environ["MASKIT_OPENBLAS_THREADS"]
+else:
+    _early_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 __version__ = '0.25.0-beta.3'
 import ipaddress
 import json
@@ -367,6 +376,57 @@ EXT_PROTOCOL_VERSION = 1
 # 精确白名单端点有效；API_TOKEN 对全部 /api/* 有效（二选一）。
 # **精确白名单不用前缀**：否则扩展 token 能打到 /api/config、/api/ext/rotate-token。
 _EXT_ENDPOINTS = frozenset({"/api/ext/ping", "/api/ext/mask", "/api/ext/restore", "/api/ext/mask-file", "/api/ext/mask-image", "/api/ext/warn"})
+
+# 扩展令牌失配记录（仅统计带浏览器扩展 Origin 的 403 invalid_token，防普通网页伪造请求误触告警）。
+# 扩展在令牌错误时有 5s 低速探测（AUTH_PROBE_MS），因此近 90s 内仍有新拒绝即代表「当前正在直通」；
+# 用户在扩展设置里改对新 token 后，最迟 90s 自动消退，不需要手动清状态。
+_EXT_TOKEN_REJECTS: list = []
+_EXT_TOKEN_REJECTS_LOCK = threading.Lock()
+_EXT_TOKEN_ACTIVE_WINDOW_S = 90.0
+
+
+def _note_ext_token_reject(path: str) -> None:
+    try:
+        # 用户主动关闭扩展桥接时，请求被 403 拒绝并直通是预期行为，不算「令牌失配」，不记噪
+        if not _ext_cfg_state.get("ext_bridge_enabled"):
+            return
+        origin = request.headers.get("Origin", "") or ""
+        if not (
+            origin.startswith("chrome-extension://")
+            or origin.startswith("moz-extension://")
+            or origin.startswith("safari-web-extension://")
+        ):
+            return
+        now = time.time()
+        with _EXT_TOKEN_REJECTS_LOCK:
+            _EXT_TOKEN_REJECTS.append((now, str(path)))
+            cutoff = now - 600.0
+            while _EXT_TOKEN_REJECTS and _EXT_TOKEN_REJECTS[0][0] < cutoff:
+                _EXT_TOKEN_REJECTS.pop(0)
+            if len(_EXT_TOKEN_REJECTS) > 1000:
+                del _EXT_TOKEN_REJECTS[:-500]
+    except Exception:
+        pass
+
+
+def _ext_token_reject_summary() -> dict:
+    now = time.time()
+    try:
+        with _EXT_TOKEN_REJECTS_LOCK:
+            items = list(_EXT_TOKEN_REJECTS)
+    except Exception:
+        items = []
+    count_10m = len(items)
+    recent = [ts for ts, _p in items if now - float(ts) <= _EXT_TOKEN_ACTIVE_WINDOW_S]
+    last_at = max((float(ts) for ts, _p in items), default=0.0)
+    # 若用户中途主动关闭扩展桥接（直通转为用户主动选择），告警立即消退，不必等满 90s
+    active = bool(recent) and bool(_ext_cfg_state.get("ext_bridge_enabled"))
+    return {
+        "active": active,
+        "count_10m": count_10m,
+        "count_recent": len(recent),
+        "last_at": last_at,
+    }
 
 # 「疑似对话请求但 body 形态不受支持」的上报去重表（见 /api/ext/warn）。
 # 整站漏脱敏时每一发请求都会上报，不去重会把事件页刷满、把真正要看的风险记录挤掉。
@@ -755,6 +815,7 @@ def api_guard():
         # /api/*（精确白名单而非前缀，否则 rotate-token 会被扩展 token 打到）。
         if not (_ext_token_ok(token)
                 or secrets.compare_digest(token.encode("utf-8", "replace"), API_TOKEN.encode("utf-8"))):
+            _note_ext_token_reject(request.path)
             return _guard_reject("invalid_token",
                                  jsonify({"ok": False, "error": "invalid_token",
                                           "message": "无效请求令牌"}))
@@ -900,7 +961,7 @@ _subscription_sync_idle.set()
 _subscription = {"p": None, "generation": 0, "signature": None,
                  "runtime_signature": None, "runtime_egress": "", "egress_source": "",
                  "port": SUBSCRIPTION_PORT, "standby": None,
-                 "last_error": "", "restarts": 0}
+                 "last_error": "", "restarts": 0, "egress_degraded": False}
 lock = threading.Lock()
 # 保护配置的「读-改-写」整体：Flask 默认多线程，/api/config 保存与 load_config
 # 里的迁移写入可能并发。单独的原子写只保证文件不半截，挡不住丢更新
@@ -3854,10 +3915,24 @@ def _mitmdump_argv0():
     干净机器上代理永远起不来，且失败得很安静——端口仍被 503 兜底占着，
     用户看到的是「代理已启动但请求全 503」（SHIELD-NO-MITMDUMP-001）。
 
-    源码态：保留系统 mitmdump，开发时不用先打包就能跑。
+    源码态：优先使用当前 Python 解释器同环境（同 Scripts/bin 目录）的 mitmdump，
+    避免开发机多 Python 版本共存时 PATH 里没有 Scripts 导致 WinError 2，
+    或 PATH 里串到另一个 Python 版本的 mitmdump 而加载错依赖；同环境找不到再回退 PATH。
     """
     if getattr(sys, "frozen", False):
         return [sys.executable, "--mitmdump"]
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates = (
+        [exe_dir / "mitmdump.exe", exe_dir / "Scripts" / "mitmdump.exe"]
+        if sys.platform == "win32" else
+        [exe_dir / "mitmdump"]
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return [str(candidate)]
+        except OSError:
+            continue
     return ["mitmdump"]
 
 
@@ -4267,6 +4342,7 @@ def _stop_subscription_proxy(standby=False, cfg=None):
         _subscription["runtime_signature"] = None
         _subscription["runtime_egress"] = ""
         _subscription["egress_source"] = ""
+        _subscription["egress_degraded"] = False
         if standby and not REMOTE_MODE:
             _subscription["port"] = _subscription_port(cfg)
             try:
@@ -4309,6 +4385,11 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             if egress is None:
                 egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
             eg_url, eg_src, reachable = egress
+            # fail-closed 边界（smoke_subscription.py 锁定契约）：启动/配置同步时出口探活不可达，
+            # 一律拒绝以 upstream 启动并进入 503 blocking standby（避免 CLI 请求在死上游上卡超时），
+            # 由 _subscription_watchdog 按退避间隔自动重试拉起。
+            # 注意与「运行中看门狗」区分：已健康监听的通道在运行中遇到探活瞬时抖动时，
+            # 由 _subscription_watchdog 保持现有监听不重启（见该函数 healthy 分支），不在这里反复横跳。
             if not reachable:
                 raise ValueError("subscription_egress_unreachable")
             listen_host = "0.0.0.0" if _subscription_container_local_allowed() else "127.0.0.1"
@@ -4340,6 +4421,7 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
                     prev_logged = str(_subscription.get("last_logged_error") or "")
                     _subscription.update(signature=signature, runtime_signature=runtime_signature,
                                          runtime_egress=eg_url, egress_source=eg_src,
+                                         egress_degraded=False,
                                          last_error="", last_logged_error="", err_streak=0)
                     if prev_logged:
                         _emit_log(f"[panel] CLI 代理接入通道已恢复（出口 {eg_src or 'direct'}）")
@@ -4387,11 +4469,34 @@ def _subscription_watchdog(generation):
             healthy = _subscription_running() and _subscription["port"] in _listening_port_pids({_subscription["port"]}, fresh=True)
             config_changed = _subscription_restart_signature(cfg) != _subscription.get("signature")
             egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            eg_url, _eg_src, eg_ok = egress
+
+            if healthy and not config_changed and not eg_ok:
+                # 出口 TCP 探活未通 ≠ 运行参数改变：
+                # 1) eg_url 非空且与当前运行上游一致（custom 固定 URL 抖动）：不杀健康监听；
+                # 2) eg_url 为空但当前运行态已有 upstream 出口（auto_unreachable 把 URL 隐藏成 ""）：
+                #    更绝不能按 eg_url="" 重建成 regular 直连（会绕过代理明文出网）！保持原监听并标记降级。
+                cur_egress = str(_subscription.get("runtime_egress") or "")
+                if (eg_url and _subscription_restart_signature(cfg, resolved_url=eg_url) == _subscription.get("runtime_signature")) or (
+                    not eg_url and cur_egress
+                ):
+                    if not _subscription.get("egress_degraded"):
+                        _subscription["egress_degraded"] = True
+                        _emit_log(
+                            "[panel] CLI 代理出口探活暂时未通：保持现有监听与上游配置不重启（fail-closed，"
+                            "不切换直连），待上游恢复自动可用"
+                        )
+                    failures = 0
+                    continue
+
             runtime_changed = (
-                not egress[2] or _subscription_restart_signature(cfg, resolved_url=egress[0])
+                (not eg_ok and not healthy) or _subscription_restart_signature(cfg, resolved_url=eg_url)
                 != _subscription.get("runtime_signature")
             )
             if healthy and not config_changed and not runtime_changed:
+                if _subscription.get("egress_degraded"):
+                    _subscription["egress_degraded"] = False
+                    _emit_log("[panel] CLI 代理接入通道出口代理探活已恢复")
                 failures = 0
                 continue
             failures += 1
@@ -7405,6 +7510,8 @@ def api_status():
         "bundle_root": str(_BUNDLE_ROOT),
         "autostart": bool(cfg.get("autostart", False)),
         "filter_enabled": bool(cfg.get("filter_enabled", True)),
+        # 浏览器扩展令牌失配正在持续发生（近 90s 有扩展源 403 拒绝）→ 首屏提示，避免静默直通
+        "ext_token_reject_active": bool(_ext_token_reject_summary()["active"]),
         "fail_closed": bool(cfg.get("fail_closed", True)),
         "response_scan": bool(cfg.get("response_scan", True)),
         "record_plaintext_words": bool(cfg.get("record_plaintext_words", True)),
@@ -7444,6 +7551,7 @@ def api_status():
         "subscription_running": sub_running,
         "subscription_last_error": sub_runtime["last_error"],
         "subscription_egress": _safe_target(sub_egress_cur),
+        "subscription_egress_degraded": bool(sub_runtime.get("egress_degraded")),
         "last_error": state.get("last_error", ""),
     })
 
@@ -9066,6 +9174,7 @@ def api_ext_ping():
                     # **真正能不能脱敏**：开关开着但 OCR 组件没装/不可用时是 False。
                     # 扩展只认这一个——否则"开关开着、组件没装"会让每张图都被 503 打断。
                     "vision_ready": _vision_ready(),
+                    "token_rejects": _ext_token_reject_summary(),
                     "stats": dict(_EXT_STATS)})
 
 
@@ -11711,8 +11820,82 @@ def _sub_atomic_write_text(dest: Path, text: str, *, encoding="utf-8", newline=N
         raise
 
 
+def _extract_valid_pem_certs(text):
+    """从 PEM 文本提取可通过 DER 解码校验的证书块（按 DER sha256 去重返回规范化 PEM 列表）。
+
+    纯本地解析，失败块直接跳过（永不抛异常）：避免把损坏文本拼进 CA bundle 导致 OpenSSL 整包拒读。
+    """
+    import base64
+    out = []
+    seen = set()
+    pattern = re.compile(
+        r"-----BEGIN " + "CERTIFICATE-----"
+        r"(.*?)-----END " + "CERTIFICATE-----",
+        re.DOTALL,
+    )
+    for m in pattern.finditer(str(text or "")):
+        body = "".join(m.group(1).split())
+        try:
+            der = base64.b64decode(body, validate=True)
+            if not der:
+                continue
+        except Exception:
+            continue
+        digest = hashlib.sha256(der).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        # 64 列换行标准化输出
+        lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+        out.append((("-----BEGIN " + "CERTIFICATE-----\n" + "\n".join(lines)
+                     + "\n-----END " + "CERTIFICATE-----"), digest))
+    return out
+
+
+def _inherited_extra_ca_pem_blocks(existing_text, exclude_paths=()):
+    """收集进程环境中显式配置的额外根证书（企业私有根）中尚未包含在 existing_text 里的证书块。
+
+    为什么必须合并：_build_subscription_env 会把子进程的 SSL_CERT_FILE / NODE_EXTRA_CA_CERTS
+    指向 combined-ca.pem。若用户原先靠 SSL_CERT_FILE / NODE_EXTRA_CA_CERTS 信任公司内网私有根，
+    直接覆盖会让 CLI 访问内网服务时报证书不受信。
+    """
+    exclude = set()
+    for p in exclude_paths:
+        try:
+            exclude.add(os.path.normcase(str(Path(p).resolve())))
+        except Exception:
+            pass
+    try:
+        import certifi
+        exclude.add(os.path.normcase(str(Path(certifi.where()).resolve())))
+    except Exception:
+        pass
+    known = {digest for _pem, digest in _extract_valid_pem_certs(existing_text)}
+    blocks = []
+    for var in ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+        raw = str(os.environ.get(var) or "").strip()
+        if not raw:
+            continue
+        # NODE_EXTRA_CA_CERTS 只支持单文件；SSL_CERT_FILE 等同样是单文件路径
+        try:
+            p = Path(raw).expanduser()
+            if not p.is_file():
+                continue
+            rp = os.path.normcase(str(p.resolve()))
+            if rp in exclude:
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for pem, digest in _extract_valid_pem_certs(text):
+            if digest not in known:
+                known.add(digest)
+                blocks.append((var, pem))
+    return blocks
+
+
 def _ensure_combined_ca():
-    """生成并原子落盘 `<DATA_ROOT>/combined-ca.pem`（标准根 CA + mitmproxy CA）。"""
+    """生成并原子落盘 `<DATA_ROOT>/combined-ca.pem`（标准根 CA + mitmproxy CA + 环境私有根 CA）。"""
     with _sub_fs_lock:
         ok, err = _ensure_ca_cert()
         if not ok:
@@ -11722,14 +11905,21 @@ def _ensure_combined_ca():
         cert_marker = "-----BEGIN " + "CERTIFICATE-----"
         if cert_marker not in ca_text or cert_marker not in root_text:
             raise ValueError("invalid_ca_bundle_content")
-        combined = root_text + "\n\n# Maskit local mitmproxy CA\n" + ca_text + "\n"
         out_path = _combined_ca_path()
+        extra_blocks = _inherited_extra_ca_pem_blocks(
+            root_text + "\n" + ca_text, exclude_paths=(out_path, CA_CERT),
+        )
+        combined = root_text + "\n\n# Maskit local mitmproxy CA\n" + ca_text + "\n"
+        if extra_blocks:
+            combined += "\n# Inherited extra root CAs from environment\n"
+            combined += "\n".join(pem for _src, pem in extra_blocks) + "\n"
         _sub_atomic_write_text(out_path, combined, encoding="utf-8", newline="\n")
         raw_bytes = out_path.read_bytes()
         return {
             "path": str(out_path),
             "sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "size": len(raw_bytes),
+            "extra_ca_count": len(extra_blocks),
         }
 
 
@@ -11795,6 +11985,11 @@ def _build_subscription_env(combined_ca_path, cli=None):
         env[str(key)] = str(tpl).replace("{ca}", ca_str)
 
     # PowerShell snippet: NO_PROXY 用运行时条件追加，避免覆盖用户已设置的清单
+    # 注意：必须在 ps_lines 覆盖 SSL_CERT_FILE / NODE_EXTRA_CA_CERTS 之前，先捕获会话原有 CA 路径！
+    ps_capture_lines = [
+        "$__maskitPrevSslCa = $env:SSL_CERT_FILE",
+        "$__maskitPrevNodeCa = $env:NODE_EXTRA_CA_CERTS",
+    ]
     ps_lines = []
     for key, value in env.items():
         if key in ("NO_PROXY", "no_proxy"):
@@ -11814,8 +12009,33 @@ def _build_subscription_env(combined_ca_path, cli=None):
         else:
             ps_lines.append(f"$env:{key} = '{str(value).replace(chr(39), chr(39) * 2)}'")
     ps = "powershell" if sys.platform == "win32" else "pwsh"
+    # 交互式 PowerShell 片段在子进程内执行：若用户当前终端会话里另设了 SSL_CERT_FILE 或
+    # NODE_EXTRA_CA_CERTS（例如刚 export 的企业私有 CA，晚于面板进程启动），在运行 CLI 前
+    # 将其 PEM 块临时拼进会话合并文件并在 CLI 退出后清理，避免覆盖后丢失私有根。
+    # 无其它 CA 文件时不做任何事（零临时文件）。
+    ps_session_ca_lines = [
+        "$__maskitCombinedCa = $env:SSL_CERT_FILE",
+        "$__maskitSessionCa = $null",
+        "try {",
+        "  $__maskitExtraFiles = @($__maskitPrevSslCa, $__maskitPrevNodeCa) | Where-Object { $_ -and $_ -ne $__maskitCombinedCa -and (Test-Path -LiteralPath $_) }",
+        "  if ($__maskitExtraFiles.Count -gt 0 -and (Test-Path -LiteralPath $__maskitCombinedCa)) {",
+        "    $__maskitParts = @([IO.File]::ReadAllText($__maskitCombinedCa))",
+        "    foreach ($__f in $__maskitExtraFiles) { $__maskitParts += [IO.File]::ReadAllText($__f) }",
+        "    $__maskitSessionCa = Join-Path $env:TEMP ('maskit-session-ca-' + [guid]::NewGuid().ToString('N') + '.pem')",
+        "    [IO.File]::WriteAllText($__maskitSessionCa, ($__maskitParts -join \"`n\"), (New-Object System.Text.UTF8Encoding($false)))",
+        "    $env:SSL_CERT_FILE = $__maskitSessionCa",
+        "    $env:NODE_EXTRA_CA_CERTS = $__maskitSessionCa",
+        "  }",
+        "  & __MASKIT_CLI__",
+        "} finally {",
+        "  if ($__maskitSessionCa -and (Test-Path -LiteralPath $__maskitSessionCa)) { Remove-Item -LiteralPath $__maskitSessionCa -Force -ErrorAction SilentlyContinue }",
+        "}",
+    ]
     snippets = {
-        "powershell": ps + " -NoProfile -Command {\n  " + "\n  ".join(ps_lines) + "\n  & __MASKIT_CLI__\n}",
+        "powershell": (
+            ps + " -NoProfile -Command {\n  " + "\n  ".join(ps_capture_lines)
+            + "\n  " + "\n  ".join(ps_lines) + "\n  " + "\n  ".join(ps_session_ca_lines) + "\n}"
+        ),
     }
 
     # CMD snippet: 延迟展开下条件追加 NO_PROXY；Windows cmd 环境变量大小写不敏感
@@ -13007,6 +13227,7 @@ def api_subscription_status():
         "effective_egress": _safe_target(eg_url),
         "egress_source": eg_src,
         "egress_reachable": eg_ok,
+        "egress_degraded": bool(runtime.get("egress_degraded")),
         "ca_cert_exists": CA_CERT.exists(),
         "combined_ca_path": str(comb),
         "combined_ca_exists": comb_exists,

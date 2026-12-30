@@ -60,6 +60,16 @@
       0 0 0 0.5px rgb(0 0 0 / 0.08),
       0 2px 6px rgb(0 0 0 / 0.08),
       0 14px 28px -10px rgb(0 0 0 / 0.16);
+    --shadow-popover:
+      inset 0 1px 0 0 rgb(255 255 255 / 0.85),
+      0 0 0 1px rgb(0 0 0 / 0.06),
+      0 8px 24px -8px rgb(0 0 0 / 0.18),
+      0 2px 6px -2px rgb(0 0 0 / 0.08);
+    --shadow-modal:
+      inset 0 1px 0 0 rgb(255 255 255 / 0.9),
+      0 0 0 1px rgb(15 23 42 / 0.07),
+      0 24px 64px -16px rgb(15 23 42 / 0.26),
+      0 8px 24px -8px rgb(15 23 42 / 0.12);
   }
 
   [data-theme='dark'] {
@@ -113,6 +123,16 @@
       0 0 0 0.5px rgb(255 255 255 / 0.10),
       0 2px 6px rgb(0 0 0 / 0.5),
       0 16px 36px -14px rgb(0 0 0 / 0.8);
+    --shadow-popover:
+      inset 0 1px 0 0 rgb(255 255 255 / 0.10),
+      0 0 0 1px rgb(255 255 255 / 0.08),
+      0 12px 32px -8px rgb(0 0 0 / 0.65),
+      0 4px 12px -4px rgb(0 0 0 / 0.45);
+    --shadow-modal:
+      inset 0 1px 0 0 rgb(255 255 255 / 0.12),
+      0 0 0 1px rgb(255 255 255 / 0.09),
+      0 32px 80px -20px rgb(0 0 0 / 0.85),
+      0 12px 28px -10px rgb(0 0 0 / 0.6);
   }
 }
 
@@ -235,12 +255,22 @@ html.is-page-hidden *::after {
 /* toast 入场动画 */
 @keyframes toast-in {
   from {
-    transform: translateY(8px);
+    transform: translateY(-8px) scale(0.98);
     opacity: 0;
   }
   to {
     transform: none;
     opacity: 1;
+  }
+}
+@keyframes toast-out {
+  from {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: translateX(12px) scale(0.98);
+    opacity: 0;
   }
 }
 
@@ -377,6 +407,90 @@ details[open] > summary .chev {
 }
 [data-theme='dark'] .has-custom-bg .vibrancy {
   background-color: hsl(var(--card) / 0.68);
+}
+
+/* ===== 弹窗玻璃材质与吸顶/吸底铬层 =====
+   弹窗外壳本身 overflow:hidden 不滚动，内容在内部 .dialog-scroll 中滚动：
+   - 关闭按钮在外壳上 absolute，永远固定在右上角；
+   - DialogHeader / DialogFooter 用 sticky + 负 margin 抵消 .dialog-scroll 的内边距，
+     配合 .dialog-chrome 的毛玻璃底，下方文字滚动到标题/按钮后面时不会糊字。 */
+.dialog-surface {
+  background-color: hsl(var(--card));
+  background-image: linear-gradient(180deg, hsl(0 0% 100% / 0.03) 0%, transparent 120px);
+}
+.dialog-chrome {
+  background-color: hsl(var(--card) / 0.94);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+}
+.has-custom-bg .dialog-surface {
+  background-color: hsl(var(--card) / 0.88);
+  backdrop-filter: blur(26px) saturate(170%);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+}
+.has-custom-bg .dialog-chrome {
+  background-color: hsl(var(--card) / 0.84);
+}
+
+/* 玻璃浮层（Toast / 外观面板等）：不受 .has-custom-bg 实底覆盖影响的可读材质 */
+.glass-overlay {
+  background-color: hsl(var(--popover) / 0.94);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+}
+
+/* 减少透明度偏好 / 高对比需求回退：关闭所有实时毛玻璃，回退为纯实底 */
+@media (prefers-reduced-transparency: reduce) {
+  .vibrancy,
+  .has-custom-bg .vibrancy,
+  .has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card),
+  .dialog-surface,
+  .dialog-chrome,
+  .glass-overlay {
+    background-color: hsl(var(--card)) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .dialog-chrome,
+  .glass-overlay {
+    background-color: hsl(var(--popover)) !important;
+  }
+}
+
+/* 外观面板原生滑块样式：精致、可访问、键盘可操作 */
+.glass-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: hsl(var(--muted));
+  outline: none;
+  cursor: pointer;
+}
+.glass-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: hsl(var(--primary));
+  border: 2px solid hsl(var(--card));
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
+  transition: transform 120ms ease;
+}
+.glass-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+.glass-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.35);
+}
+.glass-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: hsl(var(--primary));
+  border: 2px solid hsl(var(--card));
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
 }
 
 /* ===== 顶栏赞助入口（静态高亮，不跑常驻无限动画） =====

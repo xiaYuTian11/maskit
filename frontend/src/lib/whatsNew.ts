@@ -64,7 +64,7 @@ export interface FeatureHighlight {
   navId?: string
   settingsTab?: string
   targetId: string
-  icon: 'files' | 'visual' | 'subscription'
+  icon: 'files' | 'visual' | 'subscription' | 'appearance' | 'search'
   titleKey: string
   descKey: string
 }
@@ -80,6 +80,28 @@ export interface SpotlightPayload {
 }
 
 export const WHATS_NEW_ITEMS: FeatureHighlight[] = [
+  {
+    id: 'liquid-glass-appearance',
+    since: '0.25.0-beta.3',
+    route: '/settings?tab=appearance',
+    navId: 'settings',
+    settingsTab: 'appearance',
+    targetId: 'settings-appearance-card',
+    icon: 'appearance',
+    titleKey: 'whatsNew.item.appearance.title',
+    descKey: 'whatsNew.item.appearance.desc',
+  },
+  {
+    id: 'adv-settings-search',
+    since: '0.25.0-beta.3',
+    route: '/settings?tab=advanced',
+    navId: 'settings',
+    settingsTab: 'advanced',
+    targetId: 'adv-settings-search-card',
+    icon: 'search',
+    titleKey: 'whatsNew.item.advSearch.title',
+    descKey: 'whatsNew.item.advSearch.desc',
+  },
   {
     id: 'subscription-channel',
     since: '0.22.1',

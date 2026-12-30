@@ -19,6 +19,14 @@ import json
 import logging
 import os
 import re
+
+# OpenBLAS 默认按核数预分配线程内存池（实测 import numpy 后单进程 Private Bytes 增加约 480MB），
+# 本模块推理由 onnxruntime 自带 MLAS 完成、numpy 仅做数组容器，限制为 1 可大幅省内存且不慢。
+# numpy 在本文件函数内懒加载，这里模块顶部设置必定早于它；支持 MASKIT_OPENBLAS_THREADS 覆盖。
+if os.environ.get("MASKIT_OPENBLAS_THREADS"):
+    os.environ["OPENBLAS_NUM_THREADS"] = os.environ["MASKIT_OPENBLAS_THREADS"]
+else:
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import shutil
 import sys
 import tempfile
@@ -99,11 +107,159 @@ NER_BACKENDS = {
         "recommended": False,
         "source": {
             "type": "hf",
-            "base": "https://huggingface.co/QuantumNous/astrlink-guard/resolve/main/int8/",
-            "checksums": "CHECKSUMS.json",
+            # 钉死官方 commit（2026-12-30 从官方 HuggingFace 下载真实字节逐一重算 SHA-256 实测核验一致），
+            # 不用可变的 main 分支，也不下载/信任远端 CHECKSUMS.json 同源自证。
+            "base": "https://huggingface.co/QuantumNous/astrlink-guard/resolve/7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4/int8/",
+            "revision": "7216b6a3b897ef903d4b1ba367ae6fb95b0fa5e4",
+        },
+        # 运行必需 5 文件（与 info["files"] 一一对应，保持存量已安装目录识别兼容）。
+        # 信任根硬编码在本地代码：即便回退到 hf-mirror 镜像下载，字节哈希不符也会直接拒绝。
+        "pinned_files": {
+            "model_int8.onnx": {
+                "size": 330781,
+                "sha256": "0a070d3113615e33ba3b84d6bd486f663a377c04c4b056e7381732179f51832a",
+            },
+            "model_int8.onnx_data": {
+                "size": 37124608,
+                "sha256": "0ba34216ceead01e0ae2dfd8e46d52b67e7aee80b04f722d9b758613a91c0067",
+            },
+            "config.json": {
+                "size": 1804,
+                "sha256": "2c20003590d642e273c03c4c7c82d9849fa75f64bf29a71ec0a0c9a20ba4a150",
+            },
+            "tokenizer.json": {
+                "size": 1502881,
+                "sha256": "0cf3b235ef125658015a6c8026a5fe6f28088bf825101a990ec18a10200feef4",
+            },
+            "labels.json": {
+                "size": 768,
+                "sha256": "1a81b6cdcedbc8481b956109df303a84fbbef84cc2229bf3a26c80237dc1f120",
+            },
         },
     },
 }
+
+
+# ── 跨进程迁移 / 替换互斥与原子换名工具 ─────────────────────────────────────────
+# 为什么必须跨进程：冻结桌面态下 panel 主进程与 mitmdump 子进程都会 import ner_engine
+# 并执行模块级模型迁移。若不加跨进程锁，两个进程会同时搬 98MB 目录、互相 rmtree/rename。
+@contextlib.contextmanager
+def _model_dir_file_lock(lock_path: Path, exclusive: bool = True, timeout_s: float = 20.0):
+    """对指定 lock 文件加跨进程锁（Windows msvcrt / POSIX fcntl），进程内另由线程锁串行化。
+
+    timeout_s < 0 表示非阻塞试一次：抢不到立即抛 TimeoutError。
+    锁文件保留不删除（避免 unlink 已加锁文件的 inode 竞争）。
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    deadline = time.monotonic() + (0.0 if timeout_s < 0 else timeout_s)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    flag = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                    fcntl.flock(fd, flag | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if timeout_s < 0 or time.monotonic() >= deadline:
+                    raise TimeoutError("model_dir_lock_busy")
+                time.sleep(0.1)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+_SWAP_THREAD_LOCK = threading.RLock()
+
+
+def _unique_backup_path(target: Path) -> Path:
+    """毫秒时间戳 + 随机后缀的备份名，绝不与现存目录重名。"""
+    for _ in range(50):
+        cand = target.with_name("%s.bak-%d-%s" % (target.name, int(time.time() * 1000), os.urandom(3).hex()))
+        if not cand.exists():
+            return cand
+    return target.with_name("%s.bak-%s" % (target.name, os.urandom(8).hex()))
+
+
+def _rename_with_retry(src: Path, dst: Path, attempts: int = 8):
+    """目录换名短退避重试（Windows 杀软/索引器瞬时占用 WinError 5/32 自愈）。"""
+    last = None
+    for i in range(attempts):
+        try:
+            src.rename(dst)
+            return
+        except OSError as e:
+            last = e
+            time.sleep(0.05 * (i + 1))
+    if last is not None:
+        raise last
+
+
+def _cleanup_stale_backups(target: Path) -> int:
+    """清理同模型前缀的陈旧 `.bak-*` 备份目录（仅在目标已完整就位后调用）。"""
+    removed = 0
+    try:
+        candidates = list(target.parent.glob(target.name + ".bak-*"))
+    except Exception:
+        return 0
+    for b in candidates:
+        try:
+            if b.is_dir():
+                shutil.rmtree(b)
+            else:
+                b.unlink(missing_ok=True)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def _swap_directory_in_place(stage: Path, target: Path):
+    """把已校验的 stage 目录换名替换 target。
+
+    - 只有本次确实执行了 target -> backup 且回滚前 target 不存在时才回滚该 backup，
+      绝不把历史遗留 .bak 误当本次备份还原；
+    - 换名成功并确认 target 完整后，再清理本次 backup 与历史陈旧 .bak-*。
+    """
+    backup = None
+    swapped_old = False
+    if target.exists():
+        backup = _unique_backup_path(target)
+        _rename_with_retry(target, backup)
+        swapped_old = True
+    try:
+        _rename_with_retry(stage, target)
+    except Exception:
+        if swapped_old and backup is not None and backup.is_dir() and not target.exists():
+            try:
+                _rename_with_retry(backup, target)
+            except Exception:
+                pass
+        raise
+    # 新目录已就位：清理本次备份和历史陈旧备份（失败不影响主流程）
+    _cleanup_stale_backups(target)
+
 
 
 def _backend_dir(backend):
@@ -116,8 +272,13 @@ def _backend_dir(backend):
     return installed
 
 
+_MIGRATE_LOCK_FILE = ".migrate-models.lock"
+_INSTALL_LOCK_FILE = ".install-models.lock"
+_MIGRATING_LOCAL = {"active": False}
+
+
 def _migrate_legacy_bundled_models(legacy_root, install_root):
-    """把旧版安装包里自带的模型搬到用户数据目录（一次性）。
+    """把旧版安装包里自带的模型搬到用户数据目录（一次性，跨进程互斥 + 安装互斥）。
 
     0.25 起桌面安装包不再携带 NER 模型（改按需下载到数据目录）。NSIS 覆盖升级
     是 /UPDATE 模式、不先卸载旧版，旧模型仍留在 `_internal/models/<dir>`；
@@ -128,47 +289,54 @@ def _migrate_legacy_bundled_models(legacy_root, install_root):
     moved = []
     legacy_root = Path(legacy_root)
     install_root = Path(install_root)
-    for backend, info in NER_BACKENDS.items():
-        legacy = legacy_root / info["dir"]
-        target = install_root / info["dir"]
-        if not all((legacy / f).is_file() for f in info["files"]):
-            continue
-        if all((target / f).is_file() for f in info["files"]):
-            # 目标目录已完整（用户之前下载过）：只清理旧版残留，回收安装目录空间。
+    with _INSTALL_STATE_LOCK:
+        if _INSTALL_STATE["active"]:
+            # 面板正在下载模型：迁移不与其争用目标目录，下次启动再迁（旧目录仍在可兜底）。
+            return []
+    try:
+        # 非阻塞跨进程迁移锁：另一进程正在迁移时本进程直接返回，靠 _backend_dir 的
+        # legacy bundled 兜底路径读取旧模型，绝不并发搬同一批文件。
+        with _model_dir_file_lock(install_root / _MIGRATE_LOCK_FILE, exclusive=True, timeout_s=-1):
+            _MIGRATING_LOCAL["active"] = True
             try:
-                shutil.rmtree(legacy)
-            except Exception:
-                pass
-            continue
-        tmp = None
-        backup = None
-        try:
-            install_root.mkdir(parents=True, exist_ok=True)
-            tmp = Path(tempfile.mkdtemp(prefix=".migrate-%s-" % info["dir"], dir=str(install_root)))
-            for fname in info["files"]:
-                shutil.copy2(legacy / fname, tmp / fname)
-            if target.exists():
-                backup = target.with_name("%s.bak-%d" % (target.name, int(time.time())))
-                shutil.rmtree(backup, ignore_errors=True)
-                target.rename(backup)
-            try:
-                tmp.rename(target)
-            except Exception:
-                if backup is not None and backup.exists() and not target.exists():
-                    backup.rename(target)
-                raise
-            if backup is not None:
-                shutil.rmtree(backup, ignore_errors=True)
-            moved.append(backend)
-            try:
-                shutil.rmtree(legacy)
-            except Exception:
-                pass
-        except Exception as e:  # noqa: BLE001 —— 迁移失败不能阻断导入
-            _logger.warning("NER 旧内置模型迁移失败（保留旧目录继续兜底）：%s", e)
-        finally:
-            if tmp is not None and tmp.exists():
-                shutil.rmtree(tmp, ignore_errors=True)
+                with _model_dir_file_lock(install_root / _INSTALL_LOCK_FILE, exclusive=True, timeout_s=30):
+                    with _SWAP_THREAD_LOCK:
+                        for backend, info in NER_BACKENDS.items():
+                            legacy = legacy_root / info["dir"]
+                            target = install_root / info["dir"]
+                            if not all((legacy / f).is_file() for f in info["files"]):
+                                continue
+                            if all((target / f).is_file() for f in info["files"]):
+                                # 目标目录已完整（用户之前下载过）：只清理旧版残留，回收安装目录空间。
+                                try:
+                                    shutil.rmtree(legacy)
+                                except Exception:
+                                    pass
+                                continue
+                            tmp = None
+                            try:
+                                install_root.mkdir(parents=True, exist_ok=True)
+                                tmp = Path(tempfile.mkdtemp(prefix=".migrate-%s-" % info["dir"], dir=str(install_root)))
+                                stage = tmp / "stage"
+                                stage.mkdir()
+                                for fname in info["files"]:
+                                    shutil.copy2(legacy / fname, stage / fname)
+                                _swap_directory_in_place(stage, target)
+                                moved.append(backend)
+                                try:
+                                    shutil.rmtree(legacy)
+                                except Exception:
+                                    pass
+                            except Exception as e:  # noqa: BLE001 —— 迁移失败不能阻断导入
+                                _logger.warning("NER 旧内置模型迁移失败（保留旧目录继续兜底）：%s", e)
+                            finally:
+                                if tmp is not None and tmp.exists():
+                                    shutil.rmtree(tmp, ignore_errors=True)
+            finally:
+                _MIGRATING_LOCAL["active"] = False
+    except TimeoutError:
+        # 另一进程正在执行迁移：本进程安静退出，由 _backend_dir 兜底读取旧目录
+        return []
     return moved
 
 
@@ -466,15 +634,27 @@ def _install_update(**kw):
 def install_status():
     """当前/最近一次模型下载状态快照（纯数据）。"""
     with _INSTALL_STATE_LOCK:
-        return dict(_INSTALL_STATE)
+        st = dict(_INSTALL_STATE)
+    st["migrating"] = bool(_MIGRATING_LOCAL.get("active"))
+    return st
 
 
 def _install_begin(name, info):
     with _INSTALL_STATE_LOCK:
         if _INSTALL_STATE["active"]:
             raise RuntimeError("已有 NER 模型下载任务在进行中")
+        if _MIGRATING_LOCAL.get("active"):
+            raise RuntimeError("正在迁移旧版内置模型，请稍后重试")
+        pinned = (info or {}).get("pinned_files") or {}
+        total_size = 0
+        if pinned:
+            for meta in pinned.values():
+                try:
+                    total_size += int((meta or {}).get("size") or 0)
+                except (TypeError, ValueError):
+                    pass
         try:
-            size = int((info.get("source") or {}).get("size") or 0)
+            size = total_size or int((info.get("source") or {}).get("size") or 0)
         except (TypeError, ValueError):
             size = 0
         _INSTALL_STATE.update({
@@ -495,10 +675,14 @@ def _install_finish(ok, error=""):
 
 
 def _download_candidates(url):
-    """候选下载地址：显式覆盖 > 原始地址 > GitHub 镜像 > HF 镜像。
+    """候选下载地址：显式覆盖 > 原始官方地址 > GitHub 镜像 > HF 镜像（hf-mirror.com）。
 
-    镜像只在用户显式设置环境变量时启用，不内置任何第三方代理域名（出站清单
-    默认仍只有 GitHub / HuggingFace 两个官方源）。
+    说明（口径与代码一致）：
+    - GitHub 第三方镜像仅在用户显式设置 `MASKIT_NER_GH_MIRROR` 时启用；
+    - HuggingFace 默认附带 `https://hf-mirror.com` 作为中国大陆网络回退源，企业/严格出站
+      场景可设 `MASKIT_NER_DISABLE_MIRROR=1` 关闭它（出站清单已在 SECURITY.md 登记）；
+    - 镜像只提供公开模型字节，信任根是本地硬编码 SHA256/size（pinned_files / source.sha256），
+      镜像字节若被篡改会在落地前被哈希校验直接拒绝。
     """
     urls = [url]
     builtin_url = NER_BACKENDS[BACKEND_BUILTIN]["source"]["url"]
@@ -508,7 +692,8 @@ def _download_candidates(url):
     mirror = (os.environ.get("MASKIT_NER_GH_MIRROR") or "").strip()
     if mirror and "github.com/" in url:
         urls.append(mirror.rstrip("/") + "/" + url)
-    if "huggingface.co" in url:
+    disable_hf_mirror = str(os.environ.get("MASKIT_NER_DISABLE_MIRROR") or "").strip().lower() in ("1", "true", "yes", "on")
+    if "huggingface.co" in url and not disable_hf_mirror:
         urls.append(url.replace("https://huggingface.co", "https://hf-mirror.com", 1))
     return urls
 
@@ -557,6 +742,27 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _verify_pinned_files(stage: Path, info: dict) -> None:
+    """按本地钉死清单校验模型文件大小与 SHA256（fail-closed：缺清单或缺哈希一律拒绝）。"""
+    pinned = info.get("pinned_files") or {}
+    for filename in info["files"]:
+        meta = pinned.get(filename)
+        if not isinstance(meta, dict):
+            raise ValueError("模型文件缺少本地钉死校验信息：%s" % filename)
+        dest = stage / filename
+        if not dest.is_file():
+            raise ValueError("模型包缺少文件：%s" % filename)
+        expected_size = int(meta.get("size") or 0)
+        expected_sha = str(meta.get("sha256") or "").strip().lower()
+        if not expected_sha or expected_size <= 0:
+            raise ValueError("模型文件钉死校验值不完整：%s" % filename)
+        if expected_size and dest.stat().st_size != expected_size:
+            raise ValueError("模型文件校验失败：%s 大小不符" % filename)
+        digest = _file_sha256(dest).lower()
+        if digest != expected_sha:
+            raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
+
+
 def _install_backend_inner(name, info):
     """下载/校验/解压到 DATA_ROOT/ner-models，成功后再原子替换（不含状态机）。"""
     global _INIT_FAILED, _LAST_ERROR
@@ -564,7 +770,6 @@ def _install_backend_inner(name, info):
     tmp = Path(tempfile.mkdtemp(prefix=".download-%s-" % name, dir=str(_INSTALL_ROOT)))
     stage = tmp / "stage"
     stage.mkdir()
-    backup = None
     target = _INSTALL_ROOT / info["dir"]
     try:
         src = info["source"]
@@ -585,10 +790,39 @@ def _install_backend_inner(name, info):
                 raise ValueError("模型包校验失败：SHA256 不符")
             _install_update(phase="extract")
             _safe_extract_zip(archive, stage)
+        elif info.get("pinned_files"):
+            # 信任根在本地代码：不下载、不信任远端 CHECKSUMS.json（避免同源自证与 TOCTOU），
+            # 直接按钉死 commit 拉取 5 个必需文件并按本地 pin 逐一校验。
+            pinned = info["pinned_files"]
+            try:
+                total_bytes = sum(int((pinned.get(f) or {}).get("size") or 0) for f in info["files"])
+            except (TypeError, ValueError):
+                total_bytes = 0
+            done_bytes = 0
+            for filename in info["files"]:
+                dest = stage / filename
+                base_done = done_bytes
+
+                def _on_file_progress(read, _total, _base=base_done):
+                    _install_update(phase="download", bytes=min(total_bytes or _base + read, _base + read),
+                                    total=total_bytes)
+
+                _download_file(src["base"] + filename, dest, progress=_on_file_progress)
+                _install_update(phase="verify", bytes=base_done, total=total_bytes)
+                meta = pinned.get(filename) or {}
+                expected_size = int(meta.get("size") or 0)
+                expected_sha = str(meta.get("sha256") or "").strip().lower()
+                if expected_size and dest.stat().st_size != expected_size:
+                    raise ValueError("模型文件校验失败：%s 大小不符" % filename)
+                if not expected_sha or _file_sha256(dest).lower() != expected_sha:
+                    raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
+                done_bytes += (dest.stat().st_size or expected_size)
+            _install_update(phase="verify", bytes=done_bytes, total=total_bytes)
         else:
+            # 兼容未来自定义非 pin source：也必须 fail-closed 要求每个文件都有明确 sha256。
             _install_update(phase="download")
             checksums_path = stage / "CHECKSUMS.json"
-            _download_file(src["base"] + src["checksums"], checksums_path)
+            _download_file(src["base"] + str(src.get("checksums") or "CHECKSUMS.json"), checksums_path)
             checksums = json.loads(checksums_path.read_text(encoding="utf-8"))
             for filename in info["files"]:
                 dest = stage / filename
@@ -597,36 +831,26 @@ def _install_backend_inner(name, info):
                     progress=lambda read, total: _install_update(
                         phase="download", bytes=read, total=int(total or 0)))
                 meta = checksums.get(filename) or {}
+                if not meta.get("sha256"):
+                    raise ValueError("模型文件缺少远端 SHA256 声明（fail-closed）：%s" % filename)
                 if meta.get("size") and dest.stat().st_size != int(meta["size"]):
                     raise ValueError("模型文件校验失败：%s 大小不符" % filename)
-                if meta.get("sha256"):
-                    digest = _file_sha256(dest)
-                    if digest != str(meta["sha256"]):
-                        raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
+                digest = _file_sha256(dest).lower()
+                if digest != str(meta["sha256"]).lower():
+                    raise ValueError("模型文件校验失败：%s SHA256 不符" % filename)
         missing = [f for f in info["files"] if not (stage / f).is_file()]
         if missing:
             raise ValueError("模型包缺少文件：%s" % "、".join(missing))
         _install_update(phase="replace")
-        if target.exists():
-            backup = target.with_name("%s.bak-%d" % (target.name, int(time.time())))
-            target.rename(backup)
-        try:
-            stage.rename(target)
-        except Exception:
-            if backup is not None and backup.exists() and not target.exists():
-                backup.rename(target)      # 新模型上不了，把旧的换回去
-            raise
-        if backup:
-            shutil.rmtree(backup, ignore_errors=True)
+        # 跨进程安装互斥锁：与旧版模型迁移共用同一把排他锁，避免迁移/安装并发改名目标目录。
+        with _model_dir_file_lock(_INSTALL_ROOT / _INSTALL_LOCK_FILE, exclusive=True, timeout_s=30):
+            with _SWAP_THREAD_LOCK:
+                _swap_directory_in_place(stage, target)
         # 装完立即解除「模型文件缺失」的失败态（否则用户装完不重启永远看不到效果）。
         if name == _REQUESTED_BACKEND:
             _INIT_FAILED = False
             _LAST_ERROR = ""
         return {"ok": True, "backend": name, "dir": str(target)}
-    except Exception:
-        if backup and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

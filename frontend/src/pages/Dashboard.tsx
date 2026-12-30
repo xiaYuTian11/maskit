@@ -20,11 +20,10 @@ import {
   Zap,
   Coins,
   AlertCircle,
-  AlertTriangle,
   Globe,
-  X,
   Clock,
   ArrowRight,
+  ChevronRight,
   Gauge,
   Loader2,
   LockKeyhole,
@@ -44,6 +43,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
+import { RiskToggleConfirmDialog, type PendingRiskToggle } from '@/components/common/RiskToggleConfirmDialog'
+import { riskConfirmDescKey } from '@/lib/risk-toggle'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { cn, formatCompactNumber, formatTokensShort, formatBytes, formatPercent } from '@/lib/utils'
@@ -58,6 +60,16 @@ import { isTauri } from '@/lib/shield-fetch'
 import { setAutostartTauri } from '@/lib/tauri'
 import dayjs from 'dayjs'
 
+
+/** 将引擎原始报错归类为人话标题（原始串折叠在技术详情里，不再 truncate 一整行让人看不懂） */
+function classifyEngineErrorKey(raw: string): string {
+  const s = String(raw || '').toLowerCase()
+  if (/timeout|timed out|超时/.test(s)) return 'dash.errCategoryTimeout'
+  if (/401|403|unauthorized|forbidden|api[_ -]?key|token|auth/.test(s)) return 'dash.errCategoryAuth'
+  if (/eaddrinuse|address already in use|10048|port|端口/.test(s)) return 'dash.errCategoryPort'
+  if (/econnrefused|connection refused|econnreset|network|unreachable|socket|getaddrinfo|ssl|tls|网络/.test(s)) return 'dash.errCategoryNetwork'
+  return 'dash.errCategoryGeneric'
+}
 
 /** 运行时长格式化：秒 → HH:MM:SS */
 function formatUptime(sec: number): string {
@@ -249,7 +261,10 @@ export default function Dashboard() {
     }
   }
 
-  const toggle = async (key: string, v: boolean) => {
+  const [pendingRisk, setPendingRisk] = useState<PendingRiskToggle | null>(null)
+  const [errDetailOpen, setErrDetailOpen] = useState(false)
+
+  const performToggle = async (key: string, v: boolean) => {
     if (!cfg) return
     try {
       // 自启走 Tauri IPC
@@ -264,6 +279,25 @@ export default function Dashboard() {
     } catch (e) {
       toast(tf('common.saveFailWith', { e: String(e) }), 'error')
     }
+  }
+
+  const toggle = (key: string, v: boolean) => {
+    const labelMap: Record<string, string> = {
+      fail_closed: t('dash.failClosed'),
+      response_scan: t('dash.respScan'),
+    }
+    if (riskConfirmDescKey(key, v)) {
+      setPendingRisk({
+        key,
+        label: labelMap[key] || key,
+        value: v,
+        onConfirm: () => {
+          void performToggle(key, v)
+        },
+      })
+      return
+    }
+    void performToggle(key, v)
   }
 
   const dismissWizard = async () => {
@@ -510,7 +544,7 @@ export default function Dashboard() {
             {isStarting
               ? t('dash.startingDesc')
               : running
-                ? t('dash.maskingDesc')
+                ? (filterOn ? t('dash.maskingDesc') : t('dash.filterOffDesc'))
                 : status?.fallback_mode === 'passthrough'
                   ? t('dash.passthroughDesc')
                   : status?.fallback_mode === 'error'
@@ -595,100 +629,135 @@ export default function Dashboard() {
         </CardContent>
       </Card>
 
-      {/* 引擎错误横幅 */}
-      {status?.last_error && !status.auto_recover_fail && (
-        <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{t('dash.engineError')}{status.last_error}</span>
-          <DiagnosticPreviewButton />
-        </div>
-      )}
+      {/* ===== 异常、恢复与引导横幅：统一使用 Alert 原语（一致的圆角、图标、内边距与层级） ===== */}
+      <div className="space-y-2.5 empty:hidden">
+        {status?.ext_token_reject_active && (
+          <Alert
+            variant="warning"
+            action={
+              <Button asChild size="xs" variant="outline" className="border-warning/40 bg-card/80">
+                <Link to="/settings?tab=extension">{t('extAuth.goSettings')}</Link>
+              </Button>
+            }
+          >
+            <AlertTitle>{t('extAuth.title')}</AlertTitle>
+            <AlertDescription className="text-foreground/85">{t('extAuth.bannerDesc')}</AlertDescription>
+          </Alert>
+        )}
 
-      {/* 环境变量 token 被忽略：Docker 无头用户翻不到启动日志，必须首屏可见 */}
-      {status?.panel_token_env_rejected && (
-        <div className="flex items-center gap-2 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning-ink">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span className="min-w-0 flex-1">{t('dash.panelTokenRejected')}</span>
-        </div>
-      )}
+        {status?.last_error && !status.auto_recover_fail && (
+          <Alert
+            variant="destructive"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="h-7 text-xs text-destructive-ink"
+                  onClick={() => setErrDetailOpen((v) => !v)}
+                >
+                  <ChevronRight className={cn('mr-0.5 h-3.5 w-3.5 transition-transform', errDetailOpen && 'rotate-90')} />
+                  {t('dash.errDetailToggle')}
+                </Button>
+                <Button asChild size="xs" variant="outline" className="h-7 border-destructive/30 bg-card/80">
+                  <Link to="/logs">{t('dash.errViewLogs')}</Link>
+                </Button>
+                <DiagnosticPreviewButton />
+              </div>
+            }
+          >
+            <AlertTitle>{t(classifyEngineErrorKey(status.last_error))}</AlertTitle>
+            <AlertDescription className="text-foreground/85">{t('dash.engineErrorHint')}</AlertDescription>
+            {errDetailOpen && (
+              <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-destructive/20 bg-background/70 p-2.5 font-mono text-2xs text-foreground/90">
+                {status.last_error}
+              </pre>
+            )}
+          </Alert>
+        )}
 
-      {/* 自动恢复横幅 */}
-      {status?.auto_recovered_at && !status.auto_recover_fail && (
-        <div className="flex items-center gap-2 rounded-xl border border-success/30 bg-success/10 px-4 py-3 text-sm text-success-ink">
-          <ShieldCheck className="h-4 w-4 shrink-0" />
-          <span>{tf('dash.autoRecovered', { time: status.auto_recovered_at ? dayjs.unix(status.auto_recovered_at).format('HH:mm:ss') : '—' })}</span>
-          <Button size="icon" variant="ghost" className="ml-auto h-6 w-6 shrink-0" onClick={dismiss}>
-            <X className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      )}
-      {status?.auto_recover_fail && (
-        <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{t('dash.autoRecoverFail')}{status.auto_recover_fail}</span>
-          <Button size="icon" variant="ghost" className="ml-auto h-6 w-6 shrink-0" onClick={dismiss}>
-            <X className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      )}
+        {status?.panel_token_env_rejected && (
+          <Alert variant="warning">
+            {t('dash.panelTokenRejected')}
+          </Alert>
+        )}
 
-      {/* 向导横幅 */}
-      {status?.wizard_recommended && (
-        <div className="flex items-center gap-3 rounded-xl border bg-card p-4">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/15 font-bold text-primary-ink">1</div>
-          <div className="min-w-0 flex-1 text-sm">
-            <div className="font-semibold">{t('dash.wizardTitle')}</div>
-            <div className="mt-0.5 text-xs text-muted-foreground">
-              {t('dash.wizardSteps')}
-            </div>
-          </div>
-          <Link to="/clients" className="shrink-0 rounded-lg border border-input bg-secondary px-3 py-1.5 text-xs font-medium hover:bg-accent">
-            {t('dash.goConfig')}
-          </Link>
-          <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" onClick={dismissWizard}><X className="h-4 w-4" /></Button>
-        </div>
-      )}
+        {status?.auto_recovered_at && !status.auto_recover_fail && (
+          <Alert variant="success" onClose={() => void dismiss()} closeLabel={t('common.close')}>
+            {tf('dash.autoRecovered', { time: status.auto_recovered_at ? dayjs.unix(status.auto_recovered_at).format('HH:mm:ss') : '—' })}
+          </Alert>
+        )}
+        {status?.auto_recover_fail && (
+          <Alert
+            variant="destructive"
+            onClose={() => void dismiss()}
+            closeLabel={t('common.close')}
+            action={
+              <Button asChild size="xs" variant="outline" className="h-7 border-destructive/30 bg-card/80">
+                <Link to="/logs">{t('dash.errViewLogs')}</Link>
+              </Button>
+            }
+          >
+            <AlertTitle>{t('dash.autoRecoverFailTitle')}</AlertTitle>
+            <AlertDescription className="whitespace-pre-wrap break-words text-foreground/85">
+              {status.auto_recover_fail}
+            </AlertDescription>
+          </Alert>
+        )}
 
-      {/* 写队列健康告警：drops/dead_letters/restarts > 0 时显示 */}
-      {hasWriterIssues && (
-        <div className="flex items-center gap-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-warning-ink" />
-          <span className="text-warning-ink">
-            {t('dash.writerIssue')}
-            {ws.event_writer?.drops ? tf('dash.writerDropped', { n: ws.event_writer.drops }) : ''}
-            {ws.audit_writer?.drops ? ` / ${tf('dash.writerAuditDropped', { n: ws.audit_writer.drops })}` : ''}
-            {ws.event_writer?.dead_letters ? ` / ${tf('dash.writerDead', { n: ws.event_writer.dead_letters })}` : ''}
-            {ws.event_writer?.restarts ? ` / ${tf('dash.writerRestarts', { n: ws.event_writer.restarts })}` : ''}
-            {t('dash.writerLost')}
-          </span>
-        </div>
-      )}
+        {status?.wizard_recommended && (
+          <Alert
+            variant="info"
+            icon={<span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span>}
+            onClose={dismissWizard}
+            closeLabel={t('common.close')}
+            action={
+              <Button asChild size="xs" variant="outline" className="border-primary/30 bg-card/80">
+                <Link to="/clients">{t('dash.goConfig')}</Link>
+              </Button>
+            }
+          >
+            <AlertTitle>{t('dash.wizardTitle')}</AlertTitle>
+            <AlertDescription className="text-foreground/80">{t('dash.wizardSteps')}</AlertDescription>
+          </Alert>
+        )}
 
-      {/* ===== 统计分组 =====
-          6 张卡放进一块灰底面板，而不是直接铺在页面底色上。
-          同一张白卡压 #ebebed 与压在 #e1e1e4 上是两个观感：后者让「这 6 张说的是
-          同一件事」在视觉上成立，页面也终于有了块面，而不是一片白卡平铺到底。 */}
-      <section className="rounded-2xl border border-border/70 bg-muted/60 p-2.5">
-      <div className="mb-2.5 flex items-center justify-between px-1.5 pt-0.5">
-        <h2 className="text-[13px] font-semibold text-muted-foreground">
+        {hasWriterIssues && (
+          <Alert variant="warning">
+            <AlertDescription className="text-foreground/90">
+              {t('dash.writerIssue')}
+              {ws.event_writer?.drops ? tf('dash.writerDropped', { n: ws.event_writer.drops }) : ''}
+              {ws.audit_writer?.drops ? ` / ${tf('dash.writerAuditDropped', { n: ws.audit_writer.drops })}` : ''}
+              {ws.event_writer?.dead_letters ? ` / ${tf('dash.writerDead', { n: ws.event_writer.dead_letters })}` : ''}
+              {ws.event_writer?.restarts ? ` / ${tf('dash.writerRestarts', { n: ws.event_writer.restarts })}` : ''}
+              {t('dash.writerLost')}
+            </AlertDescription>
+          </Alert>
+        )}
+      </div>
+
+      {/* ===== 统计概览：去掉灰框套娃，标题 + 分段筛选直接作为通透工具栏 ===== */}
+      <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+          <Activity className="h-4 w-4 text-primary-ink" />
           {statsRange === 'today' ? t('dash.statsToday') : statsRange === '7d' ? t('dash.stats7d') : t('dash.stats30d')}
         </h2>
-        <div className="flex items-center gap-1 rounded-full bg-background/70 p-1 text-xs">
+        <div className="flex items-center gap-0.5 rounded-xl bg-muted/80 p-1 text-xs">
           {([['today', t('dash.today')], ['7d', t('dash.7d')], ['30d', t('dash.30d')]] as const).map(([k, label]) => (
             <button
               key={k}
               type="button"
               onClick={() => setStatsRange(k)}
-              className={cn('rounded-full px-3 py-1 font-medium transition-all', statsRange === k ? 'bg-card text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.18)] ring-1 ring-black/5 dark:ring-white/10' : 'text-muted-foreground hover:text-foreground')}
+              className={cn('rounded-lg px-3 py-1 font-medium transition-all duration-150', statsRange === k ? 'bg-card text-foreground shadow-sm dark:bg-secondary' : 'text-muted-foreground hover:text-foreground')}
             >
               {label}
             </button>
           ))}
         </div>
       </div>
-      {/* 6 卡：窄屏 2 列、中屏 3 列，≥1536px 直接一行 6 列 ——
-          1440 宽下 3 列会让每张卡横向白白多出 ~120px，数字反而显得空旷。 */}
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+      {/* 6 卡：窄屏 2 列、中屏 3 列，≥1536px 一行 6 列 */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         {statCards.map((c) => {
           const interactive = !!(c.to || c.onClick)
           const card = (
@@ -747,26 +816,29 @@ export default function Dashboard() {
           `prefix` 为 null 时按 mask_events 区分两种「没有数据」：区间内压根没
           请求 vs 有请求但都早于该统计上线（升级当天就是后者，不能说成「脱敏
           没生效」）。 */}
-      <Card className="border bg-card shadow-card">
-        <CardContent className="p-4">
-          <div className="flex flex-wrap items-center gap-3">
+      {/* 前缀保真度：进阶诊断指标默认折叠，保留完整数据与提示但不占首屏视觉重心 */}
+      <Card className="overflow-hidden border bg-card shadow-card">
+        <details className="group">
+          <summary className="flex cursor-pointer flex-wrap items-center gap-3 p-4 transition-colors hover:bg-muted/30">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
               <Gauge className="h-[18px] w-[18px]" />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-[13px] font-semibold leading-5 text-foreground/80">
-                <span>{t('dash.prefixFidelity')}</span>
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold leading-5 text-foreground">
+                <span>{t('dash.prefixToggleTitle')}</span>
                 <Hint text={t('dash.prefixFidelityTooltip')} />
               </div>
               <div className="text-2xs font-medium text-muted-foreground">{t('dash.prefixHint')}</div>
             </div>
             {prefix && (
-              <span className="shrink-0 rounded-md border border-border bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
+              <span className="shrink-0 rounded-full border border-border bg-muted px-2.5 py-0.5 text-2xs font-medium text-muted-foreground">
                 {tf('dash.prefixSamples', { n: prefix.masks.toLocaleString() })}
               </span>
             )}
-          </div>
-          <div className="mt-4 grid grid-cols-3 gap-3 border-t pt-3">
+            <ChevronRight className="chev h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200" />
+          </summary>
+          <div className="px-4 pb-4">
+            <div className="grid grid-cols-3 gap-3 border-t pt-4">
             <div className="min-w-0">
               <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                 <span className="truncate">{t('dash.prefixClean')}</span>
@@ -831,10 +903,12 @@ export default function Dashboard() {
                   : '—'}
               </div>
             </div>
+            </div>
           </div>
-        </CardContent>
+        </details>
       </Card>
 
+      <RiskToggleConfirmDialog pending={pendingRisk} onClose={() => setPendingRisk(null)} />
 
 {/* 核心安全防护策略 */}
 <Card className="overflow-hidden border bg-card shadow-card">
@@ -1110,12 +1184,12 @@ export default function Dashboard() {
 
       {/* 今日脱敏词明细弹窗（已脱敏请求卡）：明文开关，凭据类恒打码 */}
       <Dialog open={maskedOpen} onOpenChange={(v) => { setMaskedOpen(v); if (!v) setMaskedPlain(false) }}>
-        <DialogContent className="max-h-[80vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[80vh] max-w-2xl">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2">
               <DialogTitle>{t('dash.maskedDetail')}</DialogTitle>
               <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                <Switch checked={maskedPlain} onCheckedChange={setMaskedPlain} className="scale-75" />
+                <Switch checked={maskedPlain} onCheckedChange={setMaskedPlain} className="shrink-0" />
                 <span className="select-none">{t('stats.showPlain')}</span>
               </label>
             </div>
@@ -1181,12 +1255,12 @@ export default function Dashboard() {
 
       {/* 今日还原明细弹窗（已还原回复卡）：明文开关，凭据类恒打码 */}
       <Dialog open={restoredOpen} onOpenChange={(v) => { setRestoredOpen(v); if (!v) setRestoredPlain(false) }}>
-        <DialogContent className="max-h-[80vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[80vh] max-w-2xl">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2">
               <DialogTitle>{t('dash.restoredDetail')}</DialogTitle>
               <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                <Switch checked={restoredPlain} onCheckedChange={setRestoredPlain} className="scale-75" />
+                <Switch checked={restoredPlain} onCheckedChange={setRestoredPlain} className="shrink-0" />
                 <span className="select-none">{t('stats.showPlain')}</span>
               </label>
             </div>

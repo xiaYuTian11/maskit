@@ -354,7 +354,7 @@ export function EventDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+      <DialogContent className="max-h-[85vh] max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {event && <EventTypeIcon type={event.type} className="h-4 w-4" />}
@@ -940,7 +940,7 @@ export function EventDetailDialog({
                         <Switch
                           checked={hl}
                           onCheckedChange={setHl}
-                          className="scale-75"
+                          className="shrink-0"
                         />
                         <span>{t('detail.highlight')}</span>
                       </label>
@@ -971,7 +971,7 @@ export function EventDetailDialog({
                         <Switch
                           checked={hl}
                           onCheckedChange={setHl}
-                          className="scale-75"
+                          className="shrink-0"
                         />
                         <span>{t('detail.highlight')}</span>
                       </label>

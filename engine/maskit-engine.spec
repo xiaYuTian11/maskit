@@ -20,9 +20,19 @@ spec_dir = Path(globals().get("SPECPATH") or globals().get("__file__") or (Path.
 ENGINE_DIR = spec_dir if spec_dir.name == "engine" else (spec_dir / "engine")
 ROOT_DIR = ENGINE_DIR.parent
 
-# mitmproxy 动态 import 较多，必须收集全部子模块
-mitmproxy_hidden = collect_submodules('mitmproxy')
-mitmproxy_data = collect_data_files('mitmproxy')
+# mitmproxy 动态 import 较多，必须收集全部子模块。
+# 轻量包只使用 mitmdump（tools.dump / tools.main）与核心代理库：
+# tools.web 拖入 argon2 / tornado web 模板，tools.console 拖入 urwid / publicsuffix2 终端界面，
+# 均为产品从不调用的死重（已用冻结冒烟验证代理面、控制面、NER 与 PDF/Office 文件脱敏）。
+def _is_mitm_tool_ui(mod_name):
+    return mod_name.startswith(("mitmproxy.tools.web", "mitmproxy.tools.console"))
+
+
+mitmproxy_hidden = [m for m in collect_submodules('mitmproxy') if not _is_mitm_tool_ui(m)]
+mitmproxy_data = [
+    entry for entry in collect_data_files('mitmproxy')
+    if not any(part in str(entry[0]).replace('\\', '/') for part in ('/tools/web/', '/tools/console/'))
+]
 certifi_data = collect_data_files('certifi')
 
 hiddenimports = (
@@ -202,12 +212,36 @@ a = Analysis(
               'IPython', 'ipython', 'jedi', 'parso', 'PIL.ImageQt',
               'pandas', 'scipy', 'numba', 'llvmlite',
               'transformers', 'torch', 'huggingface_hub',
-              'sklearn', 'sympy', 'notebook', 'jupyter_core', 'zmq'],
+              'sklearn', 'sympy', 'notebook', 'jupyter_core', 'zmq',
+              # 精简包实测验证的无损排除项：
+              # - console/web UI 链残留依赖（urwid/pyreadline3/pythonnet 在 flask.cli 交互 shell 才懒 import）
+              # - lxml：engine 的 Office 脱敏走 zipfile + 标准库 xml.etree.ElementTree，pypdf 仅用 xml.etree 回退
+              # - pkg_resources：setuptools 旧接口 shim（现代包用 importlib.metadata）
+              # - onnxruntime 量化/训练转换工具链子包（推理 runtime 不引用）
+              # - test/_pytest：标准库与测试框架自身测试套件
+              'tornado', 'urwid', 'wcwidth', 'publicsuffix2',
+              'pyreadline3', 'pythonnet', 'clr', 'clr_loader', 'lxml', 'pkg_resources',
+              'onnxruntime.quantization', 'onnxruntime.tools', 'onnxruntime.datasets',
+              'onnxruntime.transformers', '_pytest', 'test'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=None,
     noarchive=False,
 )
+
+# 二进制层面精简：Windows wheel 的 onnxruntime_pybind11_state.pyd 已静态链入 ORT，
+# 不依赖独立的 onnxruntime.dll（17MB+ 重复权重；本机导入表与冻结 NER 冒烟均验证）。
+# 严格限定 sys.platform == 'win32'：Linux/macOS 的 .so/.dylib 链接方式不同，绝不跨平台套用。
+# _test*.pyd 是 CPython 自带的测试扩展，生产运行不引用。
+if sys.platform == "win32":
+    _drop_binary_names = {
+        'onnxruntime.dll', 'onnxruntime_providers_shared.dll',
+        '_testcapi.pyd', '_testlimitedcapi.pyd', '_testinternalcapi.pyd',
+    }
+    a.binaries = [
+        entry for entry in a.binaries
+        if os.path.basename(entry[0]).lower() not in _drop_binary_names
+    ]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=None)
 
@@ -220,7 +254,8 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=sys.platform == "win32",
+    # 关闭 UPX：加壳 DLL 易触发杀软误报且拖慢冷启动内存映射；开启 NSIS Solid LZMA 后体积反而更小。
+    upx=False,
     console=False,  # --windowed：sidecar 无窗口
     icon=bundle_icon,
 )
@@ -231,7 +266,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=sys.platform == "win32",
+    upx=False,
     upx_exclude=[],
     name='MaskitEngine',
 )

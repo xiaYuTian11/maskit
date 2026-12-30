@@ -433,7 +433,7 @@ export default function NerPage() {
               checked={!!cfg?.ner_require_complete}
               disabled={!enabled || !!busyKey}
               onCheckedChange={(v) => void save({ ner_require_complete: v }, 'ner-require-complete')}
-              className="scale-75"
+              className="shrink-0"
             />
           </label>
           {!!cfg?.ner_require_complete && (

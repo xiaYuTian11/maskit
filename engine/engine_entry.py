@@ -27,6 +27,14 @@ import sys
 import threading
 import time
 
+# OpenBLAS 默认按核数预分配每线程内存池（实测单进程虚增约 480MB Private Bytes 提交内存），
+# 而本地语义识别与 OCR 推理均由 onnxruntime 自带 MLAS 执行（不走 OpenBLAS），限制为 1
+# 既省内存又避免线程争抢。必须在任何可能懒加载 numpy 的模块导入前生效。
+if os.environ.get("MASKIT_OPENBLAS_THREADS"):
+    os.environ["OPENBLAS_NUM_THREADS"] = os.environ["MASKIT_OPENBLAS_THREADS"]
+else:
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 # PyInstaller 在 Windows GUI 模式（console=False / windowed）下，若无依附控制台，
 # sys.stdin / sys.stdout / sys.stderr 会被操作系统与运行时置为 None。
 # mitmproxy 的 TermLogHandler 会读取 sys.stdout 并无判空直接调用

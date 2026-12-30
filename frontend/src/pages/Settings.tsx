@@ -48,6 +48,8 @@ import { useMutation } from '@tanstack/react-query'
 import type { ShieldConfig, UpstreamConfig, TransportCapabilities } from '@/types/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
+import { RiskToggleConfirmDialog, type PendingRiskToggle } from '@/components/common/RiskToggleConfirmDialog'
+import { riskConfirmDescKey } from '@/lib/risk-toggle'
 import { runSelfCheck, type SelfCheckResult } from '@/api/diagnostics'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Input } from '@/components/ui/input'
@@ -349,7 +351,7 @@ function UpstreamForm({
 
   return (
     <Dialog open onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
+      <DialogContent className="max-w-xl max-h-[85vh]">
         <DialogHeader>
           <DialogTitle>{initial.name ? t('settings.upstream.titleEdit') : t('settings.upstream.titleAdd')}</DialogTitle>
         </DialogHeader>
@@ -580,6 +582,54 @@ function UpstreamForm({
  * 配置备份在数据目录中自动生成；此卡展示时间、结构摘要并提供一键回滚。
  */
 
+/** 高级设置搜索索引：标题与子项全部复用现有 i18n key，中英文天然可搜 */
+const ADV_SEARCH_SECTIONS: Array<{ id: string; titleKey: string; subKeys: string[] }> = [
+  { id: 'adv-proxy-behavior', titleKey: 'settings.advanced.proxyBehavior', subKeys: ['settings.sw.filterEnabled', 'settings.sw.failClosed', 'settings.sw.responseScan', 'settings.sw.autoStart', 'settings.sw.nerAi'] },
+  { id: 'adv-log-privacy', titleKey: 'settings.advanced.logPrivacy', subKeys: ['settings.sw.recordPlaintext', 'settings.sw.extRecordEvents', 'settings.sw.debug'] },
+  { id: 'adv-engine-behavior', titleKey: 'settings.advanced.engineBehavior', subKeys: ['settings.advanced.captureMode', 'settings.advanced.stopMode'] },
+  { id: 'adv-lan-access', titleKey: 'settings.advanced.lanAccess', subKeys: ['settings.advanced.lanAccessToggle'] },
+  { id: 'adv-stream-exclude', titleKey: 'settings.advanced.streamExclude', subKeys: [] },
+  { id: 'adv-visual', titleKey: 'settings.visual.title', subKeys: ['settings.visual.multimodal'] },
+  { id: 'adv-system', titleKey: 'settings.advanced.system', subKeys: ['settings.language', 'settings.advanced.autostart'] },
+]
+
+function advItemTitleKey(key: string): string {
+  const map: Record<string, string> = {
+    filter_enabled: 'settings.sw.filterEnabled',
+    fail_closed: 'settings.sw.failClosed',
+    response_scan: 'settings.sw.responseScan',
+    record_plaintext_words: 'settings.sw.recordPlaintext',
+    lan_access: 'settings.advanced.lanAccessToggle',
+    origin_check: 'riskToggle.originCheckLabel',
+  }
+  return map[key] ? map[key] : ''
+}
+
+/** 搜索高级设置：标题 + 子项 label 做大小写无关子串匹配 */
+function searchAdvSections(
+  query: string,
+  t: (k: string) => string,
+): Array<{ id: string; titleKey: string; matchedTerm: string }> {
+  const q = query.trim().toLowerCase()
+  if (!q) return []
+  const out: Array<{ id: string; titleKey: string; matchedTerm: string }> = []
+  for (const sec of ADV_SEARCH_SECTIONS) {
+    const title = t(sec.titleKey)
+    if (title.toLowerCase().includes(q)) {
+      out.push({ id: sec.id, titleKey: sec.titleKey, matchedTerm: '' })
+      continue
+    }
+    for (const sk of sec.subKeys) {
+      const subLabel = t(sk)
+      if (subLabel.toLowerCase().includes(q)) {
+        out.push({ id: sec.id, titleKey: sec.titleKey, matchedTerm: subLabel })
+        break
+      }
+    }
+  }
+  return out
+}
+
 /** 开关行：label + ? 问号 Tooltip 说明 + Switch（全局统一样式） */
 function SettingToggle({ label, desc, checked, onChange }: { label: string; desc: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
@@ -588,7 +638,7 @@ function SettingToggle({ label, desc, checked, onChange }: { label: string; desc
         <span className="truncate">{label}</span>
         <Hint text={desc} />
       </span>
-      <Switch checked={checked} onCheckedChange={onChange} className="scale-75" />
+      <Switch checked={checked} onCheckedChange={onChange} className="shrink-0" />
     </label>
   )
 }
@@ -745,6 +795,8 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   const [testing, setTesting] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
+  const [pendingRisk, setPendingRisk] = useState<PendingRiskToggle | null>(null)
+  const [advQuery, setAdvQuery] = useState('')
   // 查看审计报告 / 健康检查是网络请求，需局部 pending 反馈
   const [reportFetching, setReportFetching] = useState(false)
   const [healthChecking, setHealthChecking] = useState(false)
@@ -1234,7 +1286,36 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     }
   }
 
-  const toggle = (key: keyof ShieldConfig, v: boolean) => save({ [key]: v } as Partial<ShieldConfig>)
+  const toggle = (key: keyof ShieldConfig, v: boolean) => {
+    if (riskConfirmDescKey(String(key), v)) {
+      setPendingRisk({
+        key: String(key),
+        label: advItemTitleKey(String(key)) ? t(advItemTitleKey(String(key))) : String(key),
+        value: v,
+        onConfirm: () => {
+          void save({ [key]: v } as Partial<ShieldConfig>)
+        },
+      })
+      return
+    }
+    return save({ [key]: v } as Partial<ShieldConfig>)
+  }
+
+  // 高级设置搜索：平滑滚动到目标卡片并用 feature-spotlight 高亮 2.2s
+  const jumpToAdvSection = (anchorId: string) => {
+    setAdvQuery('')
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        const el = document.getElementById(anchorId)
+        if (!el) return
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        el.classList.remove('feature-spotlight')
+        void el.offsetWidth
+        el.classList.add('feature-spotlight')
+        window.setTimeout(() => el.classList.remove('feature-spotlight'), 2200)
+      }, 40)
+    })
+  }
 
   const auditCfg = (cfg?.audit as Record<string, unknown>) ?? {}
   const auditSignals = (auditCfg.signals as Record<string, boolean>) ?? {}
@@ -1360,7 +1441,14 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
             </TabsTrigger>
             <TabsTrigger value="security">{t('settings.tab.security')}</TabsTrigger>
             <TabsTrigger value="tools">{t('settings.tab.tools')}</TabsTrigger>
-            <TabsTrigger value="appearance">{t('settings.tab.appearance')}</TabsTrigger>
+            <TabsTrigger value="appearance" className="gap-1.5">
+              <span>{t('settings.tab.appearance')}</span>
+              {hasUnseenSettingsTabFeature('appearance', seenFeatures) && (
+                <span className="rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
+                  {t('whatsNew.badge')}
+                </span>
+              )}
+            </TabsTrigger>
             {/* 「关于」此前只有 TabsContent 没有 TabsTrigger：内容存在但点不进去，
                 只能靠 ?tab=about 这个没人知道的 URL 参数进入，等于授权激活、
                 版本与更新日志必须有明确的「关于」入口，避免内容渲染后却没有可达标签。 */}
@@ -1737,7 +1825,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     <Switch
                       checked={!isCatDisabled}
                       onCheckedChange={() => toggleCatDisabled(cat)}
-                      className="scale-75 shrink-0"
+                      className="shrink-0"
                       title={isCatDisabled ? t('settings.words.catEnableHint') : t('settings.words.catDisableHint')}
                     />
                     <span className={cn('text-[13px] font-semibold', isCatDisabled && 'text-muted-foreground line-through')}>{cat}</span>
@@ -2040,7 +2128,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                                   </SelectContent>
                                 </Select>
                               )}
-                              <Switch id={switchId} checked={on} onCheckedChange={(v) => setRule(rule, v)} className="scale-75 shrink-0" />
+                              <Switch id={switchId} checked={on} onCheckedChange={(v) => setRule(rule, v)} className="shrink-0" />
                             </div>
                           </div>
                         )
@@ -2103,6 +2191,70 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
         {/* ===== 高级选项 ===== */}
         {!embeddedTab && (
         <TabsContent value="advanced" className="space-y-4">
+          {/* 高级设置快速定位：解决高级 Tab 长页难找项（中英文均可搜，点击平滑定位并高亮） */}
+          <div data-feature-id="adv-settings-search-card" className="rounded-2xl border bg-card/90 p-3.5 shadow-card">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={advQuery}
+                onChange={(e) => setAdvQuery(e.target.value)}
+                placeholder={t('settings.advSearch.placeholder')}
+                aria-label={t('settings.advSearch.placeholder')}
+                className="h-9 pl-9 pr-9"
+              />
+              {advQuery && (
+                <button
+                  type="button"
+                  onClick={() => setAdvQuery('')}
+                  title={t('common.clear')}
+                  aria-label={t('common.clear')}
+                  className="absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {advQuery.trim() ? (
+              <div className="mt-2.5 space-y-1">
+                {searchAdvSections(advQuery, t).length === 0 ? (
+                  <p className="px-1 py-1.5 text-xs text-muted-foreground">{t('settings.advSearch.empty')}</p>
+                ) : (
+                  searchAdvSections(advQuery, t).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => jumpToAdvSection(item.id)}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-primary/[0.08]"
+                    >
+                      <span className="min-w-0">
+                        <span className="font-medium text-foreground">{t(item.titleKey)}</span>
+                        {item.matchedTerm && (
+                          <span className="ml-2 truncate text-muted-foreground">— {item.matchedTerm}</span>
+                        )}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-0.5 text-2xs text-primary-ink">
+                        {t('settings.advSearch.locate')}
+                        <ChevronRight className="h-3 w-3" />
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {ADV_SEARCH_SECTIONS.map((sec) => (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => jumpToAdvSection(sec.id)}
+                    className="rounded-full border border-border/80 bg-muted/50 px-2.5 py-1 text-2xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/[0.08] hover:text-primary-ink"
+                  >
+                    {t(sec.titleKey)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           {/*
                   目标域名 / 拦截路径只在「透传模式」下生效，反向代理模式（默认）走的是
             另一条路：apply_reverse_routing 按入站端口匹配到客户端，再用该客户端自己的
@@ -2226,7 +2378,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           </>
           )}
 
-          <Card className="border bg-card shadow-card">
+          <Card id="adv-engine-behavior" className="scroll-mt-20 border bg-card shadow-card">
             <CardHeader>
               <CardTitle className="text-sm font-semibold">{t('settings.advanced.engineBehavior')}</CardTitle>
             </CardHeader>
@@ -2258,7 +2410,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
 
           {/* 局域网访问。绑定地址在 app.run 时确定，改开关必须重启引擎才生效，
               所以这里只保存配置 + 提示，不在前端假装“已生效”。 */}
-          <Card className="border bg-card shadow-card">
+          <Card id="adv-lan-access" className="scroll-mt-20 border bg-card shadow-card">
             <CardHeader>
               <CardTitle className="flex items-center gap-1.5 text-sm font-semibold">
                 {t('settings.advanced.lanAccess')}
@@ -2270,7 +2422,20 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                 label={t('settings.advanced.lanAccessToggle')}
                 desc={t('settings.advanced.lanAccessToggleDesc')}
                 checked={!!cfg?.lan_access}
-                onChange={(v) => save({ lan_access: v }, t('settings.toast.lanAccessSaved'))}
+                onChange={(v) => {
+                  if (riskConfirmDescKey('lan_access', v)) {
+                    setPendingRisk({
+                      key: 'lan_access',
+                      label: t('settings.advanced.lanAccessToggle'),
+                      value: v,
+                      onConfirm: () => {
+                        void save({ lan_access: v }, t('settings.toast.lanAccessSaved'))
+                      },
+                    })
+                  } else {
+                    void save({ lan_access: v }, t('settings.toast.lanAccessSaved'))
+                  }
+                }}
               />
               {!!cfg?.lan_access && (
                 <>
@@ -2307,7 +2472,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           {/* 开关按功能分类：代理行为 / 日志与隐私 / 系统 */}
           <div className="grid gap-3 lg:grid-cols-3">
             {/* 代理行为 */}
-            <div className="rounded-xl border bg-card p-4 shadow-card">
+            <Card id="adv-proxy-behavior" className="scroll-mt-20 p-4">
               <div className="mb-2 text-sm font-semibold text-foreground">{t('settings.advanced.proxyBehavior')}</div>
               <div>
                 {([
@@ -2331,9 +2496,9 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   </span>
                 </Link>
               </div>
-            </div>
+            </Card>
             {/* 日志与隐私 */}
-            <div className="rounded-xl border bg-card p-4 shadow-card">
+            <Card id="adv-log-privacy" className="scroll-mt-20 p-4">
               <div className="mb-2 text-sm font-semibold text-foreground">{t('settings.advanced.logPrivacy')}</div>
               <div>
                 {([
@@ -2348,9 +2513,9 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   <SettingToggle key={k} label={label} desc={desc} checked={!!(cfg as Record<string, unknown> | undefined)?.[k]} onChange={(v) => toggle(k, v)} />
                 ))}
               </div>
-            </div>
+            </Card>
             {/* 系统 */}
-            <div className="rounded-xl border bg-card p-4 shadow-card">
+            <Card id="adv-system" className="scroll-mt-20 p-4">
               <div className="mb-2 text-sm font-semibold text-foreground">{t('settings.advanced.system')}</div>
               <div>
                 {/* 界面语言切换（i18n） */}
@@ -2381,14 +2546,16 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   {t('settings.advanced.moreSwitchesHint')}
                 </p>
               </div>
-            </div>
+            </Card>
           </div>
 
           {/* 图片/文档/PDF 脱敏与 OCR 组件管理：引擎级全局能力，放主设置页
               （此前误放在「浏览器扩展」卡里，不用扩展的用户找不到，2026-11-01） */}
-          <VisualMaskingCard cfg={cfg} toggle={toggle} onPatch={save} saving={saving} />
+          <div id="adv-visual" className="scroll-mt-20">
+            <VisualMaskingCard cfg={cfg} toggle={toggle} onPatch={save} saving={saving} />
+          </div>
 
-          <Card className="border bg-card shadow-card">
+          <Card id="adv-stream-exclude" className="scroll-mt-20 border bg-card shadow-card">
             <CardHeader>
               <CardTitle className="text-sm font-semibold">{t('settings.advanced.streamExclude')}</CardTitle>
             </CardHeader>
@@ -2812,7 +2979,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                 ).map(([k, label]) => (
                   <label key={k} className="flex cursor-pointer items-center justify-between rounded-lg border bg-muted/30 px-3 py-2.5">
                     <span className="text-[13px]">{label}</span>
-                    <Switch checked={!!(auditCfg[k] as boolean)} onCheckedChange={(v) => save(() => patchConfig({ key: 'audit', op: 'set', path: [k], value: v }))} className="scale-75" />
+                    <Switch checked={!!(auditCfg[k] as boolean)} onCheckedChange={(v) => save(() => patchConfig({ key: 'audit', op: 'set', path: [k], value: v }))} className="shrink-0" />
                   </label>
                 ))}
               </div>
@@ -2822,7 +2989,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   {Object.entries(auditSignals).map(([sig, on]) => (
                     <label key={sig} className="flex cursor-pointer items-center justify-between rounded-lg border bg-muted/30 px-3 py-2">
                       <span className="font-mono text-2xs">{sig}</span>
-                      <Switch checked={on} onCheckedChange={(v) => toggleAuditSignal(sig, v)} className="scale-75" />
+                      <Switch checked={on} onCheckedChange={(v) => toggleAuditSignal(sig, v)} className="shrink-0" />
                     </label>
                   ))}
                 </div>
@@ -3204,6 +3371,8 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           onGoToEgress={handleGoToEgress}
         />
       )}
+
+      <RiskToggleConfirmDialog pending={pendingRisk} onClose={() => setPendingRisk(null)} busy={saving} />
     </div>
   )
 }

@@ -1169,7 +1169,7 @@ export default function LogsPage() {
               : 'border-border bg-card text-muted-foreground hover:bg-muted/60 hover:text-foreground',
           )}
         >
-          <Switch checked={fulltext} onCheckedChange={(v) => { setFulltext(v); setPage(1) }} className="scale-75" />
+          <Switch checked={fulltext} onCheckedChange={(v) => { setFulltext(v); setPage(1) }} className="shrink-0" />
           <span>{t('logs.fulltext')}</span>
         </label>
         <label
@@ -1180,7 +1180,7 @@ export default function LogsPage() {
               : 'border-border bg-card text-muted-foreground hover:bg-muted/60 hover:text-foreground',
           )}
         >
-          <Switch checked={sensitive} onCheckedChange={(v) => { setSensitive(v); setPage(1) }} className="scale-75" />
+          <Switch checked={sensitive} onCheckedChange={(v) => { setSensitive(v); setPage(1) }} className="shrink-0" />
           <span>{t('logs.sensitiveOnly')}</span>
         </label>
         {/* 切开关会改变列表行数：重置页码，避免停留在越界的空页（与全文搜索/仅敏感同口径） */}
@@ -1196,7 +1196,7 @@ export default function LogsPage() {
           <Switch
             checked={hideNoise}
             onCheckedChange={(v) => { setHideNoise(v); setPage(1); writeHideNoisePreference(v) }}
-            className="scale-75"
+            className="shrink-0"
           />
           <span>{t('logs.hideNoise')}</span>
         </label>

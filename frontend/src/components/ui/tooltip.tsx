@@ -22,7 +22,7 @@ const TooltipContent = React.forwardRef<
         // 用 foreground/background 互换看似更「高级」，但那样气泡底与页面主题相反，
         // 气泡内部所有主题色（text-success-ink 这类）会反向失效 ——
         // 实测浅色页面的深色气泡里，emerald-600 掉到 2.5:1，图例图标几乎看不清。
-        "anim-popover-in z-[68] overflow-hidden rounded-md border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-card-hover origin-[--radix-tooltip-content-transform-origin]",
+        "anim-popover-in z-[68] overflow-hidden rounded-lg border border-border/80 bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-popover origin-[--radix-tooltip-content-transform-origin]",
         className
       )}
       {...props}

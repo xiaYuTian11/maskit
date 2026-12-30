@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Check, FileLock2, KeyRound, ListChecks, RotateCcw, ScanText, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, FileLock2, KeyRound, ListChecks, Palette, RotateCcw, ScanText, Search, Sparkles, X } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -47,6 +47,8 @@ type WhatsNewDialogProps = {
 function FeatureIcon({ kind }: { kind: FeatureHighlight['icon'] }) {
   if (kind === 'subscription') return <KeyRound className="h-4 w-4 text-primary-ink" />
   if (kind === 'files') return <FileLock2 className="h-4 w-4 text-primary-ink" />
+  if (kind === 'appearance') return <Palette className="h-4 w-4 text-primary-ink" />
+  if (kind === 'search') return <Search className="h-4 w-4 text-primary-ink" />
   return <ScanText className="h-4 w-4 text-primary-ink" />
 }
 
@@ -269,7 +271,13 @@ export function WhatsNewDialog({
 }
 
 /** 跨路由目标元素高亮与多步分步引导栏：剩余未看项不自动消失，支持一键跳至下一项或返回清单。 */
-export function FeatureSpotlight({ onOpenList }: { onOpenList?: () => void }) {
+export function FeatureSpotlight({
+  onOpenList,
+  suppressed = false,
+}: {
+  onOpenList?: () => void
+  suppressed?: boolean
+}) {
   const { t, tf } = useI18n()
   const location = useLocation()
   const navigate = useNavigate()
@@ -296,6 +304,11 @@ export function FeatureSpotlight({ onOpenList }: { onOpenList?: () => void }) {
     targetPathRef.current = null
     setBanner(null)
   }
+
+  // 首次引导或亮点清单弹窗打开期间收起残留 Spotlight，避免两套引导浮层叠在一起抢焦点
+  useEffect(() => {
+    if (suppressed) clearSpotlight()
+  }, [suppressed])
 
   const startLocate = (payload: SpotlightPayload) => {
     clearSpotlight()

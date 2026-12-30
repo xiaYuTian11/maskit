@@ -331,6 +331,53 @@ class SubscriptionOnboardingContractsTests(unittest.TestCase):
             self.assertEqual(zh_block.count("'%s':" % key), 1, "zh 缺少 %s" % key)
             self.assertEqual(en_block.count("'%s':" % key), 1, "en 缺少 %s" % key)
 
+    def test_remediation_highlights_and_first_run_shortcuts_wired(self):
+        """本次 UI 改造后的 What's New 亮点与首次引导快捷入口契约（锚点、图标、NEW 徽标与中英对称）。"""
+        src = Path(__file__).resolve().parents[1] / 'frontend' / 'src'
+        read = lambda rel: (src / rel).read_text(encoding='utf-8')
+
+        whats_new = read('lib/whatsNew.ts')
+        for fid, target in (
+            ('liquid-glass-appearance', 'settings-appearance-card'),
+            ('adv-settings-search', 'adv-settings-search-card'),
+        ):
+            self.assertIn("id: '%s'" % fid, whats_new)
+            self.assertIn("targetId: '%s'" % target, whats_new)
+        self.assertIn("settingsTab: 'appearance'", whats_new)
+        self.assertIn("since: '0.25.0-beta.3'", whats_new)
+
+        dlg = read('components/onboarding/WhatsNewDialog.tsx')
+        self.assertIn("kind === 'appearance'", dlg)
+        self.assertIn("kind === 'search'", dlg)
+        self.assertIn("if (suppressed) clearSpotlight()", dlg)
+
+        layout_src = read('components/layout/AppLayout.tsx')
+        self.assertIn("suppressed={Boolean(onboardingOpen || whatsNewOpen)}", layout_src)
+
+        settings_src = read('pages/Settings.tsx')
+        self.assertIn('data-feature-id="adv-settings-search-card"', settings_src)
+        self.assertIn("hasUnseenSettingsTabFeature('appearance', seenFeatures)", settings_src)
+
+        bg_card = read('components/settings/BackgroundCard.tsx')
+        self.assertIn('data-feature-id="settings-appearance-card"', bg_card)
+
+        wizard = read('components/onboarding/OnboardingWizard.tsx')
+        for key in ('onboarding.step4.goLogs', 'onboarding.tryMore',
+                    'onboarding.tryAppearance', 'onboarding.tryFiles'):
+            self.assertIn(key, wizard)
+        self.assertIn("goTo('/logs')", wizard)
+        self.assertIn("goTo('/settings?tab=appearance')", wizard)
+        self.assertIn("goTo('/files')", wizard)
+
+        i18n = read('lib/i18n.tsx')
+        zh_block, en_block = i18n.split("const en:", 1)
+        for key in ('whatsNew.item.appearance.title', 'whatsNew.item.appearance.desc',
+                    'whatsNew.item.advSearch.title', 'whatsNew.item.advSearch.desc',
+                    'onboarding.step4.goLogs', 'onboarding.tryMore',
+                    'onboarding.tryAppearance', 'onboarding.tryFiles'):
+            self.assertEqual(zh_block.count("'%s':" % key), 1, "zh 缺少 %s" % key)
+            self.assertEqual(en_block.count("'%s':" % key), 1, "en 缺少 %s" % key)
+
 
 if __name__ == '__main__':
     unittest.main()

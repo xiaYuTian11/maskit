@@ -4,6 +4,54 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
+## [Unreleased]
+
+### 更新摘要 / Summary
+
+- 界面与反馈焕新：弹窗外框固定、标题与按钮常驻，提示条增加分级图标与重复合并，顶栏可一键预览液态玻璃质感，调低安全开关前增加风险确认。
+- Refined dialogs, alerts and toasts: headers and action buttons stay visible, status banners and notifications are clearer, and a new quick-look Appearance panel previews glass effects live.
+- 订阅代理在运行中遇到上游短暂探活抖动时保持监听，不误切直连；模型下载增加防篡改校验，精简未用组件后安装与运行开销进一步降低。
+- Safer and steadier: active subscription listeners ride through brief upstream hiccups without switching to direct traffic, model downloads are hash-pinned, and unused modules are trimmed.
+
+### 新增 / Added
+
+- 侧栏新增四组语义分组；顶栏新增「外观与玻璃质感」实时预览浮层与「保护中 / 直通未脱敏」状态胶囊。
+- Grouped the sidebar into four semantic sections and added an Appearance quick-preview popover plus a clear Protected vs. Unmasked passthrough status pill in the top bar.
+- 高级设置新增中英文关键词搜索与快捷定位，点击结果平滑滚动并高亮对应设置卡片。
+- Added keyword search and quick-jump navigation in Advanced Settings with smooth scrolling and card highlight feedback.
+- 降低保护或隐私的安全开关（关闭过滤脱敏、关闭异常熔断、关闭回复敏感扫描、开启真实敏感词记录、关闭来源校验、开启局域网访问）新增统一二次风险确认弹窗。
+- Added confirmation dialogs before reducing protection or privacy for sensitive switches (masking, fail-closed, response scan, origin check, plaintext-word stats and LAN access).
+- 新功能导览收录液态玻璃外观与高级设置搜索亮点并支持逐项高亮定位，首次安装引导末步新增拦截日志直达与外观、文件脱敏体验入口。
+- Added What's New spotlight entries for glass appearance and advanced settings search, plus last-step shortcuts to logs, appearance, and file masking in the first-run guide.
+
+### 修复 / Fixed
+
+- 代理仍在转发但「过滤脱敏」已关闭时，顶栏与仪表盘原先仍显示绿色运行态及脱敏说明，现改为琥珀色「直通中 · 未脱敏」提示，且点击可直达设置开启脱敏。
+- Fixed misleading green running state and masking descriptions when traffic is forwarded with masking off; both now show a clear unmasked warning with a shortcut to re-enable masking.
+- 订阅监听在线期间遇到上游出口探活抖动不再误杀监听或降级为直连，并在界面区分「上游出口暂时不稳」与「本地通道断开」。
+- Kept healthy active subscription listeners running (without falling back to direct traffic) during transient upstream probe failures after startup, and distinguished upstream instability from local listener failure in the UI.
+- 补齐扩展令牌失配的可见性：扩展持续使用旧令牌被拒绝并直通时，仪表盘与扩展设置卡给出提醒并提供一键复制当前令牌（仅统计浏览器扩展来源，关闭扩展桥接时不误报，改对后自动消退）。
+- Surfaced extension token mismatches on the dashboard and extension card with a one-click token copy, counting only extension-origin rejections while bridge is enabled and auto-clearing once resolved.
+- 模型下载固定到已验证的上游提交与文件哈希，跨进程下载与目录迁移增加互斥锁并清理残留备份，避免并发覆盖与半成品目录。
+- Pinned model downloads to a verified commit and file hashes, and added cross-process locking with backup cleanup to prevent concurrent corruption.
+- 导出的合并根证书包与命令行包装脚本合并系统环境私有根证书，避免覆盖用户原有的企业或自签证书信任链。
+- Merged custom root certificates from the environment into the exported combined CA bundle and session snippets so private trust chains are preserved.
+- 补齐 Gemini 经 OpenAI 兼容端点的思想签名块豁免（按协议位置精确识别，不误豁免工具参数里的普通签名字段），并向上游升级风险配置披露。
+- Exempted signed Gemini thought blocks on OpenAI-compatible endpoints by protocol position without exempting ordinary tool signature fields, and documented the exception in security notes.
+
+### 优化 / Improved
+
+- 桌面引擎包剔除未使用的终端控制台与网页管理模块并关闭 UPX；桌面发布构建启用精简符号剥离与链接优化，进一步减小包体与启动开销。
+- Removed unused console and web admin modules from the desktop engine bundle, disabled UPX, and enabled symbol-stripped optimized release linking to reduce package size and startup overhead.
+- 限制本地数值计算库默认线程数，降低多进程并发时的 CPU 争抢与内存膨胀；新增环境变量可关闭模型下载的第三方镜像回退。
+- Capped default math-library worker threads to reduce CPU contention and memory footprint, and added an environment variable to disable third-party mirror fallback for model downloads.
+- 统一控件圆角阶梯与阴影层级，修正全站开关人为缩小导致的右边缘错位；弹窗外框固定不滚、标题与底部按钮吸顶吸底并采用磨砂质感。
+- Unified radius and shadow scales, fixed right-edge misalignment from scaled-down switches, and gave dialogs a fixed frame with frosted sticky header and footer.
+- 液态玻璃材质集中在壁纸态卡片、弹窗、通知与浮层上，默认纯实底保持低功耗，并遵循系统减少透明度偏好。
+- Concentrated glass translucency on wallpaper-backed cards, dialogs, toasts and popovers while keeping the default solid background low-power and honoring reduced-transparency settings.
+- 窗口右上角关闭按钮提示明确为「隐藏到托盘」，避免误解为退出脱敏保护。
+- Clarified the window close button hint as hiding to the system tray while protection keeps running.
+
 ## [0.25.0-beta.3] - 2026-12-30
 
 ### 更新摘要 / Summary

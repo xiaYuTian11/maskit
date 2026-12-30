@@ -20,7 +20,6 @@ import {
   ScanSearch,
   Network,
   Brain,
-  AlertCircle,
   RefreshCw,
   Loader2,
   ArrowUpCircle,
@@ -38,6 +37,8 @@ import { getStatus, startProxy, stopProxy } from '@/api/proxy'
 import { emergencyDisableOriginCheck } from '@/api/settings'
 import { useAuthStore } from '@/stores/authStore'
 import { Button } from '@/components/ui/button'
+import { Alert } from '@/components/ui/alert'
+import { AppearancePopover } from '@/components/layout/AppearancePopover'
 import { ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { Logo } from '@/components/brand/Logo'
 import { cn } from '@/lib/utils'
@@ -95,6 +96,14 @@ const NAV_ITEMS = [
   { to: '/audit', key: 'audit', icon: ShieldCheck },
   { to: '/ner', key: 'ner', icon: Brain },
   { to: '/settings', key: 'settings', icon: Settings },
+]
+
+// 侧栏语义分组：11 项平铺时找功能靠扫读，分组后一眼定位（key 与路由保持不变，whatsNew 角标不受影响）
+const NAV_GROUPS: Array<{ labelKey: string; itemKeys: string[] }> = [
+  { labelKey: 'navGroup.overview', itemKeys: ['dashboard', 'stats', 'logs'] },
+  { labelKey: 'navGroup.access', itemKeys: ['clients', 'extension', 'subscription', 'files'] },
+  { labelKey: 'navGroup.rules', itemKeys: ['words', 'ner', 'audit'] },
+  { labelKey: 'navGroup.system', itemKeys: ['settings'] },
 ]
 
 /** 主题：暗色优先，data-theme 属性切换（Tailwind darkMode selector 对齐）。
@@ -478,6 +487,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   // 真正引擎异常判定：若代理正在运行（isRunning 为 true）或状态接口能正常返回，
   // 说明引擎与代理真实存活可用，此时启动初期的瞬态 last_error 不应误报「引擎异常」红灯。
   const showEngineError = Boolean(engineError && !isRunning && !status?.proxy_running)
+  const unmaskedPassthrough = isRunning && status?.filter_enabled === false
 
   return (
     <div
@@ -542,41 +552,60 @@ export function AppLayout({ children }: { children: ReactNode }) {
           )}
         </div>
 
-        {/* 导航 */}
-        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
-          {NAV_ITEMS.map((item) => {
-            const label = t(`nav.${item.key}`)
-            const showNew = hasUnseenNavFeature(item.key, seenFeatures)
+        {/* 分组导航 */}
+        <nav className="flex-1 overflow-y-auto px-2.5 pb-3 pt-2">
+          {NAV_GROUPS.map((group, gi) => {
+            const items = group.itemKeys
+              .map((k) => NAV_ITEMS.find((n) => n.key === k))
+              .filter((n): n is (typeof NAV_ITEMS)[number] => Boolean(n))
             return (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              title={label}
-              className={({ isActive }) =>
-                cn(
-                  'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors duration-150',
-                  isActive
-                    ? 'bg-primary/10 text-primary-ink'
-                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-                  collapsed && 'justify-center px-0',
-                )
-              }
-            >
-              {() => (
-                <>
-                  <item.icon className="h-4 w-4 shrink-0" />
-                  {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
-                  {showNew && !collapsed && (
-                    <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-px text-[9.5px] font-semibold uppercase tracking-wide text-primary-ink">
-                      {t('whatsNew.badge')}
-                    </span>
-                  )}
-                  {showNew && collapsed && (
-                    <span className="absolute right-2.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
-                  )}
-                </>
-              )}
-            </NavLink>
+              <div
+                key={group.labelKey}
+                className={cn(gi > 0 && (collapsed ? 'mt-2 border-t border-border/60 pt-2' : 'mt-1'))}
+              >
+                {!collapsed && (
+                  <div className="px-2.5 pb-1 pt-2 text-2xs font-semibold tracking-wider text-muted-foreground/80">
+                    {t(group.labelKey)}
+                  </div>
+                )}
+                <div className="space-y-0.5">
+                  {items.map((item) => {
+                    const label = t(`nav.${item.key}`)
+                    const showNew = hasUnseenNavFeature(item.key, seenFeatures)
+                    return (
+                      <NavLink
+                        key={item.to}
+                        to={item.to}
+                        title={label}
+                        className={({ isActive }) =>
+                          cn(
+                            'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150',
+                            isActive
+                              ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.14)]'
+                              : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
+                            collapsed && 'justify-center px-0',
+                          )
+                        }
+                      >
+                        {() => (
+                          <>
+                            <item.icon className="h-4 w-4 shrink-0" />
+                            {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
+                            {showNew && !collapsed && (
+                              <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-px text-[9.5px] font-semibold uppercase tracking-wide text-primary-ink">
+                                {t('whatsNew.badge')}
+                              </span>
+                            )}
+                            {showNew && collapsed && (
+                              <span className="absolute right-2.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                            )}
+                          </>
+                        )}
+                      </NavLink>
+                    )
+                  })}
+                </div>
+              </div>
             )
           })}
         </nav>
@@ -604,38 +633,65 @@ export function AppLayout({ children }: { children: ReactNode }) {
         {/* 顶栏：毛玻璃 */}
         <header
           className={cn(
-            'vibrancy flex h-14 shrink-0 items-center border-b',
+            'vibrancy relative z-30 flex h-14 shrink-0 items-center border-b border-border/80',
             isCustomChrome ? 'gap-2 pl-5 pr-3' : 'gap-3 px-5',
           )}
         >
-          {/* 状态指示 */}
+          {/* 保护状态胶囊：区分「保护中」与「直通未脱敏」（后者可点击直达开启脱敏） */}
+          {unmaskedPassthrough ? (
+            <button
+              type="button"
+              onClick={() => navigate('/settings?tab=advanced')}
+              title={t('layout.passthroughBadgeHint')}
+              className={cn(
+                'flex shrink-0 items-center gap-2 rounded-full border border-warning/40 bg-warning/12 px-2.5 py-1 text-xs font-semibold text-warning-ink transition-colors hover:bg-warning/20',
+                isCustomChrome && 'select-none',
+              )}
+            >
+              <span className="h-2 w-2 rounded-full bg-warning ring-4 ring-warning/15" />
+              <span className={cn(isCustomChrome && 'pointer-events-none')}>{t('layout.passthroughUnprotected')}</span>
+            </button>
+          ) : (
           <div
             data-tauri-drag-region={isCustomChrome || undefined}
             className={cn(
-              'flex shrink-0 items-center gap-2.5 transition-opacity duration-150',
+              'flex shrink-0 items-center gap-2 rounded-full border px-2.5 py-1 transition-all duration-150',
+              showEngineError
+                ? 'border-destructive/35 bg-destructive/10'
+                : isStarting || isStopping
+                  ? 'border-warning/35 bg-warning/10'
+                  : isRunning
+                    ? 'border-success/30 bg-success/[0.08]'
+                    : 'border-border/80 bg-muted/60',
               isCustomChrome && 'select-none',
               isCustomChrome && !winState.focused && 'opacity-75',
             )}
           >
-            <span className={cn('relative flex h-2.5 w-2.5', isCustomChrome && 'pointer-events-none')}>
-              {/* 去掉常驻 animate-ping：它每帧重绘合成层，是 WebView2 后台发热的主因之一。
-                  运行态用静态圆点，异常/启动过渡态才用 pulse 提醒（少例不常驻）。
-                  彩色光晕也一并去掉：零偏移光晕是装饰不是深度；状态由色相自己表达，
-                  颜色两端各取一档能到 3:1 的（400 档在白底只有 1.9–2.2，算不上指示）。 */}
+            <span className={cn('relative flex h-2 w-2', isCustomChrome && 'pointer-events-none')}>
               <span
                 className={cn(
-                  'relative inline-flex h-2.5 w-2.5 rounded-full',
+                  'relative inline-flex h-2 w-2 rounded-full',
                   showEngineError
                     ? 'bg-destructive animate-pulse'
                     : isStarting || isStopping
                       ? 'bg-warning animate-pulse'
                       : isRunning
-                        ? 'bg-success'
+                        ? 'bg-success ring-4 ring-success/15'
                         : 'bg-muted-foreground dark:bg-slate-400',
                 )}
               />
             </span>
-            <span className={cn('text-[13px] font-medium text-foreground', isCustomChrome && 'pointer-events-none')}>
+            <span className={cn(
+              'text-xs font-semibold',
+              showEngineError
+                ? 'text-destructive-ink'
+                : isStarting || isStopping
+                  ? 'text-warning-ink'
+                  : isRunning
+                    ? 'text-success-ink'
+                    : 'text-muted-foreground',
+              isCustomChrome && 'pointer-events-none',
+            )}>
               {showEngineError
                 ? t('layout.engineErr')
                 : isStarting
@@ -643,10 +699,11 @@ export function AppLayout({ children }: { children: ReactNode }) {
                   : isStopping
                     ? t('layout.stoppingProxy')
                     : isRunning
-                      ? t('common.running')
+                      ? t('layout.protectedRunning')
                       : t('common.stopped')}
             </span>
           </div>
+          )}
 
           {/* 页面标题（从路由映射，填充顶栏空白） */}
           <div
@@ -774,6 +831,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
             <Button size="sm" variant="ghost" onClick={toggle} title={t('layout.toggleTheme')} className="w-8 rounded-full px-0">
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
+            <AppearancePopover />
             <Button
               size="sm"
               variant="ghost"
@@ -878,10 +936,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
             )}
           >
             {statusError && (
-              <div className="mb-4 flex items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-ink">
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <Alert variant="destructive" className="mb-4 py-2.5">
                 {tf('layout.connFail', { err: String(statusError).slice(0, 120) })}
-              </div>
+              </Alert>
             )}
             <ErrorBoundary>
               {children}
@@ -905,7 +962,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         firstRun={status ? isFirstInstallRun(status, ONBOARDING_STORAGE_KEY) : undefined}
         uiHints={status?.ui_hints}
       />
-      <FeatureSpotlight onOpenList={() => setWhatsNewOpen(true)} />
+      <FeatureSpotlight suppressed={Boolean(onboardingOpen || whatsNewOpen)} onOpenList={() => setWhatsNewOpen(true)} />
       {/* 必须 Portal 到 document.body：外层根节点带 isolate 会锁死层叠上下文，
           不跳出的话 DialogPortal(z-50) 与拖拽拦截层(z-[55]) 会盖住三键导致弹窗期无法点击。 */}
       {isCustomChrome && typeof document !== 'undefined' &&

@@ -14,6 +14,16 @@ mitmproxy 本地显式代理 - 只拦目标站点聊天接口，脱敏请求 + �
 # 本程序基于「希望有用」的目的分发，但不附带任何担保；亦无对适销性或特定用途
 # 适用性的默示担保。详见 GNU Affero 通用公共许可证。
 # 你应已随本程序收到一份 GNU AGPL 副本；若无，见 <https://www.gnu.org/licenses/>。
+import os as _early_os
+
+# OpenBLAS 线程池预分配内存收敛：本地语义识别与 OCR 推理走 onnxruntime 自带 MLAS，
+# 限制 OpenBLAS 为单线程可避免单进程数百 MB 的提交内存膨胀；MASKIT_OPENBLAS_THREADS 可覆盖。
+# mitmdump 以脚本方式加载本文件时，这段同样在任何 numpy 懒加载之前执行。
+if _early_os.environ.get("MASKIT_OPENBLAS_THREADS"):
+    _early_os.environ["OPENBLAS_NUM_THREADS"] = _early_os.environ["MASKIT_OPENBLAS_THREADS"]
+else:
+    _early_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import asyncio
 import codecs
 import copy

@@ -12,7 +12,7 @@
  *   有背景图时优雅透光并通过 backdrop-blur 保证文字可读性，无图时自动回退为纯色不透明；
  * - 内置精选极简矢量暗色预设，免找图即刻体验毛玻璃视觉。
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Image as ImageIcon, X, Upload, RotateCcw, Loader2, Sparkles } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -83,6 +83,26 @@ export function BackgroundCard() {
   const [bgBlur, setBgBlur] = useState<number>(initCfg.bgBlur)
   const [cardOpacity, setCardOpacity] = useState<number>(initCfg.cardOpacity)
   const [processing, setProcessing] = useState(false)
+
+  // 双向同步：顶栏「外观与玻璃质感」浮层或其它窗口修改壁纸时，本卡片的滑块/选中态同步刷新
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (
+        e.key === 'shield_bg_image' ||
+        e.key === 'shield_bg_opacity' ||
+        e.key === 'shield_bg_blur' ||
+        e.key === 'shield_card_opacity'
+      ) {
+        const next = getStoredWallpaperConfig()
+        setBgImage(next.bgImage)
+        setOpacity(next.bgOpacity)
+        setBgBlur(next.bgBlur)
+        setCardOpacity(next.cardOpacity)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
 
   const applyImage = (val: string) => {
     setBgImage(val)
@@ -157,7 +177,7 @@ export function BackgroundCard() {
   }
 
   return (
-    <Card className="border bg-card shadow-card">
+    <Card data-feature-id="settings-appearance-card" className="border bg-card shadow-card">
       <CardHeader>
         <div className="flex items-center justify-between">
           <CardTitle className="flex items-center gap-2 text-sm font-semibold">

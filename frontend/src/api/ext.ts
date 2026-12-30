@@ -16,6 +16,8 @@ export interface ExtPing {
   record_events: boolean
   /** 扩展端点调用计数（panel 进程内累计，进程重启即清零；非「今日」口径） */
   stats: { mask: number; restore: number }
+  /** 扩展令牌拒绝计数（仅统计带浏览器扩展 Origin 的 invalid_token；近 90 秒仍有拒绝时 active=true） */
+  token_rejects?: { active: boolean; count_10m: number; count_recent: number; last_at: number }
 }
 
 export function getExtPing(): Promise<ExtPing> {

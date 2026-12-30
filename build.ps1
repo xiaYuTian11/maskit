@@ -308,8 +308,27 @@ if (-not (Test-Path "dist_engine\MaskitEngine\MaskitEngine.exe")) {
 
 # 在独立数据目录与随机端口验证真正的 frozen 产物，不触碰已安装客户端。
 $frozenSmokeArgs = @("tests\smoke_transport.py", "--engine", "dist_engine\MaskitEngine\MaskitEngine.exe")
+# 轻量安装包不内置模型（banned 断言不变），但必须验证「模型按需下载到 DATA_ROOT/ner-models 后」
+# 在 PyInstaller 冻结包里能真实加载并推理。本机有已缓存模型时仅复制到临时数据目录做冒烟。
+$nerSmokeModelDir = $env:MASKIT_NER_SMOKE_MODEL_DIR
+if (-not $nerSmokeModelDir -or -not (Test-Path (Join-Path $nerSmokeModelDir "model_quantized.onnx"))) {
+    $nerSmokeModelDir = $null
+    $nerCandidates = @("engine\models\ner_mini_zh")
+    if ($env:APPDATA) { $nerCandidates += (Join-Path $env:APPDATA "Maskit\ner-models\ner_mini_zh") }
+    foreach ($nc in $nerCandidates) {
+        if (Test-Path (Join-Path $nc "model_quantized.onnx")) { $nerSmokeModelDir = (Resolve-Path $nc).Path; break }
+    }
+}
+if ($nerSmokeModelDir) {
+    Write-Host "检测到本地模型缓存：$nerSmokeModelDir（只复制进临时数据目录做冻结 NER 冒烟，不写入安装包）" -ForegroundColor Cyan
+    $frozenSmokeArgs += @("--ner", "--ner-model-dir", $nerSmokeModelDir)
+} else {
+    Write-Host "未发现本地模型缓存，冻结冒烟仅验证非 NER 链路（轻量包 CI 无模型缓存时的正常路径）" -ForegroundColor Yellow
+}
 & $py313 @frozenSmokeArgs
 if ($LASTEXITCODE -ne 0) { Restore-Version; Write-Error "打包态流式/连接/NER 冒烟失败"; exit 1 }
+& $py313 tests\smoke_frozen_features.py --engine dist_engine\MaskitEngine\MaskitEngine.exe
+if ($LASTEXITCODE -ne 0) { Restore-Version; Write-Error "打包态文件脱敏/控制面接口冒烟失败"; exit 1 }
 
 # 5.5 把新引擎同步到 Tauri 打包源目录（必须在 tauri build 之前！）
 # tauri.conf.json 的 bundle.resources 指向 src-tauri/resources/engine/，

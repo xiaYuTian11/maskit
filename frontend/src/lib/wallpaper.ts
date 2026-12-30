@@ -230,3 +230,36 @@ export function getStoredWallpaperConfig() {
     }
   }
 }
+
+/** 写入壁纸外观偏好并逐项派发 StorageEvent（与 BackgroundCard 和顶栏 AppearancePopover 双向同步） */
+export function writeWallpaperPatch(patch: {
+  bgImage?: string
+  bgOpacity?: number
+  bgBlur?: number
+  cardOpacity?: number
+}) {
+  const entries: Array<[string, string]> = []
+  if (patch.bgImage !== undefined) {
+    try {
+      if (patch.bgImage) localStorage.setItem('shield_bg_image', patch.bgImage)
+      else localStorage.removeItem('shield_bg_image')
+    } catch { /* ignore */ }
+    entries.push(['shield_bg_image', patch.bgImage])
+  }
+  if (patch.bgOpacity !== undefined) {
+    try { localStorage.setItem('shield_bg_opacity', String(patch.bgOpacity)) } catch { /* ignore */ }
+    entries.push(['shield_bg_opacity', String(patch.bgOpacity)])
+  }
+  if (patch.bgBlur !== undefined) {
+    try { localStorage.setItem('shield_bg_blur', String(patch.bgBlur)) } catch { /* ignore */ }
+    entries.push(['shield_bg_blur', String(patch.bgBlur)])
+  }
+  if (patch.cardOpacity !== undefined) {
+    try { localStorage.setItem('shield_card_opacity', String(patch.cardOpacity)) } catch { /* ignore */ }
+    entries.push(['shield_card_opacity', String(patch.cardOpacity)])
+  }
+  // 先写完全部 localStorage 再派发事件，避免监听方在事件回调里读到半更新状态
+  for (const [key, newValue] of entries) {
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+  }
+}

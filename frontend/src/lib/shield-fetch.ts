@@ -55,6 +55,26 @@ interface ShieldFetchOptions extends RequestInit {
   timeoutMs?: number
 }
 
+/** single-flight token 重读：并发多个请求同时遇到 401/403 时共享一次 IPC 重读，避免互相覆盖 */
+let _tokenRefreshInFlight: Promise<string> | null = null
+
+function refreshTokenSingleFlight(): Promise<string> {
+  if (_tokenRefreshInFlight) return _tokenRefreshInFlight
+  _tokenRefreshInFlight = (async () => {
+    let fresh = await getShieldToken()
+    if (!fresh) {
+      // 引擎刚起来、token 文件还没原子替换落盘：等一小会儿再读一次
+      await new Promise((r) => setTimeout(r, 400))
+      fresh = await getShieldToken()
+    }
+    if (fresh) useAuthStore.getState().setToken(fresh)
+    return fresh || ''
+  })().finally(() => {
+    _tokenRefreshInFlight = null
+  })
+  return _tokenRefreshInFlight
+}
+
 /** 默认请求超时：15s。引擎本地调用通常 < 200ms，15s 足够覆盖慢查询（日志聚合等）。
  * 导出等长耗时场景调用方应显式传 timeoutMs: 0 或更大值。 */
 const DEFAULT_TIMEOUT_MS = 15000
@@ -147,26 +167,31 @@ export async function shieldFetch<T>(
     const tokenStale = resp.status === 401 || resp.status === 403
     if (tokenStale && !options.noToken && isTauri()) {
       try {
-        let fresh = await getShieldToken()
-        if (!fresh) {
-          // 引擎刚起来、token 文件还没落盘：等一小会儿再读一次。
-          // 不做无限重试——这里只是把「一次空读」变成「两次带间隔的读」，
-          // 避免把偶发时序问题放大成请求挂死。
-          await new Promise((r) => setTimeout(r, 400))
-          fresh = await getShieldToken()
-        }
+        const fresh = await refreshTokenSingleFlight()
         if (fresh) {
-          useAuthStore.getState().setToken(fresh)
           headers['X-Shield-Token'] = fresh
+          const retryOpts = { ...restOpts, headers, ...(signal ? { signal } : {}) }
           const retry = await (isTauri()
-            ? (await import('@tauri-apps/plugin-http')).fetch(`${engineBase()}${url}`, { ...rest, headers, signal })
-            : window.fetch(`${engineBase()}${url}`, { ...rest, headers, signal }))
+            ? (await import('@tauri-apps/plugin-http')).fetch(`${engineBase()}${url}`, retryOpts)
+            : window.fetch(`${engineBase()}${url}`, retryOpts))
           if (retry.ok) {
             if (raw) return retry as unknown as T
             return (await retry.json()) as T
           }
           const retryBody = await retry.text().catch(() => '')
-          throw new ShieldApiError(retry.status, retryBody, undefined, errCode)
+          let retryErrCode: string | undefined
+          try {
+            const parsed = JSON.parse(retryBody)
+            if (parsed && typeof parsed.error === 'string') retryErrCode = parsed.error
+          } catch {
+            // 非 JSON 响应忽略解析
+          }
+          // 重试返回的是最新的失败原因（例如 token 已恢复但又遇 origin_rejected），
+          // 绝不能拿旧响应的 errCode 盖上去；同时重试遇 origin_rejected 也要通知横幅。
+          if (retryErrCode === 'origin_rejected' && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('shield:origin_rejected'))
+          }
+          throw new ShieldApiError(retry.status, retryBody, undefined, retryErrCode)
         }
       } catch (e) {
         // 重读失败走原错误（但不要把 ShieldApiError 吞成通用错误）

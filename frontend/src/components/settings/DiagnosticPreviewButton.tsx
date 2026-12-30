@@ -49,7 +49,7 @@ export function DiagnosticPreviewButton() {
   return <>
     <Button size="sm" variant="outline" loading={busy} onClick={generate}>{t('p6.diagnostics.preview')}</Button>
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+      <DialogContent className="max-h-[85vh] max-w-3xl">
         <DialogHeader><DialogTitle>{t('p6.diagnostics.preview')}</DialogTitle></DialogHeader>
         <p className="text-sm text-muted-foreground">{t('p6.diagnostics.hint')}</p>
         {bundle?.selfcheck && <p className="text-sm">{bundle.selfcheck.summary_line}</p>}

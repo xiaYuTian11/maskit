@@ -108,6 +108,23 @@ CARRIERS: tuple = (
         source="https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures",
         restore_skip=(),
     ),
+    # Gemini 经 OpenAI 兼容网关暴露时，思想签名位于 messages[].extra_content.google
+    # （消息级或 tool_calls[] 级）的 thought_signature / thoughtSignature 字段。
+    # 官方要求下一轮完整原样回放，被自定义短词改写会导致上游 400 且会话不可恢复。
+    # scope="slot" 只锁签名字段本身：assistant/model 角色限定、业务 JSON（in_business）
+    # 内同名字段与用户消息（user 角色）均不豁免，命中计入 signed_blocks_skipped。
+    Carrier(
+        name="openai_gemini_thought_signature",
+        protocol="openai",
+        key="google",
+        parents=("extra_content",),
+        roles=("assistant", "model"),
+        types=(),
+        slots=("thought_signature", "thoughtSignature"),
+        scope="slot",
+        source="https://ai.google.dev/gemini-api/docs/thought-signatures",
+        restore_skip=(),
+    ),
     # LiteLLM 的 OpenAI 兼容层把 Anthropic 思考块摊到消息的 `thinking_blocks` 上。
     Carrier(
         name="litellm_thinking_blocks",

@@ -168,7 +168,7 @@ export function VisualMaskingCard({ cfg, toggle, onPatch, saving }: VisualMaskin
             disabled={saving}
             onCheckedChange={(v) => toggle('multimodal_vision', v)}
             aria-label={t('settings.visual.multimodal')}
-            className="scale-75"
+            className="shrink-0"
           />
         </div>
 

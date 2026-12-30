@@ -521,7 +521,7 @@ export default function AuditPage() {
                       <span className="truncate">{t(info.labelKey ?? info.label ?? '')}</span>
                       <Info className="h-3 w-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />
                     </button>
-                    <Switch checked={!!auditSignals[sig]} onCheckedChange={(v) => saveAudit({ op: 'set', path: ['signals', sig], value: v })} className="scale-75" />
+                    <Switch checked={!!auditSignals[sig]} onCheckedChange={(v) => saveAudit({ op: 'set', path: ['signals', sig], value: v })} className="shrink-0" />
                   </label>
                 )
               })}
@@ -598,7 +598,7 @@ export default function AuditPage() {
                   {cmdPatterns.map((p) => (
                     <div key={p.id ?? p.regex} className="flex items-start gap-2 rounded-lg border bg-muted/20 p-2">
                       <Switch
-                        checked={!!p.enabled} className="mt-0.5 scale-75"
+                        checked={!!p.enabled} className="mt-0.5 shrink-0"
                         onCheckedChange={(v) => saveCmdPatterns(cmdPatterns.map((x) => (x.id === p.id ? { ...x, enabled: v } : x)))}
                       />
                       <div className="min-w-0 flex-1">

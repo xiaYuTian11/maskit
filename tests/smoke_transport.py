@@ -135,7 +135,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, help="Test a frozen MaskitEngine instead of source mitmdump")
     parser.add_argument("--ner", action="store_true", help="Require real local model initialization and inference")
+    parser.add_argument(
+        "--ner-model-dir", type=Path, default=None,
+        help="External NER model directory staged into temporary DATA_ROOT/ner-models/ner_mini_zh "
+             "to verify on-demand download layout in frozen builds (implies --ner; model is never added to installer)",
+    )
     options = parser.parse_args()
+    if options.ner_model_dir is not None:
+        options.ner_model_dir = options.ner_model_dir.resolve()
+        if not (options.ner_model_dir / "model_quantized.onnx").is_file():
+            parser.error("--ner-model-dir must be a complete ner_mini_zh directory containing model_quantized.onnx")
+        options.ner = True
     if options.engine:
         options.engine = options.engine.resolve()
         script = options.engine.parent / "_internal" / "transparent.py"
@@ -182,6 +192,12 @@ def main():
                 ],
             }
             (data / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            if options.ner_model_dir:
+                # 模拟按需下载落盘后的目标布局（_INSTALL_ROOT/ner_mini_zh）；
+                # 仅放进临时 DATA_ROOT，绝不写进引擎产物目录或用户真实数据目录。
+                model_dest = data / "ner-models" / "ner_mini_zh"
+                model_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(options.ner_model_dir, model_dest)
             env = {k: v for k, v in os.environ.items()
                    if not k.upper().endswith("_PROXY")
                    and not k.startswith(("LLM_SHIELD_", "MASKIT_"))}

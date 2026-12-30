@@ -155,6 +155,8 @@ export interface SubscriptionStatusResponse {
   egress_source: string
   /** 最近一次出口代理 TCP 探测。直连或尚未探测时为 null。 */
   egress_reachable: boolean | null
+  /** 出口 TCP 探活暂时失败但本地监听仍保持在线（upstream 模式未退化为直连） */
+  egress_degraded?: boolean
   ca_cert_exists: boolean
   combined_ca_path: string
   combined_ca_exists: boolean
@@ -272,6 +274,10 @@ export interface ProxyStatus {
   subscription_port_listening?: boolean
   /** 订阅通道最近一次失败原因（空串 = 无错误），不影响主代理 */
   subscription_last_error?: string
+  /** 订阅出口探活暂时不可达，但监听保持在线且未退化为直连 */
+  subscription_egress_degraded?: boolean
+  /** 浏览器扩展令牌失配正在持续发生（近 90s 有扩展 Origin 的 403 拒绝），相关请求正在直通 */
+  ext_token_reject_active?: boolean
   stream_response: boolean
   stream_exclude_hosts: string[]
   stop_mode: 'error' | 'passthrough' | 'block'
