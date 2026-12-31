@@ -2010,6 +2010,8 @@ def _ensure_idle_reaper() -> None:
 
 def _rpc_config() -> Tuple[str, str]:
     """返回共享 NER RPC 配置 `(url, token)`；未启用或显式关闭时返回空串元组。"""
+    if getattr(_local, "force_local", False):
+        return "", ""
     if (os.environ.get("MASKIT_NER_SHARED") or "").strip() == "0":
         return "", ""
     url = (os.environ.get("MASKIT_NER_RPC_URL") or "").strip()
@@ -2802,7 +2804,12 @@ def _extract_entities_raw(text: str) -> List[Dict]:
 
 def _extract_single_for_rpc(text: str) -> Tuple[List[Dict], bool]:
     """共享 NER 服务端入口：本进程强制本地推理并返回 `(entities, complete)`。"""
-    entities = _extract_entities_raw(text)
+    prev = getattr(_local, "force_local", False)
+    _local.force_local = True
+    try:
+        entities = _extract_entities_raw(text)
+    finally:
+        _local.force_local = prev
     skips = getattr(_local, "skips", None) or {}
     complete = not any(k in _CACHE_POISON_SKIPS for k in skips if skips.get(k))
     return entities, complete

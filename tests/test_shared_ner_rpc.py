@@ -254,6 +254,28 @@ class SharedNerRpcTests(unittest.TestCase):
             self.assertTrue(resp["warmed"])
         self.assertEqual(len(warmed), 1)
 
+    def test_extract_single_for_rpc_never_self_loops(self):
+        sample = f"请联系{_TOK_A}处理"
+        ner_engine.begin_budget(1.0)
+        try:
+            with mock.patch.dict(os.environ, {
+                "MASKIT_NER_RPC_URL": "http://127.0.0.1:9",
+                "MASKIT_NER_RPC_TOKEN": "tok",
+                "MASKIT_NER_SHARED": "1",
+            }), mock.patch.object(
+                ner_engine, "_extract_via_rpc", side_effect=AssertionError("服务端不得自环调用 RPC"),
+            ), mock.patch.object(
+                ner_engine, "_extract_uncached",
+                return_value=[{"type": "NAME", "start": 3, "end": 6, "text": _TOK_A}],
+            ) as local_mock:
+                ents, complete = ner_engine._extract_single_for_rpc(sample)
+        finally:
+            ner_engine.end_budget()
+        self.assertEqual(local_mock.call_count, 1)
+        self.assertEqual(ents, [{"type": "NAME", "start": 3, "end": 6, "text": _TOK_A}])
+        self.assertTrue(complete)
+        self.assertFalse(getattr(ner_engine._local, "force_local", False))
+
     def test_panel_child_env_injection_and_cleanup(self):
         panel._stop_ner_rpc_server()
         env_off = panel._child_env_for_mitmdump()
