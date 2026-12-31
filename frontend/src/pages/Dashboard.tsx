@@ -8,7 +8,7 @@
  * - 最近事件 7 列表格
  * - 向导横幅 / 自动恢复横幅 / 引擎错误横幅
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVisibility } from '@/lib/useVisibility'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
@@ -101,13 +101,32 @@ function renderStatValue(v?: string | null) {
 }
 
 /**
- * 等比趋势图（无 preserveAspectRatio="none"，消除圆点/字体拉伸）+ 悬停读数。
+ * 自适应像素坐标趋势图 + 悬停读数。
+ * viewBox 宽度取容器实测像素宽度、高度固定与 CSS 高度一致（h-36 = 144px），
+ * 保证 SVG 视口宽高比恒等于实际像素宽高比：曲线始终铺满全宽、圆点恒为正圆不拉伸。
+ * 严禁只靠 aspect-* + max-h 而不写 h-*：max-h 截断高度后会被等比缩放挤成中间一小段。
  */
 function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
-  const W = 800
-  const H = 128
-  const pad = { t: 16, r: 12, b: 24, l: 12 }
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const [W, setW] = useState(800)
+  const H = 144
+  const pad = { t: 12, r: 8, b: 8, l: 8 }
+
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const updateWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width)
+      if (w > 0) setW(w)
+    }
+    updateWidth()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(updateWidth)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
   const vals = points.map((p) => p.requests ?? 0)
   const max = Math.max(1, ...vals)
   const n = Math.max(1, vals.length - 1)
@@ -134,7 +153,7 @@ function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
   const lastLabel = points[last]?.label ?? ''
 
   return (
-    <div className="relative mt-2 w-full">
+    <div ref={wrapRef} className="relative mt-2 w-full">
       {points.length > 0 && activeIdx >= 0 && (
         <div className="mb-1 flex items-center justify-end gap-2 text-2xs text-muted-foreground tabular-nums">
           <span>{points[activeIdx]?.label}</span>
@@ -143,7 +162,7 @@ function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
       )}
       <svg
         viewBox={`0 0 ${W} ${H}`}
-        className="block aspect-[800/128] w-full max-h-[156px]"
+        className="block h-36 w-full"
         onMouseLeave={() => setHoverIdx(null)}
       >
         <defs>
@@ -201,11 +220,13 @@ function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
             />
           )
         })}
-        <g fill="hsl(var(--muted-foreground))" fontSize="11" fontFamily="inherit">
-          <text x={pad.l} y={H - 5}>{firstLabel}</text>
-          {vals.length > 1 && <text x={W - pad.r} y={H - 5} textAnchor="end">{lastLabel}</text>}
-        </g>
       </svg>
+      {points.length > 0 && (
+        <div className="mt-1 flex items-center justify-between text-2xs text-muted-foreground">
+          <span>{firstLabel}</span>
+          {vals.length > 1 && <span>{lastLabel}</span>}
+        </div>
+      )}
     </div>
   )
 }

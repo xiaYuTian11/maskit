@@ -185,8 +185,11 @@
   h1 { font-weight: 700; letter-spacing: -0.01em; }
   h2 { font-weight: 600; }
   h3 { font-weight: 600; }
-  /* svg 兜底：任何漏了尺寸的图标不会被 viewBox 撑成巨图 */
-  svg { width: 16px; height: 16px; flex: none; }
+  /* svg 兜底：漏写尺寸的图标默认 16px 宽、按 viewBox 比例自适应高度。
+     严禁写死 height: 16px —— 只设 w-full（或靠 aspect-* 撑高）的图表/插画会被
+     压成「宽度上千 px、高度仅 16px」的扁条再被等比缩成中间一小段（控制台
+     Sparkline 实测事故）；写 h-* 类的图标由 utilities 正常覆盖不受影响。 */
+  svg { width: 16px; height: auto; flex: none; }
   /* 等宽元素统一用 JBMono（端口/路径/时间/代码），中文回退无衬线黑体防退化为点阵宋体 */
   code, kbd, samp, pre {
     font-family: 'JBMono', 'JetBrains Mono', 'SF Mono', 'Cascadia Code', Consolas,
