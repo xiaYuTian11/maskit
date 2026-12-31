@@ -1452,6 +1452,19 @@ fn show_and_focus(w: &tauri::WebviewWindow) {
     log::info!("window show_and_focus (visible={:?})", w.is_visible());
 }
 
+#[cfg(target_os = "windows")]
+fn same_window_instance(cur: &tauri::WebviewWindow, other: &tauri::WebviewWindow) -> bool {
+    match (cur.hwnd().ok(), other.hwnd().ok()) {
+        (Some(h1), Some(h2)) => cur.label() == other.label() && h1 == h2,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn same_window_instance(cur: &tauri::WebviewWindow, other: &tauri::WebviewWindow) -> bool {
+    cur.label() == other.label()
+}
+
 /// 把 show_and_focus 调度到窗口所属的 tao 主线程执行（已在主线程则直接同步执行）。
 /// 不阻塞后台调用线程，避免任何死锁；排队期间窗口若已被销毁或替换则自动放弃过期任务。
 fn dispatch_show_and_focus(app: &AppHandle, w: &tauri::WebviewWindow) {
@@ -1462,12 +1475,10 @@ fn dispatch_show_and_focus(app: &AppHandle, w: &tauri::WebviewWindow) {
     let w_clone = w.clone();
     let app_check = app.clone();
     if let Err(e) = app.run_on_main_thread(move || {
-        let still_valid = app_check
-            .get_webview_window("main")
-            .map(|cur| cur.label() == w_clone.label() && cur.hwnd().ok() == w_clone.hwnd().ok())
-            .unwrap_or(false);
-        if still_valid {
-            show_and_focus(&w_clone);
+        if let Some(cur) = app_check.get_webview_window("main") {
+            if same_window_instance(&cur, &w_clone) {
+                show_and_focus(&cur);
+            }
         }
     }) {
         log::error!("dispatch show_and_focus failed: {e}");
@@ -1725,7 +1736,10 @@ fn ui_idle_reaper_loop(app: AppHandle) {
         }
 
         let maximized = w.is_maximized().unwrap_or(false);
+        #[cfg(target_os = "windows")]
         let mut recorded = false;
+        #[cfg(not(target_os = "windows"))]
+        let recorded = false;
         #[cfg(target_os = "windows")]
         {
             // 若窗口当前处于最小化（用户最小化后又点 X 隐藏），outer_size/outer_position
