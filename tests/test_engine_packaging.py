@@ -219,6 +219,167 @@ class EngineSpecCoverageTests(unittest.TestCase):
         self.assertIn("'certifi'", src, "hiddenimports 里缺少 'certifi'")
         self.assertIn("collect_data_files('certifi')", src, "datas 里缺少 collect_data_files('certifi')")
 
+    def _spec_excludes(self):
+        """用 AST 精确解析 spec 中 `Analysis(..., excludes=[...])` 的字面量列表。"""
+        tree = ast.parse(self._spec_source())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Analysis":
+                for kw in node.keywords:
+                    if kw.arg == "excludes":
+                        return list(ast.literal_eval(kw.value))
+        raise AssertionError("未能在 spec 的 Analysis(...) 中解析到 excludes 列表")
+
+    def test_mitmproxy_startup_import_closure_not_excluded(self):
+        """mitmdump 启动链的「模块级裸 import 闭包」绝不能命中 `excludes`。
+
+        2026-12-31 实测连环事故（源码态永远绿、仅冻结态启动崩溃）：
+        瘦身把 `mitmproxy.addons.onboardingapp` 和 `ldap3` 塞进 `excludes`
+        （excludes 优先级高于 hiddenimports），但默认 addon 加载链：
+          addons/__init__.py → onboarding.py（模块级 from ...onboardingapp import app）
+                           → proxyauth.py（模块级 import ldap3）
+        均顶层裸依赖它们。`onboardingapp` 因数据目录被 collect_data_files 保留而代码被排除，
+        退化为 namespace package 报 `ImportError: cannot import name 'app' (unknown location)`；
+        修掉它后下一个 `proxyauth` 会继续报 `ModuleNotFoundError: No module named 'ldap3'`。
+
+        判据精确建模「模块被 import 时会执行的 import」：
+        - 不进入函数体 / 类体（运行时懒加载，如 mitmweb() 里的 tools.web）；
+        - 跳过 `if TYPE_CHECKING:` 与 `if __name__ == "__main__":` 维护块（如 emoji.py 尾部的抓表脚本）；
+        - `try/except` 内 import 视为有保护的可选依赖，不判为必崩；
+        - 已被 `excludes` 排除的 mitmproxy 子树不再向下展开（打包态不会执行其代码）；
+        - 仅用文件系统路径定位 mitmproxy 内部模块源码，不执行 import 避免副作用。
+        """
+        excludes = self._spec_excludes()
+        self.assertTrue(all(isinstance(e, str) for e in excludes),
+                        "spec excludes 必须全部是字符串字面量")
+        excl_set = set(excludes)
+
+        def excl_hit(mod):
+            parts = mod.split(".")
+            for i in range(1, len(parts) + 1):
+                pref = ".".join(parts[:i])
+                if pref in excl_set:
+                    return pref
+            return None
+
+        import mitmproxy  # 仅读取开发机安装目录路径
+
+        site_root = Path(mitmproxy.__file__).resolve().parent.parent
+
+        def find_local_file(mod):
+            base = site_root.joinpath(*mod.split("."))
+            init_py = base / "__init__.py"
+            if init_py.is_file():
+                return init_py, True
+            py = base.with_suffix(".py")
+            if py.is_file():
+                return py, False
+            return None, False
+
+        def module_level_imports(py_path, cur_mod, is_pkg):
+            t = ast.parse(py_path.read_text(encoding="utf-8", errors="replace"))
+            results = []
+
+            def visit(node, guarded):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    return
+                if isinstance(node, ast.If):
+                    test_src = ast.unparse(node.test)
+                    if test_src in ("TYPE_CHECKING", "typing.TYPE_CHECKING") or "__name__" in test_src:
+                        for o in node.orelse:
+                            visit(o, guarded)
+                        return
+                    for o in node.body + node.orelse:
+                        visit(o, guarded)
+                    return
+                if isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+                    for o in node.body:
+                        visit(o, True)
+                    for h in node.handlers:
+                        for o in h.body:
+                            visit(o, True)
+                    for o in node.orelse + node.finalbody:
+                        visit(o, guarded)
+                    return
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        results.append((a.name, guarded))
+                    return
+                if isinstance(node, ast.ImportFrom):
+                    if node.level == 0:
+                        base = node.module or ""
+                    else:
+                        pkg_parts = cur_mod.split(".") if is_pkg else cur_mod.split(".")[:-1]
+                        keep = len(pkg_parts) - (node.level - 1)
+                        base_parts = pkg_parts[:max(0, keep)]
+                        if node.module:
+                            base_parts += node.module.split(".")
+                        base = ".".join(base_parts)
+                    if base:
+                        results.append((base, guarded))
+                    for a in node.names:
+                        if a.name != "*":
+                            cand = (base + "." if base else "") + a.name
+                            results.append((cand, guarded))
+                    return
+                for child in ast.iter_child_nodes(node):
+                    visit(child, guarded)
+
+            for stmt in t.body:
+                visit(stmt, False)
+            return results
+
+        queue = [
+            "mitmproxy.tools.main",
+            "mitmproxy.tools.dump",
+            "mitmproxy.master",
+            "mitmproxy.addons",
+        ]
+        visited = set()
+        bad = []
+        while queue:
+            mod = queue.pop(0)
+            if mod in visited or not (mod == "mitmproxy" or mod.startswith("mitmproxy.")):
+                continue
+            visited.add(mod)
+            f, is_pkg = find_local_file(mod)
+            if f is None:
+                continue
+            for target, guarded in module_level_imports(f, mod, is_pkg):
+                hit = excl_hit(target)
+                if hit:
+                    # 过滤 `from pkg import attr` 中把普通函数/常量名拼成子模块的假阳性：
+                    # 对 mitmproxy.* 仅当 target 对应真实子模块文件、或其父包（非 attr）命中排除时才算冲突
+                    real = True
+                    if target.startswith("mitmproxy."):
+                        tf, _ = find_local_file(target)
+                        if tf is None and not excl_hit(".".join(target.split(".")[:-1])):
+                            real = False
+                    if real:
+                        if guarded:
+                            continue  # try 块内保护性导入允许降级
+                        bad.append("%s -> %s (excluded by %s)" % (mod, target, hit))
+                if target.startswith("mitmproxy.") and target not in visited and not excl_hit(target):
+                    tf, _ = find_local_file(target)
+                    if tf is not None:
+                        queue.append(target)
+
+        self.assertGreater(len(visited), 50, "闭包模块数异常少（解析逻辑可能失效导致假绿）")
+        self.assertEqual(sorted(set(bad)), [],
+                         "mitmdump 启动链的模块级裸 import 命中了 spec excludes，"
+                         "打包后代理必崩（源码态看不出来）：%s" % sorted(set(bad)))
+
+        # onboardingapp 同时不能被 spec 的 hiddenimports 过滤函数 `_is_mitm_tool_ui` 滤掉
+        tree = ast.parse(self._spec_source())
+        prefixes = ()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_is_mitm_tool_ui":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "startswith":
+                        prefixes = tuple(ast.literal_eval(sub.args[0]))
+        self.assertTrue(prefixes, "未能解析 _is_mitm_tool_ui 的前缀过滤规则（spec 格式变了？请同步断言）")
+        self.assertFalse("mitmproxy.addons.onboardingapp".startswith(prefixes),
+                         "_is_mitm_tool_ui 前缀过滤误伤了 mitmproxy.addons.onboardingapp")
+
 
 if __name__ == "__main__":
     unittest.main()

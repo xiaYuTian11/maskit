@@ -34,6 +34,8 @@
 
 ### 修复 / Fixed
 
+- 修复桌面打包瘦身误将 mitmproxy 默认组件（`onboardingapp`、`ldap3`）列入排除项，导致打包版 mitmdump 启动即报导入错误、代理无法启动并提示「引擎异常」的问题；新增启动导入闭包防误排除守卫测试。
+- Fixed an over-aggressive packaging exclusion that dropped mitmproxy default addon dependencies (`onboardingapp`, `ldap3`) from the desktop bundle (breaking mitmdump startup and showing "engine error"), and added a guard test against excluding startup imports.
 - 修复 AWS STS 临时凭据（`ASIA`）与混合大小写秘钥在预检中被跳过、PKCS#8 加密私钥漏检、OpenAI Responses 新增三类工具流式增量漏还原与 WebSocket 终态残段丢失问题。
 - Fixed `ACCESS_KEY` precheck skipping `ASIA` STS keys and mixed-case AWS secrets, encrypted PKCS#8 private key matching, three missing OpenAI Responses tool delta slots, and WebSocket terminal pending flushes.
 - 修复浏览器扩展 `mask-image` / `mask-file` 未校验会话标识、SW 重启离线误放行原图、`TypedArray` 切片偏移丢失、还原超时误卸载拦截及 `XHR` 恢复遗漏问题；服务端强制重签未注册的 `ext:` 会话。

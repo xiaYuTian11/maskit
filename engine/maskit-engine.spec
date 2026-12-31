@@ -223,17 +223,25 @@ a = Analysis(
               # - test/_pytest：标准库与测试框架自身测试套件
               'tornado', 'urwid', 'wcwidth', 'publicsuffix2',
               'pyreadline3', 'pythonnet', 'clr', 'clr_loader', 'lxml', 'pkg_resources',
-              # Tier 1 无损瘦身（2026-12-31）：
-              # - mitmproxy web/console/onboardingapp：堵住 mitmproxy.tools.main 漏网静态资源（1.7 MiB）
+              # Tier 1 瘦身（2026-12-31；onboardingapp 与 ldap3 误排除已回滚）：
+              # - mitmproxy web/console：堵住 mitmproxy.tools.web/.console 漏网入口（它们仅在
+              #   tools/main.py 的 mitmweb()/mitmproxy() 函数体内懒 import，mitmdump 不触发，排除安全）。
+              #   ⚠️ 严禁把 mitmproxy.addons.onboardingapp 加进 excludes：默认 addon 加载链
+              #   mitmproxy/addons/__init__.py → onboarding.py 顶层 `from ...onboardingapp import app` 必经它；
+              #   排除代码而保留数据目录会让它退化为 namespace package，mitmdump 启动即抛
+              #   `ImportError: cannot import name 'app' ... (unknown location)`（界面报「引擎异常」）。
+              #   ⚠️ 严禁排除 ldap3：同一加载链下一个默认 addon proxyauth.py 顶层无条件 `import ldap3`，
+              #   排除后 mitmdump 会紧跟着抛 ModuleNotFoundError。二者由
+              #   tests/test_engine_packaging.py 的模块级裸导入闭包守卫测试锁死。
               # - PIL.AvifImagePlugin/_avif/_imagingcms：全仓仅支持 PNG/JPEG/WEBP/BMP/TIFF（7.8 MiB）
               # - Crypto（pycryptodome）：pypdf 已用包内 cryptography，属构建机死冗余（1.7 MiB）
-              # - pygments/rich/fontTools/zopfli/bidi/ldap3/future/setuptools/trio/chardet/requests/
+              # - pygments/rich/fontTools/zopfli/bidi/future/setuptools/trio/chardet/requests/
               #   pydoc_data/numpy.{f2py,testing,polynomial,ma}：xref 实证零调用（PYZ 约 6.1 MiB）
-              'mitmproxy.tools.web', 'mitmproxy.tools.console', 'mitmproxy.addons.onboardingapp',
+              'mitmproxy.tools.web', 'mitmproxy.tools.console',
               'PIL.AvifImagePlugin', 'PIL._avif', 'PIL._imagingcms',
               'Crypto',
               'pygments', 'rich', 'fontTools', 'zopfli', 'bidi',
-              'ldap3', 'future', 'setuptools', 'trio', 'chardet', 'requests', 'pydoc_data',
+              'future', 'setuptools', 'trio', 'chardet', 'requests', 'pydoc_data',
               'numpy.f2py', 'numpy.testing', 'numpy.polynomial', 'numpy.ma',
               'onnxruntime.quantization', 'onnxruntime.tools', 'onnxruntime.datasets',
               'onnxruntime.transformers', '_pytest', 'test'],
