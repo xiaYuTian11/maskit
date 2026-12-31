@@ -10,8 +10,10 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useVisibility } from '@/lib/useVisibility'
 import { getStatsHistory, getTodayStats, getStatsModels, getPriceSyncStatus, getConfig, type StatsHistoryPoint } from '@/api/settings'
-import { BarChart3, TrendingUp, Layers, Trophy, Tags, LockKeyhole } from 'lucide-react'
-import { cn, formatCompactNumber, formatTokensShort } from '@/lib/utils'
+import { BarChart3, TrendingUp, Layers, Trophy, Tags, LockKeyhole, Gauge, ChevronRight } from 'lucide-react'
+import { cn, formatBytes, formatCompactNumber, formatPercent, formatTokensShort } from '@/lib/utils'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { Hint } from '@/components/common/Hint'
 import { isCredentialLabel, maskWord } from '@/lib/sensitive-word'
 import { groupWordsByIngress } from '@/lib/ingress-groups'
 import { useI18n } from '@/lib/i18n'
@@ -21,7 +23,6 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { ShareCard } from '@/components/stats/ShareCard'
 import { StatCard } from '@/components/patterns/StatCard'
-import { PageHeader } from '@/components/patterns/PageHeader'
 
 type Granularity = 'day' | 'hour'
 
@@ -48,7 +49,7 @@ const AUDIT_METRIC = { key: 'audit_signals' as const, labelKey: 'stats.audit2', 
 const TOKEN_COLOR = 'hsl(var(--primary))'
 
 export default function StatsPage() {
-  const { t } = useI18n()
+  const { t, tf } = useI18n()
   const { hidden } = useVisibility()
   const [granularity, setGranularity] = useState<Granularity>('day')
   const [days, setDays] = useState(30)
@@ -58,6 +59,12 @@ export default function StatsPage() {
     queryFn: () => getStatsHistory(days, granularity),
     refetchInterval: hidden ? false : 60000,
   })
+  const { data: prefixStats } = useQuery({
+    queryKey: ['todayStats', days >= 30 ? '30d' : '7d'],
+    queryFn: () => getTodayStats(days >= 30 ? '30d' : '7d'),
+    refetchInterval: hidden ? false : 60000,
+  })
+  const prefix = prefixStats?.prefix ?? null
   // 估算费用合计（与模型排行共用缓存；只计已定价模型）
   const { data: costData } = useQuery({
     queryKey: ['statsModels', '7'],
@@ -91,41 +98,48 @@ export default function StatsPage() {
 
   return (
     <div className="space-y-4">
-      {/* 页头。战绩卡片本地生成分享图，零上传 */}
-      <PageHeader title={t('stats.title')} subtitle={t('stats.subtitle')} actions={<ShareCard />} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">{t('stats.subtitle')}</p>
+        <ShareCard />
+      </div>
 
-      {/* 接口失败 ≠ 无流量：把「没读到」显示成「零数据」会掩盖引擎故障（与审计页同口径）。
-          定时 refetchInterval 会自动重试，这里只需如实可见。 */}
       {isError && (
         <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">
           <span className="min-w-0 flex-1 truncate">{t('stats.loadFail')}{String(error).slice(0, 80)}</span>
         </div>
       )}
 
-      {/* 粒度切换 */}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 shadow-card">
-        <div className="flex items-center gap-1 rounded-full bg-muted/70 p-1 text-xs">
-          {([['day', t('stats.byDay')], ['hour', t('stats.byHour')]] as const).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => { setGranularity(k); setDays(k === 'hour' ? 24 : 30) }}
-              className={cn('rounded-md px-3 py-1 font-medium transition-colors', granularity === k ? 'bg-card text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.18)] ring-1 ring-black/5 dark:ring-white/10' : 'text-muted-foreground hover:text-foreground')}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1 rounded-full bg-muted/70 p-1 text-xs">
-          {granularity === 'day'
-            ? ([['7', 'stats.period7d'], ['30', 'stats.period30d'], ['90', 'stats.period90d']] as const).map(([k, lk]) => (
-                <button key={k} type="button" onClick={() => setDays(Number(k))} className={cn('rounded-full px-3 py-1 font-medium transition-all', String(days) === k ? 'bg-card text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.18)] ring-1 ring-black/5 dark:ring-white/10' : 'text-muted-foreground hover:text-foreground')}>{t(lk)}</button>
-              ))
-            : ([['6', 'stats.period6h'], ['24', 'stats.period24h'], ['72', 'stats.period72h']] as const).map(([k, lk]) => (
-                <button key={k} type="button" onClick={() => setDays(Number(k))} className={cn('rounded-full px-3 py-1 font-medium transition-all', String(days) === k ? 'bg-card text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.18)] ring-1 ring-black/5 dark:ring-white/10' : 'text-muted-foreground hover:text-foreground')}>{t(lk)}</button>
-              ))
+      {/* 统一 SegmentedControl 粒度切换（消除外圆内方） */}
+      <div className="flex flex-wrap items-center gap-2.5 rounded-xl border bg-card p-3 shadow-card">
+        <SegmentedControl
+          size="sm"
+          ariaLabel={t('stats.byDay')}
+          value={granularity}
+          onChange={(k) => { setGranularity(k); setDays(k === 'hour' ? 24 : 30) }}
+          options={[
+            { value: 'day', label: t('stats.byDay') },
+            { value: 'hour', label: t('stats.byHour') },
+          ]}
+        />
+        <SegmentedControl
+          size="sm"
+          ariaLabel={t('stats.period30d')}
+          value={String(days)}
+          onChange={(k) => setDays(Number(k))}
+          options={
+            granularity === 'day'
+              ? [
+                  { value: '7', label: t('stats.period7d') },
+                  { value: '30', label: t('stats.period30d') },
+                  { value: '90', label: t('stats.period90d') },
+                ]
+              : [
+                  { value: '6', label: t('stats.period6h') },
+                  { value: '24', label: t('stats.period24h') },
+                  { value: '72', label: t('stats.period72h') },
+                ]
           }
-        </div>
+        />
         {isFetching && <span className="ml-auto text-xs text-muted-foreground">{t('stats.refreshing')}</span>}
       </div>
 
@@ -183,6 +197,98 @@ export default function StatsPage() {
 
       {/* 排行榜：拦得最多的词 + 类型分布 */}
       <Leaderboards days={days} granularity={granularity} hidden={hidden} />
+
+      {/* 进阶诊断：前缀保真度（自控制台迁入，默认折叠） */}
+      <div className="overflow-hidden rounded-xl border bg-card shadow-card">
+        <details className="group">
+          <summary className="flex cursor-pointer flex-wrap items-center gap-3 p-4 transition-colors hover:bg-muted/30">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-inset text-muted-foreground">
+              <Gauge className="h-[18px] w-[18px]" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold leading-5 text-foreground">
+                <span>{t('dash.prefixToggleTitle')}</span>
+                <Hint text={t('dash.prefixFidelityTooltip')} />
+              </div>
+              <div className="text-2xs font-medium text-muted-foreground">{t('dash.prefixHint')}</div>
+            </div>
+            {prefix && (
+              <span className="shrink-0 rounded-full border border-border bg-inset px-2.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                {tf('dash.prefixSamples', { n: prefix.masks.toLocaleString() })}
+              </span>
+            )}
+            <ChevronRight className="chev h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200" />
+          </summary>
+          <div className="px-4 pb-4">
+            <div className="grid grid-cols-1 gap-3 border-t border-border/60 pt-4 sm:grid-cols-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
+                  <span className="truncate">{t('dash.prefixClean')}</span>
+                  <Hint text={t('dash.prefixCleanTooltip')} />
+                </div>
+                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                  {prefix ? formatPercent(prefix.clean_rate, 1, { isNotFull: prefix.clean < prefix.masks }) : '—'}
+                </div>
+                <div className="truncate text-2xs text-muted-foreground">
+                  {prefix
+                    ? `${prefix.clean.toLocaleString()} / ${prefix.masks.toLocaleString()}`
+                    : (prefixStats?.mask_events ?? 0) > 0
+                      ? t('dash.prefixNoSamples')
+                      : t('dash.prefixNoData')}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
+                  <span className="truncate">{t('dash.prefixReuse')}</span>
+                  <Hint text={t('dash.prefixReuseTooltip')} />
+                </div>
+                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                  {prefix?.reuse_rate != null
+                    ? formatPercent(prefix.reuse_rate, 1, {
+                        isNotFull: prefix.rewritten > 0 && prefix.suffix_reused < prefix.rewritten,
+                      })
+                    : '—'}
+                </div>
+                <div className="truncate text-2xs text-muted-foreground">
+                  {prefix
+                    ? prefix.rewritten > 0
+                      ? `${prefix.suffix_reused.toLocaleString()} / ${prefix.rewritten.toLocaleString()}`
+                      : t('dash.prefixNoPlaceholder')
+                    : '—'}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
+                  <span className="truncate">{t('dash.prefixDiff')}</span>
+                  <Hint
+                    text={t('dash.prefixDiffTooltip')}
+                    content={
+                      <>
+                        <div>{t('dash.prefixDiffTooltip')}</div>
+                        {prefix?.avg_first_diff != null && (
+                          <div className="mt-1 border-t border-border pt-1 text-2xs text-muted-foreground">
+                            {tf('dash.prefixDiffExact', { n: prefix.avg_first_diff.toLocaleString() })}
+                          </div>
+                        )}
+                      </>
+                    }
+                  />
+                </div>
+                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                  {prefix?.avg_first_diff != null ? formatBytes(prefix.avg_first_diff) : '—'}
+                </div>
+                <div className="truncate text-2xs text-muted-foreground">
+                  {prefix
+                    ? prefix.rewritten > 0
+                      ? `${prefix.diff_samples.toLocaleString()} / ${prefix.rewritten.toLocaleString()}`
+                      : t('dash.prefixNoRewrite')
+                    : '—'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
     </div>
   )
 }
@@ -221,17 +327,17 @@ function ModelRanking({ hidden }: { hidden: boolean }) {
         <Trophy className="h-4 w-4 text-muted-foreground" />
         <span className="text-sm font-semibold">{t('stats.modelRanking')}</span>
         <span className="text-xs text-muted-foreground">{t('stats.modelHint')}</span>
-        <div className="ml-auto flex items-center gap-1 rounded-full bg-muted/70 p-1 text-xs">
-          {([['7', 'stats.period7d'], ['30', 'stats.period30d']] as const).map(([k, lk]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setRange(k)}
-              className={cn('rounded-full px-3 py-1 font-medium transition-all', range === k ? 'bg-card text-foreground shadow-[0_1px_2px_rgb(0_0_0/0.18)] ring-1 ring-black/5 dark:ring-white/10' : 'text-muted-foreground hover:text-foreground')}
-            >
-              {t(lk)}
-            </button>
-          ))}
+        <div className="ml-auto">
+          <SegmentedControl
+            size="sm"
+            ariaLabel={t('stats.modelRanking')}
+            value={range}
+            onChange={(k) => setRange(k)}
+            options={[
+              { value: '7', label: t('stats.period7d') },
+              { value: '30', label: t('stats.period30d') },
+            ]}
+          />
         </div>
       </div>
 

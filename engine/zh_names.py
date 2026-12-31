@@ -170,7 +170,7 @@ ZH_ROLES_STRONG = (
     "我叫", "他叫", "她叫", "名叫", "叫做", "尊敬的", "亲爱的", "转告", "抄送",
     # 「角色 + 是」形态
     "提交者是", "审核人是", "负责人是", "作者是", "客户是", "联系人是",
-    "申请人 是", "经办人是", "收件人是", "发件人是", "报告人是",
+    "申请人是", "经办人是", "收件人是", "发件人是", "报告人是",
     # 表单字段标签（2026-12-15，U5）：合同/工单/开户资料里最常见的写法。
     # 这批词只用于指人，加进来不会让普通技术文案满足"强证据"
     # ——`法定代表人某甲`/`开户名某乙` 原本因为**不在词表**而走进短名降噪，
@@ -710,6 +710,196 @@ def name_shape_ok(frag) -> bool:
         if len(s) > 40 or any(c.isdigit() for c in s):
             return False
         return bool(_LATIN_NAME_RX.match(s))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 短汉名自然语境补充证据与跨词碎片护栏（2026-12-31）
+#
+# 背景：原 `has_strong_context` 为了压住 0.15.1 的「简洁/时直/常暂存」普通词误报，
+# 对 2~3 字短汉名卡得很严，但也误伤了常见自然句里的真名：
+#   - 「把报告发给陈静」「麻烦把发票寄给赵磊」：`~给` 双字给予动词（发给/送给/寄给/留给/带给）
+#     不在强动词表里（表里只有转给/交给/告诉等）；
+#   - 「会计刘敏」「审核人周杰，复核人吴磊」：`会计` 与 `复核人` 均在前向强角色词表里漏收
+#     （`会计` 后置称谓表有、`审核人` 收了却漏了配对的 `复核人`）；
+#   - 「请把张三和李四的资料交给王五」：`把/将/让/请/找` 等单字使令动词紧贴人名，
+#     单看单字动词确实太泛，但配合「紧贴位置 + 名用字合法 + 反例词表 + 跨界词护栏」
+#     以及「连词左侧紧邻伙伴已确认」互证，可以窄边界放行而不扩散误报。
+#
+# 纪律（绝不影响其他正常识别）：
+# - 不修改 `find_names` 使用的任何既有表（`ZH_BEFORE_VERBS`/`ZH_ROLES_STRONG` 等），
+#   `find_names` 行为与等价性对拍完全不变；
+# - 所有词表都是独立私有常量，按长度预分组集合查找（O(1)），纯 stdlib 小切片，永不抛异常；
+# - 由 `transparent._name_without_support` 在既有降噪层内调用，CUSTOM_WORDS、
+#   非 NAME 标签、英文人名、4 字名与已确认值都不经过本补充放行逻辑。
+# ---------------------------------------------------------------------------
+
+# 前置双字给予/交接动词（`~给` 结构）：其受事在汉语里高度指向人。
+# 用前 8 字子串匹配，天然覆盖「发送给」（含子串「送给」）等复合写法。
+_GIVE_VERBS_EXTRA = ("发给", "送给", "寄给", "留给", "带给", "传给", "还给", "递给")
+
+# 前向强角色词扩展：在原 `ZH_ROLES_STRONG` 基础上补入「会计/出纳」（后置称谓表有、前置角色表漏）
+# 以及「复核人」（原 `ZH_ROLES_STRONG` 收了「审核人/审批人」却漏了审批流里成对出现的「复核人」，实测核实），
+# 窗口放宽到 16 字（仍用 _tail_hits 尾部匹配，只跨分隔符不跨汉字，不会串到前一个人名）。
+_ROLE_STRONG_EXT_BY_LEN = _by_len(tuple(ZH_ROLES_STRONG) + ("会计", "出纳", "复核人"))
+
+# 前置紧贴单字使令/处置动词（不放宽「和/与/跟」等纯连词——它们由已确认伙伴互证单独处理）。
+_TIGHT_PRE_VERBS = frozenset("把将让请找叫由跟问给")
+
+# 后置双字言语/认知动词：只用明确的双字词「反馈/表示」。
+# 严禁用单字「说」：`时直说并…` / `有误说并…` 等技术文案碎片会把 `时直` 之类普通词救活（0.15.1 教训）。
+_POST_VERBS_DOUBLE = ("反馈", "表示")
+
+# 名用字护栏的补充：新放宽分支要求「名」部分（去掉姓）1~2 字且每个字都不在 `ZH_NOT_GIVEN`
+# （排除 `X说`/`X的`/`X和` 类碎片尾巴；`name_shape_ok` 本身不查 `ZH_NOT_GIVEN`）。
+
+# 高频双字动作动词表（只收纯动作动词）：
+# 用于识别「3 字候选 XYZ 的前两字 XY 本身是动作动词」的跨词碎片（如 `商量一` 来自「商量一下」、
+# `研究一` 来自「研究一下」）。真实人名的「名」前 1~2 字组合不会恰好是这些高频动作动词。
+_VERB_CUT_PREFIX_BIGRAMS = frozenset((
+    "商量", "讨论", "研究", "汇报", "请示", "解释", "说明", "沟通", "交流", "协商",
+    "联系", "联络", "协调", "对接", "核对", "核查", "检查", "审查", "审核", "审批",
+    "确认", "回复", "反馈", "提交", "申请", "通知", "通报", "报告", "总结",
+    "整理", "记录", "准备", "安排", "执行", "处理", "解决", "修改", "测试", "验证",
+    "配置", "部署", "升级", "回滚", "发布", "上线", "排查", "分析", "评估", "统计",
+    "计算", "模拟", "演示", "演练", "操作", "运行", "调用", "读取", "写入",
+    "保存", "存储", "导出", "导入", "备份", "恢复", "删除", "清理", "更新", "同步",
+    "高抬",
+))
+
+# 新放宽分支专用的常见非人反例词：只作用于新增放宽分支，不影响原 `has_strong_context` 放行结果。
+_NON_PERSON_EXT_WORDS = frozenset((
+    "项目", "产品", "版本", "代码", "系统", "平台", "服务", "模块", "接口", "功能", "需求", "方案",
+    "成本", "进度", "排期", "质量", "风险", "问题", "文档", "报告", "测试", "上线", "发布", "配置",
+    "环境", "缓存", "网络", "服务器", "客户端", "用户", "权限", "账号", "密码", "日志",
+))
+
+# 新放宽分支专用的跨界双字词（frag 末字 + 紧跟的后一个字组成该词 => 右边界劈开了一个双字词）：
+# 如 `X经` 后紧跟 `理`（把「经理」切成了「X经」），或 `张三一` 后紧跟 `下`（把「一下」劈开）。
+# 2 字真名不受影响：「张三一下…」里的真名 span 是 `张三`（末字「三」+ 后字「一」=「三一」，不在表内）。
+_CUT_BIGRAMS_FOR_EXT = frozenset((
+    "一下", "一遍", "一些", "一点", "一起", "一直", "一次", "一会",
+    "经理", "总监", "主任", "老师", "教授", "医生", "律师", "先生", "女士", "小姐", "同学", "师傅", "会计", "博士",
+))
+
+# 紧贴左邻判定时允许直接跨过的空白与引号（不跨逗号/句号等标点，也不跨汉字）
+_PRE_TIGHT_SKIP = frozenset(" \t\u3000\"'“”‘’")
+_COORD_CHARS = frozenset("和与跟")
+
+
+def name_given_clean(frag) -> bool:
+    """名用字是否干净：姓氏之后的名部分为 1~2 个汉字且不含 `ZH_NOT_GIVEN` 虚词/动词字。"""
+    try:
+        if not frag or not isinstance(frag, str):
+            return False
+        slen = _surname_len_at(frag, 0)
+        if slen <= 0:
+            return False
+        given = frag[slen:]
+        if not (1 <= len(given) <= 2):
+            return False
+        for ch in given:
+            if not _is_han(ch) or ch in ZH_NOT_GIVEN:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def is_name_cut_fragment(frag) -> bool:
+    """3 字短汉名候选是否是「高频动作动词 + 后文一字」被切成的跨词碎片（如 `商量一`）。
+
+    例：`和同事商量一下怎么分工` 中，`同事` 在强角色词表里，会让 `find_names` 切出的
+    `商量一` 被判为强上下文；但前两字 `商量` 本身是高频动作动词，说明它是动词跨词切片。
+    自带称谓结尾（如 `张经理`）不属此类。
+    """
+    try:
+        if not frag or len(frag) != 3:
+            return False
+        if _tail_hits(frag, _ZH_TITLES_BY_LEN):
+            return False
+        return frag[:2] in _VERB_CUT_PREFIX_BIGRAMS
+    except Exception:
+        return False
+
+
+def _coord_partner_words(text: str, start: int):
+    """左侧紧邻连词 `和/与/跟` 时，返回连词左侧紧邻的候选伙伴词（末 3 字与末 2 字中形态合规者）。"""
+    j = start - 1
+    while j >= 0 and text[j] in _PRE_TIGHT_SKIP:
+        j -= 1
+    if j < 0 or text[j] not in _COORD_CHARS:
+        return ()
+    seg_end = j
+    p = seg_end - 1
+    while p >= 0 and seg_end - p < 6 and _is_han(text[p]):
+        p -= 1
+    seg = text[p + 1:seg_end]
+    out = []
+    for ln in (3, 2):
+        if len(seg) >= ln:
+            sub = seg[-ln:]
+            if name_shape_ok(sub) and name_given_clean(sub) and not is_name_cut_fragment(sub):
+                out.append(sub)
+    return tuple(out)
+
+
+def has_extended_person_context(text, start, end, partner_ok=None) -> bool:
+    """短汉名（2~3 字纯汉字、已过 `name_shape_ok`）的自然语境补充强证据（供降噪层 OR 补充）。
+
+    `partner_ok`：可选回调 `f(word) -> bool`，用于连词互证时判断左侧紧邻的伙伴词是否已被确认
+    （由 `transparent` 传入 `_short_name_confirmed`，使 `zh_names` 不反向依赖会话状态）。
+    只在窄边界证据成立且通过反例词/名用字/跨界双字词三重护栏时返回 True；异常一律返回 False。
+    """
+    try:
+        if not isinstance(text, str) or start < 0 or end <= start or end > len(text):
+            return False
+        frag = text[start:end]
+        if not (2 <= len(frag) <= 3) or not name_shape_ok(frag):
+            return False
+        if frag in _NON_PERSON_EXT_WORDS:
+            return False
+        if not name_given_clean(frag):
+            return False
+        # 跨界双字词护栏：候选最后一个字若与后一个字组成高频双字词，说明边界切在词中间
+        if end < len(text) and _is_han(text[end]) and (text[end - 1:end + 1] in _CUT_BIGRAMS_FOR_EXT):
+            return False
+
+        # 1) `~给` 双字给予动词（前 8 字子串，兼容「发送给」）
+        left8 = text[max(0, start - 8):start]
+        for w in _GIVE_VERBS_EXTRA:
+            if w in left8:
+                return True
+
+        # 2) 强角色词窗口扩至 16 字 + 前置职务「会计/出纳」（尾部匹配，只跨分隔符）
+        head16 = text[max(0, start - 16):_trim_separators(text, start)]
+        if _tail_hits(head16, _ROLE_STRONG_EXT_BY_LEN):
+            return True
+
+        # 3) 前置紧贴单字使令动词（只跳空白/引号，不跨标点或其他汉字）
+        j = start - 1
+        while j >= 0 and text[j] in _PRE_TIGHT_SKIP:
+            j -= 1
+        pc = text[j] if j >= 0 else ""
+        if pc and pc in _TIGHT_PRE_VERBS:
+            return True
+
+        # 4) 连词并列互证：仅当左侧紧邻的伙伴词本身已被确认（已打码/已进确认表）时搭车放行
+        if partner_ok is not None and callable(partner_ok):
+            for sub in _coord_partner_words(text, start):
+                try:
+                    if partner_ok(sub):
+                        return True
+                except Exception:
+                    continue
+
+        # 5) 后置紧贴双字言语动词「反馈 / 表示」（不含单字「说」）
+        tail = text[end:end + 6].lstrip(_SEPARATORS_STR)
+        for w in _POST_VERBS_DOUBLE:
+            if tail.startswith(w):
+                return True
+        return False
     except Exception:
         return False
 

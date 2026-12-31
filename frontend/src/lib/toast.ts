@@ -76,6 +76,7 @@ let host: HTMLElement | null = null
 let nextId = 1
 const items: ToastItem[] = []
 
+// 迁至右下角避免遮挡顶栏启停胶囊与外观浮层，并读取应用内语言设置。
 function ensureHost(): HTMLElement {
   if (!host || !host.isConnected) {
     host = document.createElement('div')
@@ -83,7 +84,7 @@ function ensureHost(): HTMLElement {
     host.setAttribute('role', 'region')
     host.setAttribute('aria-live', 'polite')
     host.className =
-      'fixed right-4 top-[4.5rem] z-[200] flex w-[calc(100vw-2rem)] max-w-[360px] flex-col gap-2.5 pointer-events-none sm:right-5'
+      'fixed bottom-5 right-5 z-[200] flex w-[calc(100vw-2rem)] max-w-[360px] flex-col gap-2 pointer-events-none'
     document.body.appendChild(host)
   }
   return host
@@ -122,10 +123,19 @@ function dismiss(item: ToastItem) {
   const idx = items.indexOf(item)
   if (idx >= 0) items.splice(idx, 1)
   item.el.style.animation = 'toast-out 0.18s ease forwards'
+  item.el.style.transition = 'max-height 180ms ease, margin 180ms ease, padding 180ms ease, opacity 180ms ease'
+  item.el.style.maxHeight = `${item.el.offsetHeight}px`
+  item.el.style.overflow = 'hidden'
   item.el.style.pointerEvents = 'none'
+  requestAnimationFrame(() => {
+    item.el.style.maxHeight = '0px'
+    item.el.style.paddingTop = '0px'
+    item.el.style.paddingBottom = '0px'
+    item.el.style.opacity = '0'
+  })
   setTimeout(() => {
     item.el.remove()
-  }, 190)
+  }, 200)
 }
 
 function pause(item: ToastItem) {
@@ -214,9 +224,14 @@ export function toast(
     return
   }
 
-  const closeLabel = typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('zh')
-    ? '关闭提示'
-    : 'Close notification'
+  const appLang = (() => {
+    try {
+      return document.documentElement.lang || localStorage.getItem('shield_lang') || ''
+    } catch {
+      return ''
+    }
+  })()
+  const closeLabel = appLang.toLowerCase().startsWith('en') ? 'Close notification' : '关闭提示'
 
   const item: ToastItem = {
     id: nextId++,

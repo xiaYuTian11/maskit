@@ -6,60 +6,51 @@
   /* shadcn/ui 颜色变量（浅色）：背景 slate-50 与白卡拉开层次 */
   :root {
     color-scheme: light;
-    /* ===== macOS 浅色（Big Sur+ 语义色）=====
-       窗口底 #EAEAED / 卡面纯白 / 标签 #1D1D1F（Apple labelColor）
-       强调色 #007AFF（systemBlue），不是自选靛蓝 —— macOS 原生控件的辨识度
-       有一半来自这个蓝。 */
-    --background: 240 6% 92.5%;
-    --foreground: 240 5% 11%;
+    /* ===== Liquid Glass 2.0 浅色（清透冷雾白 + 4 级 Surface 阶梯）===== */
+    --background: 220 25% 95%;
+    --surface-sidebar: 220 20% 92%;
+    --surface-inset: 220 18% 96.5%;
+    --foreground: 222 18% 12%;
     --card: 0 0% 100%;
-    --card-foreground: 240 5% 11%;
+    --card-foreground: 222 18% 12%;
     --field: 0 0% 100%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 5% 11%;
+    --popover-foreground: 222 18% 12%;
     --primary: 211 100% 50%;
     --primary-foreground: 0 0% 100%;
-    /* 文字专用强调色：systemBlue 作填充够用（白字 4.4:1），作 11px 文字只有 3.98:1。
-       拆出 ink 一档给链接/可点文本，填充色不动。深色下反过来取亮版。 */
     --primary-ink: 211 100% 34%;
-    --secondary: 240 5% 96%;
-    --secondary-foreground: 240 5% 11%;
-    --muted: 240 5% 96%;
-    --muted-foreground: 240 3% 42%;
-    --accent: 240 5% 92%;
-    --accent-foreground: 240 5% 11%;
+    --secondary: 220 16% 94%;
+    --secondary-foreground: 222 18% 12%;
+    --muted: 220 16% 94.5%;
+    --muted-foreground: 220 9% 42%;
+    --accent: 220 16% 91%;
+    --accent-foreground: 222 18% 12%;
     --destructive: 3 100% 59%;
     --destructive-foreground: 0 0% 100%;
     --destructive-ink: 4 90% 42%;
     --success: 145 63% 38%;
-    /* 状态文字专用：与 --primary-ink 同理，填充色当 11px 文字不够 4.5:1。
-       浅色取 700 档（≈5.0–5.5:1），深色取 400 档。 */
     --success-ink: 160 94% 25%;
     --warning-ink: 32 95% 37%;
     --warning: 35 100% 45%;
-    --border: 240 5% 85%;
-    --input: 240 5% 80%;
+    --border: 220 14% 86%;
+    --input: 220 13% 81%;
     --ring: 211 100% 50%;
-    /* 12px：与 Tailwind 原生 xl 对齐。原来的 14px 让 `rounded-lg` 比 `rounded-xl` 更圆，
-       大分组比卡片还圆 —— 圆角阶梯是倒挂的。 */
     --radius: 0.75rem;
-    /* macOS 的阴影是一圈「极细轮廓 + 浅投影」，不是大范围弥散——
-       卡片看起来是「贴在窗口上的一片材料」，而不是浮在空中的纸。 */
-    /* 深浅两端同构：一层极淡顶光 + 垂直渐变。顶光给窗口「受光面」，
-       色相永远是中性 —— 背景带蓝紫光晕会和「颜色只表达状态」直接打架。 */
+    /* 零实时模糊「静谧微光」画布：柔和日光 + 极克制冰蓝环境折射 */
     --bg-image:
-      radial-gradient(1200px 700px at 50% -25%, hsl(0 0% 100% / 0.85), transparent 62%),
-      linear-gradient(180deg, hsl(240 6% 93%) 0%, hsl(240 6% 91%) 100%);
-    /* 投影比之前多一级：只有 1px/2px 两层时，白卡在灰底上「飘不起来」，
-       整页看着像被熨斗压过。第三层是远而浅的一圈，负责把卡片从背景里抬出来。 */
+      radial-gradient(1100px 620px at 14% -18%, rgb(59 130 246 / 0.065), transparent 62%),
+      radial-gradient(900px 540px at 88% -12%, rgb(14 165 233 / 0.05), transparent 60%),
+      linear-gradient(180deg, hsl(220 26% 96%) 0%, hsl(220 22% 93.5%) 100%);
     --shadow-card:
-      0 0 0 0.5px rgb(0 0 0 / 0.06),
-      0 1px 3px rgb(0 0 0 / 0.07),
-      0 4px 12px -4px rgb(0 0 0 / 0.06);
+      inset 0 1px 0 0 rgb(255 255 255 / 0.9),
+      0 0 0 0.5px rgb(15 23 42 / 0.06),
+      0 2px 6px -1px rgb(15 23 42 / 0.05),
+      0 8px 20px -8px rgb(15 23 42 / 0.06);
     --shadow-card-hover:
-      0 0 0 0.5px rgb(0 0 0 / 0.08),
-      0 2px 6px rgb(0 0 0 / 0.08),
-      0 14px 28px -10px rgb(0 0 0 / 0.16);
+      inset 0 1px 0 0 rgb(255 255 255 / 0.95),
+      0 0 0 0.5px rgb(15 23 42 / 0.09),
+      0 4px 10px -2px rgb(15 23 42 / 0.07),
+      0 16px 32px -12px rgb(15 23 42 / 0.14);
     --shadow-popover:
       inset 0 1px 0 0 rgb(255 255 255 / 0.85),
       0 0 0 1px rgb(0 0 0 / 0.06),
@@ -74,29 +65,25 @@
 
   [data-theme='dark'] {
     color-scheme: dark;
-    /* ===== macOS 深色 =====
-       窗口底 #17171A / 卡面 #222226 / 标签 #F5F5F7
-       强调色 #0A84FF（systemBlue Dark）。 */
-    --background: 240 4% 9.5%;
-    --foreground: 240 6% 96%;
-    /* 14% 的卡面与 9.5% 的窗口底只差 1.13:1，实际观感是「整页一块」：
-       深色下卡片边界本来就靠阴影与 0.5px 白边，底色不拉开就完全糊在一起。
-       17% 拉到 1.25:1，同层级（hover/tooltip）跟着上抬，层级不能倒挂。 */
-    --card: 240 4% 17%;
-    --card-foreground: 240 6% 96%;
-    --field: 240 4% 12%;
-    --popover: 240 4% 19%;
-    --popover-foreground: 240 6% 96%;
+    /* ===== Liquid Glass 2.0 深色（冷曜石画布 + Specular Rim 受光折边）===== */
+    --background: 222 22% 7.5%;
+    --surface-sidebar: 222 18% 9.8%;
+    --surface-inset: 222 18% 10.2%;
+    --foreground: 220 14% 96%;
+    --card: 222 16% 13.5%;
+    --card-foreground: 220 14% 96%;
+    --field: 222 18% 10.8%;
+    --popover: 222 15% 16%;
+    --popover-foreground: 220 14% 96%;
     --primary: 211 100% 52%;
     --primary-foreground: 0 0% 100%;
     --primary-ink: 211 100% 68%;
-    /* 列表 hover / 选中态必须比卡片本身更亮一点，否则控件「消失」在卡面里 */
-    --secondary: 240 4% 23%;
-    --secondary-foreground: 240 6% 96%;
-    --muted: 240 4% 19%;
-    --muted-foreground: 240 3% 64%;
-    --accent: 240 4% 28%;
-    --accent-foreground: 240 6% 96%;
+    --secondary: 222 14% 19%;
+    --secondary-foreground: 220 14% 96%;
+    --muted: 222 15% 16.5%;
+    --muted-foreground: 220 9% 63%;
+    --accent: 222 14% 23%;
+    --accent-foreground: 220 14% 96%;
     --destructive: 4 100% 62%;
     --destructive-foreground: 0 0% 100%;
     --destructive-ink: 4 100% 64%;
@@ -104,25 +91,27 @@
     --success-ink: 158 64% 52%;
     --warning-ink: 43 96% 56%;
     --warning: 38 100% 56%;
-    --border: 240 5% 24%;
-    --input: 240 5% 27%;
+    --border: 222 12% 22%;
+    --input: 222 12% 25%;
     --ring: 211 100% 52%;
     --radius: 0.75rem;
-    /* 深色下的「轮廓」用 6% 白而不是黑：黑边在深色里会把卡片切成硬块，
-       白边更像材料本身的边缘反光。 */
+    /* 零实时模糊「静谧微光」深色画布：深海蓝与极淡青绿环境折射 */
     --bg-image:
-      radial-gradient(1200px 700px at 50% -25%, hsl(0 0% 100% / 0.05), transparent 62%),
-      linear-gradient(180deg, hsl(240 4% 10.5%) 0%, hsl(240 4% 9%) 100%);
+      radial-gradient(1080px 620px at 14% -20%, rgb(56 130 246 / 0.11), transparent 62%),
+      radial-gradient(920px 520px at 88% -15%, rgb(20 184 166 / 0.065), transparent 58%),
+      linear-gradient(180deg, hsl(222 24% 8.5%) 0%, hsl(222 22% 6.8%) 100%);
     --shadow-card:
-      inset 0 0.5px 0 0 rgb(255 255 255 / 0.10),
-      0 0 0 0.5px rgb(255 255 255 / 0.07),
-      0 1px 2px rgb(0 0 0 / 0.45),
-      0 8px 24px -12px rgb(0 0 0 / 0.7);
+      inset 0 1px 0 0 rgb(255 255 255 / 0.12),
+      inset 0 0 0 0.5px rgb(255 255 255 / 0.05),
+      0 0 0 0.5px rgb(0 0 0 / 0.45),
+      0 2px 4px rgb(0 0 0 / 0.35),
+      0 12px 28px -14px rgb(0 0 0 / 0.72);
     --shadow-card-hover:
-      inset 0 0.5px 0 0 rgb(255 255 255 / 0.14),
-      0 0 0 0.5px rgb(255 255 255 / 0.10),
-      0 2px 6px rgb(0 0 0 / 0.5),
-      0 16px 36px -14px rgb(0 0 0 / 0.8);
+      inset 0 1px 0 0 rgb(255 255 255 / 0.18),
+      inset 0 0 0 0.5px rgb(255 255 255 / 0.08),
+      0 0 0 0.5px rgb(0 0 0 / 0.5),
+      0 4px 10px rgb(0 0 0 / 0.45),
+      0 18px 38px -14px rgb(0 0 0 / 0.82);
     --shadow-popover:
       inset 0 1px 0 0 rgb(255 255 255 / 0.10),
       0 0 0 1px rgb(255 255 255 / 0.08),
@@ -321,37 +310,47 @@ html.is-page-hidden *::after {
 .anim-dialog-in { animation: dialog-in 160ms cubic-bezier(0.16, 1, 0.3, 1); }
 .anim-popover-in { animation: popover-in 130ms cubic-bezier(0.16, 1, 0.3, 1); }
 
-/* ===== 自定义背景图：主动开启时内容区透出壁纸，卡片跟随 --card-opacity 半透磨砂 =====
-   默认不启用壁纸（无 .has-custom-bg）时，整站为干净的纯色实底；
-   用户主动在「个性化背景」里选图/预设后，侧栏与顶栏由 .vibrancy 提供毛玻璃，
-   主内容区透明露出底层壁纸，卡片按 --card-opacity 透光并叠加 backdrop-filter 磨砂。 */
-/* 卡片容器（非内嵌按钮/工具栏芯片/嵌套子卡片的 .bg-card）在开启壁纸时获得磨砂透光，
-   卡片内嵌套的 .bg-card（如虚拟列表行、表头、分段按钮）保持自身实底与 hover 语义 */
+/* ===== Liquid Glass 2.0 自定义壁纸态（严控活跃 backdrop-filter ≤ 4 层）=====
+   - 仅对侧栏/顶栏 (.vibrancy)、模态弹窗 (.dialog-surface/.dialog-chrome)、浮层/Toast (.glass-overlay)
+     以及关键 Hero 焦点卡 (.hero-glass) 启用实时 backdrop-filter；
+   - 主内容区普通滚动卡片使用高质感半透渐变底 + Specular Rim 折射高光描边，避免 20+ 张卡片
+     同时开启实时模糊导致 WebView2 滚动掉帧与 GPU 飙高；
+   - 彻底移除旧版浑浊的 .has-custom-bg::before 灰膜。 */
 .has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card) {
   background-color: hsl(var(--card) / var(--card-opacity, 0.78));
-  backdrop-filter: blur(16px) saturate(160%);
-  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  background-image: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.09) 0%,
+    rgb(255 255 255 / 0.015) 42%,
+    transparent 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.24),
+    0 0 0 0.5px rgb(255 255 255 / 0.12),
+    0 10px 28px -12px rgb(0 0 0 / 0.28);
 }
-/* 页面工具栏仅在开启自定义壁纸时叠加轻量磨砂，默认实底不额外触发 backdrop-filter 合成层 */
+[data-theme='light'] .has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card) {
+  background-image: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 0.62) 0%,
+    rgb(255 255 255 / 0.22) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.92),
+    0 0 0 0.5px rgb(15 23 42 / 0.07),
+    0 10px 26px -12px rgb(15 23 42 / 0.12);
+}
+.has-custom-bg .hero-glass {
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+}
 .has-custom-bg .toolbar-surface {
-  background-color: hsl(var(--card) / 0.65);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background-color: hsl(var(--card) / 0.72);
 }
 /* 浮层不透明：下拉菜单浮在图上必然读不清，这里直接给实底 */
 .has-custom-bg [data-radix-popper-content-wrapper] [role='listbox'],
 .has-custom-bg .bg-popover {
   background-color: hsl(var(--popover));
-}
-/* 壁纸色调保护层：深色模式下叠加深色半透明、浅色模式下叠加浅色半透明，
-   让高亮白斑/死黑区域不会直接吞掉页面标题与副标题文字。 */
-.has-custom-bg::before {
-  content: '';
-  position: fixed;
-  inset: 0;
-  z-index: -9;
-  pointer-events: none;
-  background: linear-gradient(180deg, hsl(var(--background) / 0.25) 0%, hsl(var(--background) / 0.15) 100%);
 }
 
 /* 折叠区的自绘箭头：写在 @layer base 里会被 utilities 层的
@@ -392,21 +391,19 @@ details[open] > summary .chev {
     0 0 0 1px rgb(0 0 0 / 0.08);
 }
 
-/* ===== macOS Vibrancy =====
-   仅在开启自定义壁纸（.has-custom-bg）时启用半透毛玻璃（blur(20px) saturate(180%)）；
-   默认无壁纸时直接走实底 --card 色值，避免侧栏/顶栏在纯色背景下无意义触发实时 backdrop-filter。 */
+/* ===== Liquid Glass Vibrancy（侧栏与顶栏）=====
+   默认态使用比内容画布更沉稳的 --surface-sidebar（纠正视觉重力倒挂）；
+   壁纸态启用实时毛玻璃 blur(22px) saturate(185%)。 */
 .vibrancy {
-  background-color: hsl(var(--card));
+  background-color: hsl(var(--surface-sidebar));
 }
 .has-custom-bg .vibrancy {
-  /* 必须 hsl() 包一层：--card 是「0 0% 100%」这种分量三元组，不是颜色值，
-     直接丢进 color-mix() 会让整条声明被丢弃 → 侧栏/顶栏只剩 blur、没有底色。 */
-  background-color: hsl(var(--card) / 0.74);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  background-color: hsl(var(--surface-sidebar) / 0.72);
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
 }
 [data-theme='dark'] .has-custom-bg .vibrancy {
-  background-color: hsl(var(--card) / 0.68);
+  background-color: hsl(var(--surface-sidebar) / 0.66);
 }
 
 /* ===== 弹窗玻璃材质与吸顶/吸底铬层 =====
@@ -443,6 +440,7 @@ details[open] > summary .chev {
 @media (prefers-reduced-transparency: reduce) {
   .vibrancy,
   .has-custom-bg .vibrancy,
+  .has-custom-bg .hero-glass,
   .has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card),
   .dialog-surface,
   .dialog-chrome,

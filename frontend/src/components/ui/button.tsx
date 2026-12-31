@@ -10,12 +10,14 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default:
-          "bg-primary text-primary-foreground shadow-sm hover:bg-primary/90",
+    default:
+          "bg-gradient-to-b from-primary to-primary/90 text-primary-foreground shadow-[inset_0_1px_0_0_rgb(255_255_255_/_0.24),0_1px_2px_rgb(0_0_0_/_0.14)] hover:brightness-105",
         destructive:
-          "bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90",
+          "bg-gradient-to-b from-destructive to-destructive/90 text-destructive-foreground shadow-[inset_0_1px_0_0_rgb(255_255_255_/_0.18),0_1px_2px_rgb(0_0_0_/_0.14)] hover:brightness-105",
+        warning:
+          "border border-warning/45 bg-warning/15 text-warning-ink shadow-[inset_0_1px_0_0_rgb(255_255_255_/_0.14)] hover:bg-warning/25",
         outline:
-          "border border-input bg-field/85 shadow-sm hover:border-foreground/20 hover:bg-accent/70 hover:text-accent-foreground",
+          "border border-border/80 bg-card/85 shadow-[inset_0_0.5px_0_0_rgb(255_255_255_/_0.12),0_1px_2px_rgb(0_0_0_/_0.05)] hover:border-foreground/25 hover:bg-accent/70 hover:text-accent-foreground",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-accent",
         ghost: "hover:bg-accent/75 hover:text-accent-foreground",

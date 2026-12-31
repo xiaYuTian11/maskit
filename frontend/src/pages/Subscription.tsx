@@ -611,9 +611,7 @@ export default function SubscriptionPage() {
       />
 
       {remoteMode && (
-        <p role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
-          {unsupportedHint}
-        </p>
+        <Alert variant="warning">{unsupportedHint}</Alert>
       )}
       {containerLocalMode && (
         <div role="status" className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
@@ -643,7 +641,7 @@ export default function SubscriptionPage() {
                   <span
                     className={cn(
                       'inline-block h-1.5 w-1.5 rounded-full',
-                      subscriptionReady ? 'bg-emerald-500' : 'bg-amber-500',
+                      subscriptionReady ? 'bg-success' : 'bg-warning',
                     )}
                     aria-hidden="true"
                   />
@@ -746,15 +744,10 @@ export default function SubscriptionPage() {
                       </div>
                     </div>
 
-                    {/* 主代理未运行提示 */}
                     {!proxyRunning && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
-                        <div className="flex items-center gap-2">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          <span>{t('subscription.proxyStoppedHint')}</span>
-                        </div>
-
-                      </div>
+                      <Alert variant="warning">
+                        <AlertDescription className="text-foreground/90">{t('subscription.proxyStoppedHint')}</AlertDescription>
+                      </Alert>
                     )}
 
                     {!remoteMode && proxyRunning && !subscriptionReady && subCfg.enabled && (Boolean(subErrorRaw) || egressReachable === false || !startingGrace) && (
@@ -766,41 +759,38 @@ export default function SubscriptionPage() {
                           </AlertDescription>
                         </Alert>
                       ) : (
-                        <div
-                          role="status"
-                          className="flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/[0.07] px-3.5 py-2.5 text-xs text-warning-ink"
-                        >
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{egressReachable === false && !subErrorRaw ? t('subscription.errEgressUnreachable') : subErrorText}</span>
-                        </div>
+                        <Alert variant="warning">
+                          <AlertDescription className="text-foreground/90">
+                            {egressReachable === false && !subErrorRaw ? t('subscription.errEgressUnreachable') : subErrorText}
+                          </AlertDescription>
+                        </Alert>
                       )
                     )}
 
                     {/* 封装漂移告警：CLI 自动更新可能覆盖托管封装或迁移原生目标 */}
                     {profile.has_cli_adapter && !remoteMode && cliStatus
                       && (cliStatus.wrapper_tampered || cliStatus.target_missing) && (
-                      <div className="flex flex-col gap-2 rounded-md border border-warning/45 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
-                        <div className="flex items-start gap-2">
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <div className="space-y-0.5">
-                            <p className="font-medium">
-                              {cliStatus.wrapper_tampered
-                                ? t('subscription.wrapperTamperedWarn')
-                                : tf('subscription.targetMissingWarn', { cli: profile.command_hint || profile.cli })}
-                            </p>
-                            <p>{t('subscription.wrapperDriftHint')}</p>
-                          </div>
-                        </div>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          className="shrink-0"
-                          disabled={busy || remoteMode || riskAckVersion === null}
-                          onClick={() => void handleOneClickToggle(profile, true)}
-                        >
-                          {t('subscription.repairWrapperBtn')}
-                        </Button>
-                      </div>
+                      <Alert
+                        variant="warning"
+                        action={
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="shrink-0"
+                            disabled={busy || remoteMode || riskAckVersion === null}
+                            onClick={() => void handleOneClickToggle(profile, true)}
+                          >
+                            {t('subscription.repairWrapperBtn')}
+                          </Button>
+                        }
+                      >
+                        <AlertTitle className="text-xs">
+                          {cliStatus.wrapper_tampered
+                            ? t('subscription.wrapperTamperedWarn')
+                            : tf('subscription.targetMissingWarn', { cli: profile.command_hint || profile.cli })}
+                        </AlertTitle>
+                        <AlertDescription className="text-2xs text-foreground/85">{t('subscription.wrapperDriftHint')}</AlertDescription>
+                      </Alert>
                     )}
 
                     {/* 原生 CLI 未找到或 PATH 优先级 / PowerShell 执行策略提醒 */}
@@ -810,36 +800,34 @@ export default function SubscriptionPage() {
                       </div>
                     )}
                     {cliStatus?.installed && cliStatus.ps_execution_policy_blocked && (
-                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
-                        <div className="flex items-start gap-2">
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{t('subscription.psExecPolicyWarn')}</span>
-                        </div>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          className="shrink-0"
-                          onClick={() => void doCopy(
-                            `pspolicy-${profile.id}`,
-                            'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned',
-                          )}
-                        >
-                          {copiedKey === `pspolicy-${profile.id}` ? (
-                            <Check className="mr-1 h-3 w-3 text-success-ink" />
-                          ) : (
-                            <Copy className="mr-1 h-3 w-3" />
-                          )}
-                          {t('subscription.copyPsPolicyCmd')}
-                        </Button>
-                      </div>
+                      <Alert
+                        variant="warning"
+                        action={
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="shrink-0"
+                            onClick={() => void doCopy(
+                              `pspolicy-${profile.id}`,
+                              'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned',
+                            )}
+                          >
+                            {copiedKey === `pspolicy-${profile.id}` ? (
+                              <Check className="mr-1 h-3 w-3 text-success-ink" />
+                            ) : (
+                              <Copy className="mr-1 h-3 w-3" />
+                            )}
+                            {t('subscription.copyPsPolicyCmd')}
+                          </Button>
+                        }
+                      >
+                        <AlertDescription className="text-2xs text-foreground/90">{t('subscription.psExecPolicyWarn')}</AlertDescription>
+                      </Alert>
                     )}
                     {cliStatus?.installed && cliStatus.native_in_system_path && (
-                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
-                        <div className="flex items-start gap-2">
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{tf('subscription.systemPathWarn', { dir: cliStatus.target_dir })}</span>
-                        </div>
-                        {profile.snippets?.powershell_function && (
+                      <Alert
+                        variant="warning"
+                        action={profile.snippets?.powershell_function ? (
                           <Button
                             size="xs"
                             variant="outline"
@@ -856,17 +844,16 @@ export default function SubscriptionPage() {
                             )}
                             {t('subscription.copyPsFnBtn')}
                           </Button>
-                        )}
-                      </div>
+                        ) : undefined}
+                      >
+                        <AlertDescription className="text-2xs text-foreground/90">{tf('subscription.systemPathWarn', { dir: cliStatus.target_dir })}</AlertDescription>
+                      </Alert>
                     )}
                     {cliStatus?.installed && !cliStatus.native_in_system_path
                       && (!cliStatus.wrapper_in_path || !cliStatus.precedes_native) && (
-                      <div className="flex flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-2xs text-warning-ink sm:flex-row sm:items-center sm:justify-between">
-                        <div className="flex items-start gap-2">
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{tf('settings.subscription.pathOrderWarn', { dir: cliStatus.target_dir })}</span>
-                        </div>
-                        {profile.snippets?.shell_path_hint && (
+                      <Alert
+                        variant="warning"
+                        action={profile.snippets?.shell_path_hint ? (
                           <Button
                             size="xs"
                             variant="outline"
@@ -883,8 +870,10 @@ export default function SubscriptionPage() {
                             )}
                             {t('subscription.copyPathCmdBtn')}
                           </Button>
-                        )}
-                      </div>
+                        ) : undefined}
+                      >
+                        <AlertDescription className="text-2xs text-foreground/90">{tf('settings.subscription.pathOrderWarn', { dir: cliStatus.target_dir })}</AlertDescription>
+                      </Alert>
                     )}
 
                     {/* 客户端差异提示：Claude / Codex */}

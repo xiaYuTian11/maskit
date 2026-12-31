@@ -109,23 +109,38 @@ class SubscriptionWatchdogJitterTests(unittest.TestCase):
         return cfg
 
     def test_watchdog_keeps_healthy_listener_during_auto_unreachable_blip(self):
+        import threading
+        main_t = threading.current_thread()
+        healthy_eg = ("http://127.0.0.1:7897", "env_upstream", True)
         cfg = self._cfg("auto")
         sub_cfg = panel.normalize_subscription_proxy_config(cfg.get("subscription_proxy"))
-        sig = panel._subscription_restart_signature(cfg)
-        runtime_sig = panel._subscription_restart_signature(cfg, resolved_url="http://127.0.0.1:7897")
+        # 显式给定 resolved_url 计算基准签名，避免依赖测试机真实代理环境
+        sig = panel._subscription_restart_signature(cfg, resolved_url=healthy_eg[0])
+        runtime_sig = panel._subscription_restart_signature(cfg, resolved_url=healthy_eg[0])
         gen = int(panel._subscription.get("generation") or 0) + 100
-        calls = {"ports": 0}
 
         def _ports(ports, fresh=False):
-            calls["ports"] += 1
-            if calls["ports"] >= 2:
-                # 第二轮让 watchdog 退出循环
-                pass
             return {int(p): {4321} for p in ports}
 
-        sync_mock = mock.Mock(return_value=True)
+        sync_calls_main = []
+        logs = []
+
+        def _sync_stub(*args, **kwargs):
+            # 只统计本测试主线程发起的重启；后台残留 watchdog 若调桩函数不计入（其 generation 不匹配随即退出）
+            if threading.current_thread() is main_t:
+                sync_calls_main.append((args, kwargs))
+            return True
+
+        def _log(msg):
+            if threading.current_thread() is main_t:
+                logs.append(str(msg))
+
         orig_sub = dict(panel._subscription)
-        self.addCleanup(lambda: (panel._subscription.clear(), panel._subscription.update(orig_sub)))
+        orig_req = panel.state.get("proxy_requested")
+        self.addCleanup(lambda: (
+            panel._subscription.clear(), panel._subscription.update(orig_sub),
+            panel.state.__setitem__("proxy_requested", orig_req),
+        ))
         panel._subscription.update({
             "p": mock.Mock(poll=lambda: None, pid=4321),
             "generation": gen,
@@ -135,31 +150,43 @@ class SubscriptionWatchdogJitterTests(unittest.TestCase):
             "egress_degraded": False,
             "port": sub_cfg["port"],
             "restarts": 0,
+            "standby": None,
         })
         panel.state["proxy_requested"] = True
         sleep_rounds = {"n": 0}
+        probes = {"n": 0}
 
         def _sleep(_s):
+            # time.sleep 是进程全局函数：后台 daemon 线程的 sleep 不计数也不改状态，避免干扰测试时序
+            if threading.current_thread() is not main_t:
+                return
             sleep_rounds["n"] += 1
-            if sleep_rounds["n"] >= 2:
+            # 第 1 轮（不可达→标记降级）与第 2 轮（恢复→清除降级）都跑完循环体，第 3 轮 sleep 时退出
+            if sleep_rounds["n"] >= 3:
                 panel.state["proxy_requested"] = False
 
-        # 先探活不可达返回空 URL（auto_unreachable），再让第二轮恢复可达
-        egress_seq = [("", "auto_unreachable", False), ("http://127.0.0.1:7897", "env_upstream", True)]
-
-        def _resolve(*_a, **_kw):
-            return egress_seq.pop(0) if egress_seq else ("http://127.0.0.1:7897", "env_upstream", True)
+        def _resolve(*_a, **kw):
+            if threading.current_thread() is not main_t:
+                return healthy_eg
+            # cur_sig = _subscription_restart_signature(cfg) 内部以 probe=False 隐式解析签名上游：
+            # 恒定返回与 sig 一致的基准值，保证 config_changed 始终为 False；只有 probe=True 的探活消费抖动序列
+            if not kw.get("probe", True):
+                return healthy_eg
+            probes["n"] += 1
+            # 第 1 次真正探活不可达返回空 URL（auto_unreachable），第 2 次起恢复可达
+            return ("", "auto_unreachable", False) if probes["n"] == 1 else healthy_eg
 
         with mock.patch.object(panel, "load_config", return_value=cfg), \
              mock.patch.object(panel.time, "sleep", side_effect=_sleep), \
              mock.patch.object(panel, "_listening_port_pids", side_effect=_ports), \
              mock.patch.object(panel, "_resolve_subscription_egress", side_effect=_resolve), \
-             mock.patch.object(panel, "_sync_subscription_proxy", sync_mock), \
-             mock.patch.object(panel, "_emit_log", lambda _m: None):
-            # 强制第一轮与第二轮都不在循环头部提前退出
+             mock.patch.object(panel, "_sync_subscription_proxy", side_effect=_sync_stub), \
+             mock.patch.object(panel, "_emit_log", side_effect=_log):
             panel._subscription_watchdog(generation=gen)
 
-        self.assertEqual(sync_mock.call_count, 0, "探活抖动且随后恢复，都不应重启健康的监听进程")
+        self.assertTrue(any("出口探活暂时未通" in m for m in logs), "第 1 轮探活不可达应真实进入降级分支")
+        self.assertTrue(any("出口代理探活已恢复" in m for m in logs), "第 2 轮恢复可达应真实清除降级")
+        self.assertEqual(len(sync_calls_main), 0, "探活抖动且随后恢复，都不应重启健康的监听进程")
         self.assertEqual(panel._subscription.get("restarts"), 0)
         self.assertFalse(panel._subscription.get("egress_degraded"), "上游恢复后降级标志应清除")
 
@@ -457,7 +484,8 @@ class PackagingTrimSpecTests(unittest.TestCase):
         cargo = (ROOT / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn("[profile.release]", cargo)
         self.assertIn('strip = "debuginfo"', cargo)
-        self.assertIn('lto = "thin"', cargo)
+        self.assertIn('opt-level = "z"', cargo)
+        self.assertIn("lto = true", cargo)
         self.assertNotIn('panic = "abort"', cargo)
 
 

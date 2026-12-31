@@ -13,10 +13,7 @@ import {
   ShieldCheck,
   Settings,
   PanelLeft,
-  Play,
   Square,
-  Moon,
-  Sun,
   ScanSearch,
   Network,
   Brain,
@@ -24,13 +21,15 @@ import {
   Loader2,
   ArrowUpCircle,
   Check,
-  Languages,
   AlertTriangle,
   X,
   Globe,
   KeyRound,
   Heart,
   FileLock2,
+  CircleHelp,
+  Sparkles,
+  MoreHorizontal,
 } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getStatus, startProxy, stopProxy } from '@/api/proxy'
@@ -81,7 +80,8 @@ import {
 } from '@/lib/tauri'
 import { WindowControls } from '@/components/layout/WindowControls'
 import { useNavigate, useLocation } from 'react-router-dom'
-import { getStoredWallpaperConfig } from '@/lib/wallpaper'
+import { getStoredWallpaperConfig, pairPresetForTheme, writeWallpaperPatch } from '@/lib/wallpaper'
+import { rememberLastRoute } from '@/lib/draft'
 
 // 导航项：label 用 i18n key（t('nav.' + key)），随语言切换
 const NAV_ITEMS = [
@@ -98,16 +98,15 @@ const NAV_ITEMS = [
   { to: '/settings', key: 'settings', icon: Settings },
 ]
 
-// 侧栏语义分组：11 项平铺时找功能靠扫读，分组后一眼定位（key 与路由保持不变，whatsNew 角标不受影响）
+// 侧栏语义分组：3 组高频工作区（监控 / 接入 / 防护）+ 底部固定「设置」
 const NAV_GROUPS: Array<{ labelKey: string; itemKeys: string[] }> = [
-  { labelKey: 'navGroup.overview', itemKeys: ['dashboard', 'stats', 'logs'] },
-  { labelKey: 'navGroup.access', itemKeys: ['clients', 'extension', 'subscription', 'files'] },
+  { labelKey: 'navGroup.overview', itemKeys: ['dashboard', 'logs', 'stats'] },
+  { labelKey: 'navGroup.access', itemKeys: ['clients', 'subscription', 'extension', 'files'] },
   { labelKey: 'navGroup.rules', itemKeys: ['words', 'ner', 'audit'] },
-  { labelKey: 'navGroup.system', itemKeys: ['settings'] },
 ]
 
 /** 主题：暗色优先，data-theme 属性切换（Tailwind darkMode selector 对齐）。
- *  初值直接读 main.tsx 已写入的属性，不再自己判断默认值——两处各判一次必然漂移。 */
+ *  切换明暗时自动为内置壁纸配对孪生预设（自定义上传图与纯实底保持原样）。 */
 function useTheme() {
   // 初始值直接读 html 属性（main.tsx 已同步初始化）
   const [dark, setDark] = useState(() => {
@@ -119,7 +118,7 @@ function useTheme() {
     document.documentElement.setAttribute('data-theme', theme)
     const themeMeta = document.querySelector('meta[name="theme-color"]')
     if (themeMeta) {
-      themeMeta.setAttribute('content', dark ? '#17171a' : '#eaeaed')
+      themeMeta.setAttribute('content', dark ? '#0d111a' : '#eef2f7')
     }
     try {
       localStorage.setItem('shield_theme', theme)
@@ -129,8 +128,16 @@ function useTheme() {
     void syncWindowTheme(theme)
   }, [dark])
 
-  const toggle = () => setDark((prev) => !prev)
-  return { dark, toggle }
+  const setTheme = (nextDark: boolean) => {
+    setDark(nextDark)
+    const cur = getStoredWallpaperConfig()
+    const paired = pairPresetForTheme(cur.bgImage, nextDark ? 'dark' : 'light')
+    if (paired) {
+      writeWallpaperPatch({ bgImage: paired })
+    }
+  }
+  const toggle = () => setTheme(!dark)
+  return { dark, setTheme, toggle }
 }
 
 export function AppLayout({ children }: { children: ReactNode }) {
@@ -159,7 +166,30 @@ export function AppLayout({ children }: { children: ReactNode }) {
       return false
     }
   })
-  const { dark, toggle } = useTheme()
+  const { dark, setTheme } = useTheme()
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [helpOpen, setHelpOpen] = useState(false)
+  const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!moreOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setMoreOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [moreOpen])
   const [chromeMode, setChromeMode] = useState<WindowChromeMode>(() => getInitialWindowChromeMode())
   const [winState, setWinState] = useState<DesktopWindowState>({
     maximized: false,
@@ -301,9 +331,13 @@ export function AppLayout({ children }: { children: ReactNode }) {
   // 只有 IPC 或本轮 status 都确认可达时才启用，请求失败不会误启用。
   const statusReached = !!status && !statusError
   const engineAvailable = engineReady || statusReached
-  const { lang, setLang, t, tf } = useI18n()
+  const { t, tf } = useI18n()
   const navigate = useNavigate()
   const routeLocation = useLocation()
+  // 记录桌面端当前页面（含子 Tab 参数），窗口被闲置释放后重建时可恢复
+  useEffect(() => {
+    rememberLastRoute(routeLocation.pathname, routeLocation.search)
+  }, [routeLocation.pathname, routeLocation.search])
   useEffect(() => {
     const syncSeen = () => setSeenFeatures(readSeenFeatures())
     window.addEventListener('maskit:feature_seen', syncSeen)
@@ -511,15 +545,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {/* ===== 侧边栏 ===== */}
       <aside
         className={cn(
-          'vibrancy relative flex shrink-0 flex-col border-r transition-all duration-300',
-          collapsed ? 'w-[64px]' : 'w-[208px]',
+          'vibrancy relative flex shrink-0 flex-col border-r border-border/70 transition-all duration-300',
+          collapsed ? 'w-[64px]' : 'w-[224px]',
         )}
       >
         {/* Logo 区（Windows 自定义无边框模式下整个区域可拖拽窗口） */}
         <div
           data-tauri-drag-region={isCustomChrome || undefined}
           className={cn(
-            'flex h-14 shrink-0 items-center gap-2.5 border-b px-3 transition-opacity duration-150',
+            'flex h-12 shrink-0 items-center gap-2.5 border-b border-border/60 px-3 transition-opacity duration-150',
             collapsed && 'justify-center px-0',
             isCustomChrome && 'select-none',
             isCustomChrome && !winState.focused && 'opacity-75',
@@ -581,14 +615,20 @@ export function AppLayout({ children }: { children: ReactNode }) {
                           cn(
                             'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150',
                             isActive
-                              ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.14)]'
+                              ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.18)]'
                               : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
                             collapsed && 'justify-center px-0',
                           )
                         }
                       >
-                        {() => (
+                        {({ isActive }) => (
                           <>
+                            {isActive && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-full bg-primary"
+                              />
+                            )}
                             <item.icon className="h-4 w-4 shrink-0" />
                             {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
                             {showNew && !collapsed && (
@@ -610,6 +650,51 @@ export function AppLayout({ children }: { children: ReactNode }) {
           })}
         </nav>
 
+        {/* 底部固定「设置」入口 + 收起按钮 */}
+        <div className="shrink-0 border-t border-border/60 p-2">
+          {(() => {
+            const settingsItem = NAV_ITEMS.find((n) => n.key === 'settings')!
+            const label = t('nav.settings')
+            const showNew = hasUnseenNavFeature('settings', seenFeatures)
+            return (
+              <NavLink
+                to={settingsItem.to}
+                title={label}
+                className={({ isActive }) =>
+                  cn(
+                    'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150',
+                    isActive
+                      ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.18)]'
+                      : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
+                    collapsed && 'justify-center px-0',
+                  )
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    {isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-full bg-primary"
+                      />
+                    )}
+                    <settingsItem.icon className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
+                    {showNew && !collapsed && (
+                      <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-px text-[9.5px] font-semibold uppercase tracking-wide text-primary-ink">
+                        {t('whatsNew.badge')}
+                      </span>
+                    )}
+                    {showNew && collapsed && (
+                      <span className="absolute right-2.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                    )}
+                  </>
+                )}
+              </NavLink>
+            )
+          })()}
+        </div>
+
         {/* 收起按钮 */}
         <button
           onClick={() => {
@@ -620,176 +705,285 @@ export function AppLayout({ children }: { children: ReactNode }) {
             })
           }}
           className={cn(
-            'flex h-9 shrink-0 items-center justify-center border-t text-muted-foreground transition-colors hover:bg-muted hover:text-foreground',
+            'flex h-8 shrink-0 items-center justify-center border-t border-border/60 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground',
           )}
           title={collapsed ? t('layout.expandSidebar') : t('layout.collapseSidebar')}
         >
-          <PanelLeft className={cn('h-4 w-4 transition-transform duration-300', collapsed && 'rotate-180')} />
+          <PanelLeft className={cn('h-3.5 w-3.5 transition-transform duration-300', collapsed && 'rotate-180')} />
         </button>
       </aside>
 
       {/* ===== 主区 ===== */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* 顶栏：毛玻璃 */}
+        {/* 顶栏（48px 精简 4 组）：唯一主标题 + 宽敞拖拽留白 + 状态/启停融合胶囊 + 外观/更多浮层 + 窗口三键 */}
         <header
           className={cn(
-            'vibrancy relative z-30 flex h-14 shrink-0 items-center border-b border-border/80',
+            'vibrancy relative z-30 flex h-12 shrink-0 items-center border-b border-border/70',
             isCustomChrome ? 'gap-2 pl-5 pr-3' : 'gap-3 px-5',
           )}
         >
-          {/* 保护状态胶囊：区分「保护中」与「直通未脱敏」（后者可点击直达开启脱敏） */}
-          {unmaskedPassthrough ? (
-            <button
-              type="button"
-              onClick={() => navigate('/settings?tab=advanced')}
-              title={t('layout.passthroughBadgeHint')}
-              className={cn(
-                'flex shrink-0 items-center gap-2 rounded-full border border-warning/40 bg-warning/12 px-2.5 py-1 text-xs font-semibold text-warning-ink transition-colors hover:bg-warning/20',
-                isCustomChrome && 'select-none',
-              )}
-            >
-              <span className="h-2 w-2 rounded-full bg-warning ring-4 ring-warning/15" />
-              <span className={cn(isCustomChrome && 'pointer-events-none')}>{t('layout.passthroughUnprotected')}</span>
-            </button>
-          ) : (
+          {/* 1) 页面标题（全站唯一主标题，消除顶栏与页内双标题） */}
           <div
             data-tauri-drag-region={isCustomChrome || undefined}
             className={cn(
-              'flex shrink-0 items-center gap-2 rounded-full border px-2.5 py-1 transition-all duration-150',
-              showEngineError
-                ? 'border-destructive/35 bg-destructive/10'
-                : isStarting || isStopping
-                  ? 'border-warning/35 bg-warning/10'
-                  : isRunning
-                    ? 'border-success/30 bg-success/[0.08]'
-                    : 'border-border/80 bg-muted/60',
+              'flex min-w-0 items-center gap-2 transition-opacity duration-150',
               isCustomChrome && 'select-none',
               isCustomChrome && !winState.focused && 'opacity-75',
             )}
           >
-            <span className={cn('relative flex h-2 w-2', isCustomChrome && 'pointer-events-none')}>
+            <h1 className={cn('truncate text-[14px] font-semibold tracking-tight text-foreground', isCustomChrome && 'pointer-events-none')}>
+              {pageTitle}
+            </h1>
+            {status && !isRunning && status.fallback_mode && (
               <span
                 className={cn(
-                  'relative inline-flex h-2 w-2 rounded-full',
-                  showEngineError
-                    ? 'bg-destructive animate-pulse'
-                    : isStarting || isStopping
-                      ? 'bg-warning animate-pulse'
-                      : isRunning
-                        ? 'bg-success ring-4 ring-success/15'
-                        : 'bg-muted-foreground dark:bg-slate-400',
+                  'hidden shrink-0 rounded-full border border-warning/30 bg-warning/10 px-2 py-0.5 text-micro font-medium text-warning-ink sm:inline-flex',
+                  isCustomChrome && 'max-w-[140px] truncate lg:max-w-none',
                 )}
-              />
-            </span>
-            <span className={cn(
-              'text-xs font-semibold',
-              showEngineError
-                ? 'text-destructive-ink'
-                : isStarting || isStopping
-                  ? 'text-warning-ink'
-                  : isRunning
-                    ? 'text-success-ink'
-                    : 'text-muted-foreground',
-              isCustomChrome && 'pointer-events-none',
-            )}>
-              {showEngineError
-                ? t('layout.engineErr')
-                : isStarting
-                  ? t('layout.startingProxy')
-                  : isStopping
-                    ? t('layout.stoppingProxy')
-                    : isRunning
-                      ? t('layout.protectedRunning')
-                      : t('common.stopped')}
-            </span>
-          </div>
-          )}
-
-          {/* 页面标题（从路由映射，填充顶栏空白） */}
-          <div
-            data-tauri-drag-region={isCustomChrome || undefined}
-            className={cn(
-              'ml-2 hidden min-w-0 items-baseline gap-2.5 transition-opacity duration-150 sm:flex',
-              isCustomChrome && 'select-none',
-              isCustomChrome && !winState.focused && 'opacity-75',
-            )}
-          >
-            <span className={cn('truncate text-[15px] font-bold tracking-tight', isCustomChrome && 'pointer-events-none')}>
-              {pageTitle}
-            </span>
-          </div>
-
-          {/* fallback 徽章 */}
-          {status && !isRunning && status.fallback_mode && (
-            <span
-              className={cn(
-                'shrink-0 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-0.5 text-2xs font-medium text-warning-ink',
-                isCustomChrome && 'max-w-[140px] truncate lg:max-w-none',
-              )}
-              title={`${t('layout.fallbackPrefix')}${
-                status.fallback_mode === 'passthrough'
+                title={`${t('layout.fallbackPrefix')}${
+                  status.fallback_mode === 'passthrough'
+                    ? t('layout.fallbackPass')
+                    : status.fallback_mode === 'error'
+                      ? t('layout.fallback503')
+                      : t('layout.fallbackBlock')
+                }`}
+              >
+                {t('layout.fallbackPrefix')}
+                {status.fallback_mode === 'passthrough'
                   ? t('layout.fallbackPass')
                   : status.fallback_mode === 'error'
                     ? t('layout.fallback503')
-                    : t('layout.fallbackBlock')
-              }`}
-            >
-              {t('layout.fallbackPrefix')}
-              {status.fallback_mode === 'passthrough'
-                ? t('layout.fallbackPass')
-                : status.fallback_mode === 'error'
-                  ? t('layout.fallback503')
-                  : t('layout.fallbackBlock')}
-            </span>
-          )}
+                    : t('layout.fallbackBlock')}
+              </span>
+            )}
+          </div>
 
-          {/* 中间弹性拖拽区：任何宽度的空白处都可按住拖动/双击最大化 */}
+          {/* 2) 中间宽敞弹性拖拽区 */}
           <div
             data-tauri-drag-region={isCustomChrome || undefined}
-            className={cn('h-full min-w-4 flex-1', isCustomChrome && 'select-none')}
+            className={cn('h-full min-w-6 flex-1', isCustomChrome && 'select-none')}
           />
 
-          <div className={cn('flex shrink-0 items-center', isCustomChrome ? 'gap-1 lg:gap-2' : 'gap-1.5 sm:gap-2')}>
-            {/* 有新版时的入口：降为 ghost 小字（2026-10-29）。
-                旧版这里是实心主色按钮，与右侧「停止代理」并排两个高饱和控件，
-                而它其实是一个可以晚点再处理的事 —— 每屏都在抢注意力，真正的
-                危险操作反而没显得更重。保留 text-primary-ink 上色保证仍然显眼。 */}
-            {updateVersion ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => navigate(isTauri() ? '/settings?tab=about&install=1' : '/settings?tab=about')}
-                title={tf('layout.newVersionHint', { v: updateVersion ?? '' })}
-                className={cn(
-                  'h-8 gap-1.5 rounded-full text-xs font-medium text-primary-ink hover:text-primary-ink',
-                  isCustomChrome ? 'px-2 lg:px-3' : 'px-3',
-                )}
-              >
-                <ArrowUpCircle className="h-3.5 w-3.5" />
-                <span className={cn('hidden', isCustomChrome ? 'lg:inline' : 'sm:inline')}>{tf('layout.updateTo', { v: updateVersion ?? '' })}</span>
-              </Button>
+          {/* 3) 右侧精简控件组 */}
+          <div className={cn('flex shrink-0 items-center', isCustomChrome ? 'gap-1.5' : 'gap-2')}>
+            {/* // @guard G201 融合状态与启停胶囊：直通未脱敏为琥珀警示可点击，运行态微绿/悬浮危险红停止，停止态主色启动 */}
+            {unmaskedPassthrough ? (
+              <div className="flex shrink-0 items-center overflow-hidden rounded-full border border-warning/40 bg-warning/12">
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings?tab=advanced')}
+                  title={t('layout.passthroughBadgeHint')}
+                  className="flex h-7 items-center gap-1.5 px-2.5 text-xs font-semibold text-warning-ink transition-colors hover:bg-warning/20"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-warning" />
+                  <span>{t('layout.passthroughUnprotected')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleProxy}
+                  disabled={!engineAvailable || isStarting || isStopping}
+                  title={t('layout.stopProxy')}
+                  aria-label={t('layout.stopProxy')}
+                  className="flex h-7 w-7 items-center justify-center border-l border-warning/30 text-warning-ink transition-colors hover:bg-destructive/15 hover:text-destructive-ink disabled:opacity-50"
+                >
+                  {proxyBusy || isStopping ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-2.5 w-2.5 fill-current" />}
+                </button>
+              </div>
             ) : (
               <Button
                 size="sm"
-                variant="ghost"
-                onClick={checkForUpdate}
-                title={t('common.checkUpdate')}
-                className={cn('gap-1.5 rounded-full', isCustomChrome ? 'px-2 lg:px-3' : 'px-3')}
-                disabled={checkingUpdate}
-              >
-                {checkingUpdate ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : upToDateNotice ? (
-                  <Check className="h-3.5 w-3.5 text-success-ink" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
+                variant={isRunning ? 'outline' : 'default'}
+                onClick={toggleProxy}
+                disabled={!engineAvailable || isStarting || isStopping}
+                loading={proxyBusy || isStarting || isStopping}
+                title={isRunning ? t('layout.stopProxy') : t('layout.startProxy')}
+                className={cn(
+                  'group h-7 gap-1.5 rounded-full px-3 text-xs font-semibold transition-all duration-200',
+                  showEngineError
+                    ? 'border-destructive/40 bg-destructive/10 text-destructive-ink hover:bg-destructive/15'
+                    : isStarting || isStopping
+                      ? 'border-warning/35 bg-warning/10 text-warning-ink'
+                      : isRunning
+                        ? 'border-success/40 bg-success/10 text-success-ink shadow-sm hover:border-destructive/50 hover:bg-destructive/15 hover:text-destructive-ink hover:shadow-[0_0_12px_rgba(239,68,68,0.18)]'
+                        : 'bg-primary text-primary-foreground shadow-[0_0_14px_rgba(10,132,255,0.32)] hover:bg-primary/90',
                 )}
-                <span className={cn('hidden', isCustomChrome ? 'lg:inline' : 'sm:inline', upToDateNotice && 'font-medium text-success-ink')}>
-                  {upToDateNotice ? t('layout.upToDate') : t('common.checkUpdate')}
+              >
+                {!(proxyBusy || isStarting || isStopping) && (
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full transition-colors',
+                      showEngineError
+                        ? 'bg-destructive animate-pulse'
+                        : isRunning
+                          ? 'bg-success group-hover:bg-destructive'
+                          : 'bg-primary-foreground/85',
+                    )}
+                  />
+                )}
+                <span className={cn(isRunning && !showEngineError && !isStarting && !isStopping && 'group-hover:hidden')}>
+                  {showEngineError
+                    ? t('layout.engineErr')
+                    : isStarting
+                      ? t('layout.startingProxy')
+                      : isStopping
+                        ? t('layout.stoppingProxy')
+                        : isRunning
+                          ? t('layout.protectedRunning')
+                          : t('layout.startProxy')}
                 </span>
+                {isRunning && !showEngineError && !isStarting && !isStopping && (
+                  <span className="hidden items-center gap-1 group-hover:inline-flex">
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    {t('layout.stopProxy')}
+                  </span>
+                )}
               </Button>
             )}
+
+            {/* 外观与偏好合一浮层（主题 + 语言 + 6 套壁纸预设 + 统一滑块） */}
+            <AppearancePopover dark={dark} onToggleTheme={setTheme} />
+
+            {/* 合并「更多与帮助」下拉菜单（帮助中心 / 新功能 / 检查更新 / GitHub / 赞助） */}
+            {(() => {
+              const unseenCount = countUnseenFeatures(seenFeatures, status?.version || shellVersion)
+              const hasBadge = Boolean(updateVersion) || unseenCount > 0
+              return (
+                <div ref={moreMenuRef} className="relative">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setMoreOpen((v) => !v)}
+                    title={t('layout.moreMenu')}
+                    aria-label={t('layout.moreMenu')}
+                    aria-expanded={moreOpen}
+                    className={cn(
+                      'relative h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground',
+                      moreOpen && 'bg-accent text-foreground',
+                    )}
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                    {hasBadge && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary"
+                      />
+                    )}
+                  </Button>
+                  {moreOpen && (
+                    <div
+                      role="menu"
+                      aria-label={t('layout.moreMenu')}
+                      className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+8px)] z-[70] w-56 rounded-2xl border border-border/70 p-1.5 shadow-popover"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreOpen(false)
+                          setHelpOpen(true)
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
+                      >
+                        <CircleHelp className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate">{t('help.open')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreOpen(false)
+                          setWhatsNewOpen(true)
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
+                      >
+                        <Sparkles className="h-4 w-4 shrink-0 text-primary-ink" />
+                        <span className="min-w-0 flex-1 truncate">{t('whatsNew.title')}</span>
+                        {unseenCount > 0 && (
+                          <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-px text-micro font-semibold text-primary-ink">
+                            {unseenCount}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={checkingUpdate}
+                        onClick={() => {
+                          if (updateVersion) {
+                            setMoreOpen(false)
+                            navigate(isTauri() ? '/settings?tab=about&install=1' : '/settings?tab=about')
+                          } else {
+                            void checkForUpdate()
+                          }
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06] disabled:opacity-60"
+                      >
+                        {updateVersion ? (
+                          <ArrowUpCircle className="h-4 w-4 shrink-0 text-primary-ink" />
+                        ) : checkingUpdate ? (
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
+                        ) : upToDateNotice ? (
+                          <Check className="h-4 w-4 shrink-0 text-success-ink" />
+                        ) : (
+                          <RefreshCw className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className={cn('min-w-0 flex-1 truncate', updateVersion && 'text-primary-ink', upToDateNotice && 'text-success-ink')}>
+                          {updateVersion
+                            ? tf('layout.updateTo', { v: updateVersion })
+                            : upToDateNotice
+                              ? t('layout.upToDate')
+                              : t('common.checkUpdate')}
+                        </span>
+                        {updateVersion && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />}
+                      </button>
+                      <div className="my-1 border-t border-border/50" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={async () => {
+                          setMoreOpen(false)
+                          const url = 'https://github.com/xiaYuTian11/maskit'
+                          try {
+                            const r = await shieldFetch('/api/open-url', {
+                              method: 'POST',
+                              body: JSON.stringify({ url }),
+                            })
+                            if (!(r as { ok?: boolean })?.ok) {
+                              window.open(url, '_blank')
+                            }
+                          } catch {
+                            window.open(url, '_blank')
+                          }
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
+                      >
+                        <GithubIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate">GitHub</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreOpen(false)
+                          try { localStorage.setItem('maskit_sponsor_seen', '1') } catch {}
+                          setSponsorGlow(false)
+                          setSponsorOpen(true)
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
+                      >
+                        <Heart className={cn('h-4 w-4 shrink-0 text-rose-500', sponsorGlow && 'sponsor-heart is-pulsing')} />
+                        <span className="min-w-0 flex-1 truncate">{t('sponsor.title')}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
+
             <HelpCenter
+              hideTrigger
+              externalOpen={helpOpen}
+              onExternalOpenChange={setHelpOpen}
               onRestartTour={() => {
                 try { localStorage.removeItem(ONBOARDING_STORAGE_KEY) } catch {}
                 void saveUiHints({ onboarding_completed: false })
@@ -800,93 +994,11 @@ export function AppLayout({ children }: { children: ReactNode }) {
               onOpenWhatsNew={() => setWhatsNewOpen(true)}
               unseenWhatsNewCount={countUnseenFeatures(seenFeatures, status?.version || shellVersion)}
             />
-            {/* 赞助入口（顶栏图标位）：纯自愿赞赏，不锁任何功能；合规边界见 docs/SPONSOR.md */}
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                try { localStorage.setItem('maskit_sponsor_seen', '1') } catch {}
-                setSponsorGlow(false)
-                setSponsorOpen(true)
-              }}
-              title={t('sponsor.title')}
-              aria-label={t('sponsor.title')}
-              className={cn('sponsor-heart h-8 w-8 rounded-full px-0', sponsorGlow && 'is-pulsing')}
-            >
-              <Heart className="h-4 w-4" />
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
-              title={lang === 'zh' ? t('layout.switchToEnglish') : t('layout.switchToChinese')}
-              className={cn(
-                'h-8 gap-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground',
-                isCustomChrome ? 'px-2 lg:px-3' : 'px-3',
-              )}
-            >
-              <Languages className="h-3.5 w-3.5" />
-              <span>{lang === 'zh' ? 'EN' : '中'}</span>
-            </Button>
-            <Button size="sm" variant="ghost" onClick={toggle} title={t('layout.toggleTheme')} className="w-8 rounded-full px-0">
-              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </Button>
-            <AppearancePopover />
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={async () => {
-                const url = 'https://github.com/xiaYuTian11/maskit'
-                try {
-                  const r = await shieldFetch('/api/open-url', {
-                    method: 'POST',
-                    body: JSON.stringify({ url }),
-                  })
-                  if (!(r as { ok?: boolean })?.ok) {
-                    window.open(url, '_blank')
-                  }
-                } catch {
-                  window.open(url, '_blank')
-                }
-              }}
-              title="GitHub"
-              className="hidden h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground sm:inline-flex"
-            >
-              <GithubIcon className="h-4 w-4" />
-            </Button>
-            {/* // @guard G201 顶栏代理控制按钮状态突出，运行态健康微绿与悬浮危险红 */}
-            <Button
-              size="sm"
-              variant={isRunning ? 'outline' : 'default'}
-              onClick={toggleProxy}
-              disabled={!engineAvailable || isStarting || isStopping}
-              loading={proxyBusy || isStarting || isStopping}
-              className={cn(
-                'h-8 gap-1.5 rounded-full px-4 text-[13px] font-medium transition-all duration-200',
-                isRunning
-                  ? 'border-success/40 bg-success/10 text-success-ink shadow-sm hover:border-destructive/50 hover:bg-destructive/15 hover:text-destructive-ink hover:shadow-[0_0_12px_rgba(239,68,68,0.2)]'
-                  : 'bg-primary text-primary-foreground shadow-[0_0_14px_rgba(10,132,255,0.35)] hover:bg-primary/90 hover:shadow-[0_0_18px_rgba(10,132,255,0.5)]',
-              )}
-            >
-              {!(proxyBusy || isStarting || isStopping) && (
-                isRunning ? (
-                  <Square className="h-3 w-3 fill-current opacity-90" />
-                ) : (
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                )
-              )}
-              {isStarting
-                ? t('layout.startingProxy')
-                : isStopping
-                  ? t('layout.stoppingProxy')
-                  : isRunning
-                    ? t('layout.stopProxy')
-                    : t('layout.startProxy')}
-            </Button>
+
             {isCustomChrome && (
               <>
                 <div className="mx-0.5 h-4 w-px shrink-0 bg-border/60" aria-hidden="true" />
-                {/* 与底部脱离 .vibrancy stacking context 的 fixed WindowControls 精确等宽占位 */}
+                {/* 4) 与底部脱离 .vibrancy stacking context 的 fixed WindowControls 精确等宽占位 */}
                 <div className="w-[104px] shrink-0" aria-hidden="true" />
               </>
             )}
@@ -947,7 +1059,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </main>
       </div>
       <SponsorDialog open={sponsorOpen} onOpenChange={setSponsorOpen} />
-      <SponsorNudge onSponsor={() => setSponsorOpen(true)} />
+      <SponsorNudge suppressed={Boolean(onboardingOpen || whatsNewOpen)} onSponsor={() => setSponsorOpen(true)} />
 
       <OnboardingWizard
         open={onboardingOpen}
@@ -968,7 +1080,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       {isCustomChrome && typeof document !== 'undefined' &&
         createPortal(
           <>
-            <div className="pointer-events-auto fixed right-3 top-3 z-[60] flex items-center gap-1">
+            <div className="pointer-events-auto fixed right-3 top-2 z-[60] flex items-center gap-1">
               <WindowControls maximized={winState.maximized} focused={winState.focused} />
             </div>
             {!winState.maximized && (

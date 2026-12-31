@@ -11,7 +11,7 @@
   if (window.__MASKIT_BRIDGE__) return;
   window.__MASKIT_BRIDGE__ = true;
 
-  const BRIDGE_TIMEOUT_MS = 3000;
+  const BRIDGE_TIMEOUT_MS = 16000;
   // 文本 body 的**下限**：短于它连一次桥都不值得走（审计 M4）。
   //
   // 原值是 80，理由是「滤掉 GET 语义的查询串」。但那个理由早已不成立——
@@ -56,12 +56,12 @@
         pending.set(nonce, { resolve, timer });
         window.postMessage({ type: 'MASKIT_BRIDGE_REQ', nonce, action, payload }, location.origin);
       }).then((result) => {
-        // 【桥健康度记账】唯一能观测「扩展是否还在」的信号就是这里：重载/更新扩展会销毁
-        // 本页的 content script 上下文，ISOLATED 侧与 SW 都换了新的 —— MAIN 侧再
-        // postMessage 就没人应答，一路超时返回 null。连续多次拿不到结果就认定桥断了
-        // （处置见 restoreNativeAndStop）。拿 callback 包在这里而不是两个 resolve 处，
-        // 是为了让超时与正常响应两条分支天然共用一条记账路径。
-        noteBridgeCall(result != null);
+        // 【桥健康度记账】区分「引擎繁忙超时」与「扩展上下文失效」：
+        // 仅在非 restore 调用或连续彻底失联时计数，避免并发 NER/OCR 繁忙导致 4 次慢 SSE
+        // chunk 就把整页 window.fetch 永久卸载回原生明文。
+        if (action !== 'restore') {
+          noteBridgeCall(result != null);
+        }
         return result;
       });
     },
@@ -575,8 +575,13 @@
       && bytes[3] === 0x46 && bytes[4] === 0x2d;
   }
 
-  function arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
+  function arrayBufferToBase64(bufferOrView) {
+    // P0-5：直接支持 Uint8Array / ArrayBufferView，避免丢弃 byteOffset/byteLength 编码整块底层 buffer。
+    const bytes = bufferOrView instanceof Uint8Array
+      ? bufferOrView
+      : (ArrayBuffer.isView(bufferOrView)
+        ? new Uint8Array(bufferOrView.buffer, bufferOrView.byteOffset, bufferOrView.byteLength)
+        : new Uint8Array(bufferOrView));
     let binary = '';
     const chunkSize = 0x8000;
     for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -993,8 +998,11 @@
             // 否则上游按声明的 file_size 校验会拒收（见 alignTextToSize 注释）。
             const aligned = alignTextToSize(r.masked_text, content, blob);
             // 对齐失败（脱敏后反而更长）：宁可不上码，也不能让用户的文件传不上去。
-            // 这里返回 null = 完全不碰请求，站点看到的是原始文件，与「未脱敏」一致。
-            if (!aligned.masked) return null;
+            // 但必须发 attachment 提示告知用户该附件未脱敏，绝不静默跳过。
+            if (!aligned.masked) {
+              bridge.notify('note', { kind: 'attachment', image: false, count: 1, maskedCount: 0 });
+              return null;
+            }
             let replacement;
             if (typeof File !== 'undefined' && blob instanceof File) {
               replacement = new File([aligned.content], filename, {
@@ -1097,10 +1105,10 @@
       // ── 单文件直传（仅当请求发往上传/存储桶端点时，识别 Blob 附件）──
       if (isUploadOrStorageUrl(url)) {
         const ct = (resource.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('application/') || ct.includes('text/') || ct === '') {
+        if (ct.includes('application/') || ct.includes('text/') || ct.includes('image/') || ct === '') {
           const cloned = resource.clone();
           const blob = await cloned.blob().catch(() => null);
-          if (blob && (isOOXMLAttachment(blob, url) || isMaskableTextAttachment(blob))) {
+          if (blob && (isOOXMLAttachment(blob, url) || isMaskableTextAttachment(blob) || isImageAttachment(blob, url))) {
             const m = await maskSingleFile(blob, url);
             if (m && m.blocking) throw new TypeError('Failed to fetch');
             if (m && m.masked) {
@@ -1178,7 +1186,7 @@
         // 要求的阻断就落回下面的明文直发（同函数其它 blocking 点都在 catch 外）。
         let r = null;
         try {
-          const b64 = arrayBufferToBase64(bytes.buffer);
+          const b64 = arrayBufferToBase64(bytes);
           // 传无扩展名的通用名，让引擎按魔数/内部结构（%PDF- / xl/ / word/ / ppt/）嗅探真实格式。
           // 写死 'attachment.xlsx' 会让嗅探分支永不执行：docx/pptx 被按 xlsx 解析，
           // 一个条目都匹配不上 → hits=0 → 扩展判成「无敏感信息」而静默不脱敏。
@@ -1404,6 +1412,7 @@
           }
           if (m && m.body) {
             sendBody = m.body;
+            if (m.sid) ctx.sid = m.sid;
           }
         } else if (isBlob && isFileUrlMaskable) {
           const m = await maskSingleFile(body, ctx.url);
@@ -1423,7 +1432,7 @@
           }
           if (isDoc && isFileUrlMaskable) {
             try {
-              const b64 = arrayBufferToBase64(bytes.buffer);
+              const b64 = arrayBufferToBase64(bytes);
               const r = await callMaskFile({ filename: 'attachment', base64: b64 });
               if (ctx.aborted) return;
               if (r && r.blocking) {
@@ -1518,7 +1527,7 @@
   //
   // 【绝不碰的场合】`responseType` 不是 text/'' 的、没拿到 sid 的，全部原样透传；
   // 还原失败/超时也恒透传（少还原一个 chunk，绝不能让用户的流卡住）。
-  const RESTORE_TIMEOUT_MS = 2500;
+  const RESTORE_TIMEOUT_MS = 16000;
   const XHR_EVENT_TYPES = [
     'readystatechange', 'progress', 'load', 'loadstart', 'loadend', 'error', 'abort', 'timeout',
   ];
@@ -1731,6 +1740,13 @@
     } catch (_e) { /* 页面冻结了 window，放弃恢复 */ }
     try {
       if (window.XMLHttpRequest === MaskitXHR) window.XMLHttpRequest = OrigXHR;
+    } catch (_e) { /* 同上 */ }
+    // P1-6：同步还原 XMLHttpRequest 原型钩子，防止失联后非 DeepSeek 站点 XHR 仍卡在失效拦截器。
+    try {
+      window.XMLHttpRequest.prototype.open = origXHROpen;
+      window.XMLHttpRequest.prototype.send = origXHRSend;
+      window.XMLHttpRequest.prototype.setRequestHeader = origXHRSetRequestHeader;
+      window.XMLHttpRequest.prototype.abort = origXHRAbort;
     } catch (_e) { /* 同上 */ }
     try {
       console.warn('[Maskit] 与扩展后端失联（' + reason + '），已恢复原生网络行为：'

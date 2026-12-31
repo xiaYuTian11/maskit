@@ -6,6 +6,7 @@ import App from './App'
 import { ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { LanguageProvider } from '@/lib/i18n'
 import { getInitialWindowChromeMode, syncWindowTheme } from '@/lib/tauri'
+import { restoreLastRoute } from '@/lib/draft'
 import { syncDocumentVisibilityClass } from '@/lib/useVisibility'
 import './index.css'
 
@@ -35,6 +36,8 @@ if (themeMeta) {
   themeMeta.setAttribute('content', initialTheme === 'dark' ? '#17171a' : '#eaeaed')
 }
 void syncWindowTheme(initialTheme)
+// 桌面壳托盘闲置释放 WebView2 后重建窗口时，恢复上次所在页面（不覆盖外部深链）
+restoreLastRoute()
 
 // TanStack Query 全局配置（方案 §5：轮询/缓存/重试，不用裸 setInterval）
 const queryClient = new QueryClient({

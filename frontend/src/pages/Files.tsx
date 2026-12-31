@@ -44,6 +44,15 @@ import { Switch } from '@/components/ui/switch'
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { useVisibility } from '@/lib/useVisibility'
 import { useI18n } from '@/lib/i18n'
 import {
   applyJob, cancelJob, createJob, createJobFromPath, deleteJob, downloadJob,
@@ -213,6 +222,8 @@ function calcProgressPct(progress: Record<string, unknown> | undefined): {
 
 export default function FilesPage() {
   const { t, tf } = useI18n()
+  const { hidden } = useVisibility()
+  const [confirmAction, setConfirmAction] = useState<'delete' | 'clearFinished' | null>(null)
   const [caps, setCaps] = useState<FilesCapabilities | null>(null)
   const [capsError, setCapsError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -330,7 +341,7 @@ export default function FilesPage() {
   const jobCarrier = selected?.carrier
   const jobPages = selected?.page_count
   useEffect(() => {
-    if (!jobId || !jobStatus || !NON_TERMINAL.has(jobStatus)) return
+    if (hidden || !jobId || !jobStatus || !NON_TERMINAL.has(jobStatus)) return
     const timer = window.setInterval(() => {
       getJob(jobId)
         .then((res) => {
@@ -341,14 +352,14 @@ export default function FilesPage() {
         .catch(() => { /* 轮询失败不打断页面 */ })
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [jobId, jobStatus, refreshHistory])
+  }, [hidden, jobId, jobStatus, refreshHistory])
 
   // 后台其他活跃任务同步轮询（仅当存在排队/扫描/生成中任务或本地待派发队列时运行）
   const hasActiveJobs = jobs.some((j) => NON_TERMINAL.has(j.status) && j.status !== 'ready')
     || autoScanIdsRef.current.size > 0
     || dispatchingIdsRef.current.size > 0
   useEffect(() => {
-    if (!caps?.enabled || !hasActiveJobs) return
+    if (hidden || !caps?.enabled || !hasActiveJobs) return
     const timer = window.setInterval(() => {
       listJobs()
         .then((res) => {
@@ -362,7 +373,7 @@ export default function FilesPage() {
         .catch(() => {})
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [caps?.enabled, hasActiveJobs, refreshHistory])
+  }, [hidden, caps?.enabled, hasActiveJobs, refreshHistory])
 
   // 自动队列调度：同时计入本地在飞 POST /scan，避免并发刷新触发后端 queue_max 429 误报
   useEffect(() => {
@@ -855,9 +866,14 @@ export default function FilesPage() {
     }
   }
 
-  const doDelete = async () => {
+  const doDelete = () => {
     if (!selected) return
-    if (!window.confirm(t('files.deleteConfirm'))) return
+    setConfirmAction('delete')
+  }
+
+  const executeDelete = async () => {
+    if (!selected) return
+    setConfirmAction(null)
     const delId = selected.id
     autoScanIdsRef.current.delete(delId)
     dispatchingIdsRef.current.delete(delId)
@@ -871,9 +887,14 @@ export default function FilesPage() {
     }
   }
 
-  const doClearFinished = async () => {
+  const doClearFinished = () => {
     if (finishedJobs.length === 0) return
-    if (!window.confirm(t('files.clearFinishedConfirm'))) return
+    setConfirmAction('clearFinished')
+  }
+
+  const executeClearFinished = async () => {
+    if (finishedJobs.length === 0) return
+    setConfirmAction(null)
     const targetIds = finishedJobs.map((j) => j.id)
     for (const jid of targetIds) {
       try {
@@ -1423,43 +1444,53 @@ export default function FilesPage() {
       />
 
       <Card data-feature-id="files-dropzone">
-        <CardContent className="p-4">
+        <CardContent className={jobs.length > 0 ? 'p-2.5' : 'p-4'}>
           <div
-            className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 px-4 py-6 text-center transition hover:bg-muted/40"
+            className={
+              jobs.length > 0
+                ? 'flex min-h-[48px] cursor-pointer flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-border/70 px-4 py-2 transition hover:bg-muted/40'
+                : 'flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 px-4 py-6 text-center transition hover:bg-muted/40'
+            }
             onDragOver={onDragOver}
             onDrop={onDrop}
             onClick={() => inputRef.current?.click()}
           >
-            <UploadCloud className="h-8 w-8 text-muted-foreground" />
-            <div className="text-sm font-medium">{t('files.dropTitle')}</div>
-            <div className="text-xs text-muted-foreground">
-              {tf('files.dropHint', { mb: caps.max_size_mb, exts: accept || '—' })}
-            </div>
-            {caps.path_source && desktopMode ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={uploading}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void pickLocalFiles()
-                }}
-              >
-                <FolderOpen className="mr-1.5 h-4 w-4" /> {t('files.pickLocalFile')}
-              </Button>
-            ) : null}
-            {uploading ? (
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>
-                  {uploadProgress
-                    ? tf('files.uploadingProgress', uploadProgress)
-                    : t('files.uploading')}
-                </span>
+            <div className={jobs.length > 0 ? 'flex min-w-0 items-center gap-2.5' : 'flex flex-col items-center gap-2'}>
+              <UploadCloud className={jobs.length > 0 ? 'h-4 w-4 shrink-0 text-primary-ink' : 'h-8 w-8 text-muted-foreground'} />
+              <div className={jobs.length > 0 ? 'min-w-0 text-left' : ''}>
+                <div className={jobs.length > 0 ? 'truncate text-xs font-medium' : 'text-sm font-medium'}>{t('files.dropTitle')}</div>
+                <div className="truncate text-2xs text-muted-foreground">
+                  {tf('files.dropHint', { mb: caps.max_size_mb, exts: accept || '—' })}
+                </div>
               </div>
-            ) : null}
-            {uploadError ? <div className="text-xs text-destructive-ink">{uploadError}</div> : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {caps.path_source && desktopMode ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={uploading}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void pickLocalFiles()
+                  }}
+                >
+                  <FolderOpen className="mr-1.5 h-3.5 w-3.5" /> {t('files.pickLocalFile')}
+                </Button>
+              ) : null}
+              {uploading ? (
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>
+                    {uploadProgress
+                      ? tf('files.uploadingProgress', uploadProgress)
+                      : t('files.uploading')}
+                  </span>
+                </div>
+              ) : null}
+              {uploadError ? <div className="text-xs text-destructive-ink">{uploadError}</div> : null}
+            </div>
             <input
               ref={inputRef}
               type="file"
@@ -2097,6 +2128,29 @@ export default function FilesPage() {
           </CardContent>
         ) : null}
       </Card>
+
+      <Dialog open={confirmAction !== null} onOpenChange={(open) => !open && setConfirmAction(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('settings.confirm.deleteTitle')}</DialogTitle>
+            <DialogDescription>
+              {confirmAction === 'clearFinished' ? t('files.clearFinishedConfirm') : t('files.deleteConfirm')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button size="sm" variant="outline" onClick={() => setConfirmAction(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => void (confirmAction === 'clearFinished' ? executeClearFinished() : executeDelete())}
+            >
+              {t('common.confirmDelete')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

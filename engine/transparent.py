@@ -480,6 +480,8 @@ async def _heartbeat_loop():
     global _CONNECTION_STATS, _HEARTBEAT, _CONNECT_STALL
     loop = asyncio.get_running_loop()
     expected = loop.time()
+    last_hb_key = None
+    last_hb_write = 0.0
     while True:
         _CONNECTION_STATS = _CONNECTIONS.stats()
         # 只能在事件循环上算：_flows/_connections 由循环独占，metrics 线程读它会竞态。
@@ -495,8 +497,18 @@ async def _heartbeat_loop():
         }
         _HEARTBEAT = {"generated_at": int(time.time()),
                       "loop_lag_ms": round(max(0, loop.time() - expected) * 1000, 2)}
-        # Only one queued write; never use the DNS/default executor or block the loop.
-        await loop.run_in_executor(_METRICS_POOL, write_runtime_metrics, True)
+        # 仅在关键状态变化（如连接归零/发生中断）或满 10s 才落盘，避免稳态每 2s force=True 原子写盘（降 80% I/O）。
+        hb_key = (
+            _CONNECTION_STATS.get("inflight", 0),
+            len(stalled),
+            sum(_CONNECT_KILL_TOTAL.values()),
+            sum(_STREAM_IDLE_TOTAL.values()),
+        )
+        now_m = loop.time()
+        if hb_key != last_hb_key or (now_m - last_hb_write) >= 10.0:
+            last_hb_key = hb_key
+            last_hb_write = now_m
+            await loop.run_in_executor(_METRICS_POOL, write_runtime_metrics, True)
         expected = loop.time() + 2.0
         await asyncio.sleep(2.0)
 
@@ -824,7 +836,7 @@ RULES = [
     # 耗 870ms（典型 O(n²)，且这段跑在脱敏管线上，等于把请求拖慢）。
     # 换成「不跨 `--`」的定长字符类后，每个起点扫到下一个 `--` 就失败：真实 PEM
     # 正文是 base64（字母表里没有 `-`），所以语义不变，代价降为线性。
-    (re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----(?:[^-]|-(?!-)){20,}?-----END[^-]*PRIVATE KEY-----"), "PRIVATE_KEY", 0),
+    (re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[^-]|-(?!-)){20,}?-----END[^-]*PRIVATE KEY-----"), "PRIVATE_KEY", 0),
     (re.compile(r"(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_-])"), "API_KEY", 0),
     # GitHub fine-grained PAT: github_pat_<22>_<59+>（2022 GA，现为 GitHub 推荐默认形态）。
     # 老的 ghp_ 规则匹配不到它（前缀不同），实测 github_pat_... 整串漏检。
@@ -1073,9 +1085,9 @@ _RULE_MARKERS = {
     "PRIVATE_KEY": ("PRIVATE KEY",),  # PEM 私钥固定标记
     "CONNSTR": ("://",),      # 连接串必含 ://
     "API_KEY": ("gh", "AIza", "xox", "sk_", "rk_", "cli_", "ding"),  # GitHub/Google/Slack/Stripe/飞书/钉钉前缀
-    # AWS/阿里云/腾讯云前缀。"aws"/"AWS" 是给 aws_secret_access_key= 那条规则用的：
-    # 它整条是小写键名，不含 AK/LTAI/AKID 任何一个，不加就会被预检直接跳过。
-    "ACCESS_KEY": ("AK", "LTAI", "AKID", "aws", "AWS"),
+    # AWS/阿里云/腾讯云前缀：统一小写并纳入 _RULE_MARKERS_CI，修复 STS 临时凭据 ASIA... 与
+    # 混合大小写 Aws_Secret_Access_Key 被预检静默跳过（P0-1）。
+    "ACCESS_KEY": ("ak", "asia", "ltai", "akid", "aws"),
     "JWT": ("eyJ",),             # JWT 头固定
     # (?i)\bBearer\s+ 值。marker 是大小写敏感子串，三种常见大小写都要列：
     # 只列 Bearer/bearer 时全大写 "BEARER abc..." 连正则都跑不到（实测漏检）。
@@ -1101,7 +1113,7 @@ _RULE_MARKERS = {
 
 # 预检必须大小写不敏感的规则（marker 是小写形态，比对前把文本降一次大小写）。
 # 只对已启用该规则的文本生效（_rule_enabled 在调用点先短路），开销可忽略。
-_RULE_MARKERS_CI = frozenset({"IPV6_PRIVATE"})
+_RULE_MARKERS_CI = frozenset({"IPV6_PRIVATE", "ACCESS_KEY"})
 
 def _rule_may_hit(text, label):
     """特征预检：文本不含规则必含特征时跳过该规则扫描（性能）。"""
@@ -7814,7 +7826,18 @@ def _name_without_support(text, start, end, frag, label):
             return False
         if any(not zh_names.is_han(ch) for ch in frag):
             return False          # 英文人名（形态已过）不做短名降噪
-        return not zh_names.has_strong_context(text, start, end)
+        # 短汉名降噪（窄边界优化，仅作用于「陌生、未确认」的 2~3 字短汉名）：
+        # 1) 跨词碎片护栏：`商量一`（前两字「商量」为高频动作动词）虽因「同事」等歧义角色词
+        #    拿到强上下文，仍按动词跨词切片拦掉（已确认词在外层与本层双重豁免，尊重确认飞轮）；
+        # 2) 原强上下文成立的照常放行（不改动任何既有召回）；
+        # 3) 原规则判为无语境时，再用窄边界的自然语境补充证据（`~给` 给予动词、16 字角色窗、
+        #    紧贴使令动词、已确认伙伴连词互证、后置双字反馈/表示）救回，全部带反例与跨界护栏。
+        if not _short_name_confirmed(frag) and zh_names.is_name_cut_fragment(frag):
+            return True
+        if zh_names.has_strong_context(text, start, end):
+            return False
+        return not zh_names.has_extended_person_context(
+            text, start, end, partner_ok=_short_name_confirmed)
     except Exception:
         # 判不出来时按「保留」处理：形态/上下文异常不应变成漏遮
         return False
@@ -7926,7 +7949,7 @@ def mask(text, sid):
 # 摘要，值是「脱敏后的文本 + 占位符清单」，原文一律经复用表从会话表现取；
 # 零命中的叶子只存 `_LEAF_UNCHANGED` 哨兵（脱敏结果就是入参，没必要存副本）。
 _LEAF_CACHE_MAX = max(256, _env_int("MASKIT_LEAF_CACHE_MAX", 8192))
-_LEAF_CACHE_MAX_CHARS = max(1_000_000, _env_int("MASKIT_LEAF_CACHE_CHARS", 32_000_000))
+_LEAF_CACHE_MAX_CHARS = max(1_000_000, _env_int("MASKIT_LEAF_CACHE_CHARS", 8_000_000))
 _LEAF_CACHE_MAX_LEAF = max(4096, _env_int("MASKIT_LEAF_CACHE_MAX_LEAF", 262144))
 # 抽样自检周期：每 N 次调用中有一次**故意不走缓存**，重算一遍与缓存比对。
 # 命中路径不会重算，所以一个漏进代号的输入会永远静默地给出错误文本；
@@ -12700,7 +12723,11 @@ def _ws_mask_worker(raw: bytes, sid: str, deadline, cancel_event):
             raise ValueError("ws request must be a JSON object")
         s = _session_get(sid) or {}
         before_fwd = set((s.get("fwd") or {}).keys())
-        before_hits = set(s.get("last_hits") or ())
+        # 多轮 WS 共用 conn_sid：本帧脱敏前清零 last_hits（仅作本轮命中记录，不影响 fwd/rev 映射），
+        # 确保 Turn 2+ 再次复用 Turn 1 已出现敏感词时 MASK 事件 count/items 正确而非归零。
+        saved_last_hits = set(s.get("last_hits") or ())
+        if isinstance(s, dict) and s:
+            s["last_hits"] = set()
         before_restored = int(s.get("restored", 0) or 0)
         before_tokens = len(s.get("restored_tokens") or ())
         before_unresolved = int(s.get("unresolved", 0) or 0)
@@ -12717,10 +12744,10 @@ def _ws_mask_worker(raw: bytes, sid: str, deadline, cancel_event):
             raise ValueError("mask_body did not return text")
         s = _session_get(sid) or {}
         new_origs = set((s.get("fwd") or {}).keys()) - before_fwd
-        # `last_hits` 跨 mask() 调用累积；与上一帧的快照求差才是本帧命中。
-        # 复用历史占位符（fwd 里已有）也算命中，因此不能只看 new_origs。
-        new_hits = set(s.get("last_hits") or ()) - before_hits
-        hit_origs = (new_origs | new_hits) & set((s.get("fwd") or {}).keys())
+        frame_hits = set(s.get("last_hits") or ())
+        if isinstance(s, dict) and s:
+            s["last_hits"] = saved_last_hits | frame_hits
+        hit_origs = (new_origs | frame_hits) & set((s.get("fwd") or {}).keys())
         return {
             "masked": masked.encode("utf-8"),
             "changed": masked != text,
@@ -12861,6 +12888,39 @@ def _ws_drop_server_frame(flow, conn, message, reason: str):
           reason=reason, block_source="engine", ws_scope="frame",
           ws_dropped_frames=conn.dropped_server,
           upstream=conn.upstream, **((conn.source or {}) or {}))
+
+
+def _ws_flush_pending(flow, conn) -> int:
+    """WS 终态前把各通道滞留的 pending 残段克隆成合法 JSON 帧注入给客户端。"""
+    s = _session_get(conn.conn_sid) or {}
+    pending = s.get("pending") or {}
+    if not pending:
+        return 0
+    tmpls = s.get("flush_tmpl") or {}
+    flushed = 0
+    for channel in list(pending.keys()):
+        raw_tail = pending.pop(channel, "")
+        tmpl_json = tmpls.pop(channel, "")
+        if not raw_tail:
+            continue
+        leftover = _restore_text(raw_tail, conn.conn_sid, escape=False)
+        if not leftover:
+            continue
+        ev_text = _build_flush_event(tmpl_json, channel, leftover) if tmpl_json else ""
+        if ev_text:
+            data_line = next((ln[6:] for ln in ev_text.splitlines() if ln.startswith("data: ")), "")
+            if data_line:
+                try:
+                    ctx.master.commands.call(
+                        "inject.websocket", flow, True, data_line.encode("utf-8"), True
+                    )
+                    flushed += 1
+                    continue
+                except Exception as exc:
+                    _log("[ws] flush inject failed: %s: %s" % (type(exc).__name__, exc))
+        # 无法补发时仍记入 ws_dropped_fragments 留痕，绝不抛未捕获异常
+        s["ws_dropped_fragments"] = int(s.get("ws_dropped_fragments", 0) or 0) + 1
+    return flushed
 
 
 def _ws_clear_channels(sid: str) -> int:
@@ -13147,6 +13207,9 @@ def _ws_on_server_message(flow, conn, message):
         if isinstance(rid, str):
             turn.response_id = rid
     if _wsproto.is_terminal_event(payload):
+        # 终态清空通道前先 flush 滞留的半截 pending 缓冲，防止以 `{` / `{{` / 截断占位符
+        # 结尾的尾部字符永久吞失。
+        _ws_flush_pending(flow, conn)
         status = {"response.completed": "completed",
                   "response.failed": "failed",
                   "response.incomplete": "incomplete"}.get(etype, etype)
@@ -15791,6 +15854,14 @@ def _sse_text_slots(data):
         slots.append((_sse_response_channel(data, "reason"), data["delta"], _setter(data, "delta"), False))
     elif etype == "response.function_call_arguments.delta" and isinstance(data.get("delta"), str):
         slots.append((_sse_response_channel(data, "args"), data["delta"], _setter(data, "delta"), True))
+    elif etype == "response.custom_tool_call_input.delta" and isinstance(data.get("delta"), str):
+        # Codex CLI apply_patch 自由文本工具输入流：跨 chunk 占位符必须缓冲还原。
+        slots.append((_sse_response_channel(data, "custom_input"), data["delta"], _setter(data, "delta"), False))
+    elif etype == "response.mcp_call_arguments.delta" and isinstance(data.get("delta"), str):
+        # MCP 工具 JSON 参数增量：载荷键名为 delta，含引号/换行还原必须转义（escape=True）。
+        slots.append((_sse_response_channel(data, "mcp_args"), data["delta"], _setter(data, "delta"), True))
+    elif etype == "response.code_interpreter_call_code.delta" and isinstance(data.get("delta"), str):
+        slots.append((_sse_response_channel(data, "ci_code"), data["delta"], _setter(data, "delta"), False))
     # Responses 的推理摘要 / 拒答也是**增量文本**，与正文一样可能跨 chunk 切开
     # 占位符。此前没有槽位，半截 {{... 会原样透传；.done 快照还会把全量文本
     # 走整树兜底，变成“前面漏、最后一次性出现”的错位。
@@ -15892,6 +15963,12 @@ def _sse_terminal_prefixes(data):
         return (_sse_response_channel(data, "refusal"),)
     if data.get("type") == "response.function_call_arguments.done":
         return (_sse_response_channel(data, "args"),)
+    if data.get("type") == "response.custom_tool_call_input.done":
+        return (_sse_response_channel(data, "custom_input"),)
+    if data.get("type") == "response.mcp_call_arguments.done":
+        return (_sse_response_channel(data, "mcp_args"),)
+    if data.get("type") == "response.code_interpreter_call_code.done":
+        return (_sse_response_channel(data, "ci_code"),)
     # 国内原生流没有统一的 type 字段，用各自的结构判终点。
     spark = data.get("payload")
     if isinstance(spark, dict):
@@ -16240,6 +16317,9 @@ def _restore_sse_data(data, sid, final=False, final_prefixes=(), stream_key=""):
         "response.reasoning_summary_text.done": ("text", "summary"),
         "response.refusal.done": ("refusal", "refusal"),
         "response.function_call_arguments.done": ("arguments", "args"),
+        "response.custom_tool_call_input.done": ("input", "custom_input"),
+        "response.mcp_call_arguments.done": ("arguments", "mcp_args"),
+        "response.code_interpreter_call_code.done": ("code", "ci_code"),
     }.get(event_type) if isinstance(event_type, str) else None
     if snapshot is not None and isinstance(data.get(snapshot[0]), str):
         channel = _sse_response_channel(data, snapshot[1])
@@ -16973,10 +17053,13 @@ def _sse_stream_factory(flow, sid, host, method, emit_path, source, framing="sse
                     if s_cur.get("first_byte_ms") is None:
                         s_cur["first_byte_ms"] = (time.perf_counter() - s_cur.get("req_t0", time.perf_counter())) * 1000
             last = not data
-            state["buf"] += state["decoder"].decode(data, final=last)
-            # SSE 允许 CRLF；统一成 LF 后按空行切事件。此前只找 \n\n，
-            # CRLF 上游会把整段响应攒到流结束，客户端可能 chunk timeout 并截断。
-            state["buf"] = state["buf"].replace("\r\n", "\n")
+            # 只对新到达的数据块做 CRLF -> LF 标准化，避免每块重扫整段 state["buf"]。
+            _new_text = state["decoder"].decode(data, final=last)
+            if "\r" in _new_text:
+                _new_text = _new_text.replace("\r\n", "\n")
+            if state["buf"].endswith("\r") and _new_text.startswith("\n"):
+                state["buf"] = state["buf"][:-1]
+            state["buf"] += _new_text
             out = []
             if framing == "ndjson":
                 # NDJSON：一行一个 JSON。只处理已带换行的完整行，半行留在缓冲里
@@ -18106,6 +18189,9 @@ def _read_settings():
         # 是否允许非环回 OCR 端点（默认关；发给 OCR 的是未脱敏原图）
         "ocr_allow_remote": bool(cfg.get("ocr_allow_remote", False)),
         "ocr_engine": str(cfg.get("ocr_engine") or "auto").strip().lower(),
+        "ocr_idle_release_s": cfg.get("ocr_idle_release_s", 600),
+        "ner_idle_release_s": cfg.get("ner_idle_release_s", 300),
+        "ner_warmup_on_start": bool(cfg.get("ner_warmup_on_start", False)),
         # 图片降级方式（2026-12-15）：tile / whole / placeholder / block。
         # 老配置只有 `vision_cover_on_scan_fail`：true 时映射 whole，升级不改行为。
         "vision_cover_mode": _norm_vision_cover_mode(
@@ -18153,191 +18239,202 @@ def _read_settings():
 
 
 _cfg_mtime = [0.0]
+_RELOAD_LOCK = threading.RLock()
 
 
 def _maybe_reload(force=False):
-    """热重载：config.json mtime 变了就刷新内存设置。每个请求调用，开销=一次 stat。"""
-    global TARGET_DOMAINS, API_PATHS, CUSTOM_WORDS, SESSION_TTL, DEBUG, DIAGNOSTIC_UNMATCHED, DOMAINS_DISABLED, SECRET_PREFIXES, UPSTREAMS, CAPTURE_MODE, FILTER_ENABLED
-    global AUDIT_ENABLED, AUDIT_PASSIVE, AUDIT_ACTIVE_PROBES, AUDIT_SEVERITY_FLOOR, AUDIT_SIGNALS
-    global AUDIT_SCAN_MAX, AUDIT_PARSE_MAX, AUDIT_TIME_BUDGET_S, _ENV_AUDIT_SCAN_MAX, _ENV_AUDIT_PARSE_MAX, _ENV_AUDIT_TIME_BUDGET
-    global FAIL_CLOSED, RESPONSE_SCAN, STREAM_RESPONSE, STREAM_EXCLUDE_HOSTS
-    global SENSITIVE_DISABLED, SENSITIVE_WORD_DISABLED, SENSITIVE_WORD_WHOLE, BUILTIN_RULES, EGRESS_PROXY
-    global RULE_ACTIONS, ALLOW_VALUES, SUBSCRIPTION_PROXY, _SUBSCRIPTION_EVER_ENABLED
-    global COMMAND_BLOCK, _EXTRA_HEADER_SKIP_WARNED, _CUSTOM_WORD_RX_CACHE
-    # 跨进程信号（清空内存映射）必须在 config mtime 的**提前返回之前**检查：
-    # 它不依赖配置文件是否变过。读盘已由 event_store 做 5s 节流，热路径只是一次
-    # 缓存查找，不新增 syscall。
-    _maybe_apply_mapping_reset()
-    # NER 后端自愈：已选中但模型尚未下载时，`set_backend` 会回退到上一个可用后端。
-    # 用户随后点「下载模型」并不会改 config.json（mtime 不动），不补这一步就要
-    # 重启引擎才生效。只在存在回退时碰模块，且全程不 import（模块未加载时跳过）。
-    _ne = sys.modules.get("ner_engine")
-    if _ne is not None and getattr(_ne, "_BACKEND_FALLBACK", ""):
+    """热重载：config.json mtime 变了就刷新内存设置。每个请求调用，加锁防 Flask 多线程并发竞态。"""
+    with _RELOAD_LOCK:
+        global TARGET_DOMAINS, API_PATHS, CUSTOM_WORDS, SESSION_TTL, DEBUG, DIAGNOSTIC_UNMATCHED, DOMAINS_DISABLED, SECRET_PREFIXES, UPSTREAMS, CAPTURE_MODE, FILTER_ENABLED
+        global AUDIT_ENABLED, AUDIT_PASSIVE, AUDIT_ACTIVE_PROBES, AUDIT_SEVERITY_FLOOR, AUDIT_SIGNALS
+        global AUDIT_SCAN_MAX, AUDIT_PARSE_MAX, AUDIT_TIME_BUDGET_S, _ENV_AUDIT_SCAN_MAX, _ENV_AUDIT_PARSE_MAX, _ENV_AUDIT_TIME_BUDGET
+        global FAIL_CLOSED, RESPONSE_SCAN, STREAM_RESPONSE, STREAM_EXCLUDE_HOSTS
+        global SENSITIVE_DISABLED, SENSITIVE_WORD_DISABLED, SENSITIVE_WORD_WHOLE, BUILTIN_RULES, EGRESS_PROXY
+        global RULE_ACTIONS, ALLOW_VALUES, SUBSCRIPTION_PROXY, _SUBSCRIPTION_EVER_ENABLED
+        global COMMAND_BLOCK, _EXTRA_HEADER_SKIP_WARNED, _CUSTOM_WORD_RX_CACHE
+        # 跨进程信号（清空内存映射）必须在 config mtime 的**提前返回之前**检查：
+        # 它不依赖配置文件是否变过。读盘已由 event_store 做 5s 节流，热路径只是一次
+        # 缓存查找，不新增 syscall。
+        _maybe_apply_mapping_reset()
+        # NER 后端自愈：已选中但模型尚未下载时，`set_backend` 会回退到上一个可用后端。
+        # 用户随后点「下载模型」并不会改 config.json（mtime 不动），不补这一步就要
+        # 重启引擎才生效。只在存在回退时碰模块，且全程不 import（模块未加载时跳过）。
+        _ne = sys.modules.get("ner_engine")
+        if _ne is not None and getattr(_ne, "_BACKEND_FALLBACK", ""):
+            try:
+                _ne.set_backend(getattr(_ne, "_REQUESTED_BACKEND", "builtin"))
+            except Exception:
+                pass
         try:
-            _ne.set_backend(getattr(_ne, "_REQUESTED_BACKEND", "builtin"))
+            mt = _DATA_ROOT.joinpath("config.json").stat().st_mtime
+        except Exception:
+            return
+        if not force and mt == _cfg_mtime[0]:
+            return
+        _cfg_mtime[0] = mt
+        s = _read_settings()
+        if not s:
+            return
+        TARGET_DOMAINS = s["domains"]
+        DOMAINS_DISABLED = s["disabled"]
+        API_PATHS = s["paths"]
+        SECRET_PREFIXES = s["prefixes"]
+        SESSION_TTL = s["ttl"]
+        DEBUG = s["debug"]
+        DIAGNOSTIC_UNMATCHED = s["diagnostic_unmatched"]
+        # 整表换对象，不做就地 clear/update：就地重建的中间态里词表是**空的或半填充**
+        # 的，而 `_custom_words_sorted()` 一见内容变化就会把当时的 `CUSTOM_WORDS` 发布
+        # 成当前词表 —— 于是并发那一轮少脱敏用户自定义词，明文直接上行。
+        # 换成整体赋值后，读者只会看到上一代或新一代。
+        CUSTOM_WORDS = dict(s["words"])
+        # 配置变更后允许对注入请求头的占位符/空值重新告警一次（用户改了配置就该重新提醒）
+        _EXTRA_HEADER_SKIP_WARNED = set()
+        SENSITIVE_DISABLED = set(s.get("sensitive_disabled") or set())
+        SENSITIVE_WORD_DISABLED = {
+            k: set(v) for k, v in (s.get("sensitive_word_disabled") or {}).items()
+        }
+        SENSITIVE_WORD_WHOLE = set(s.get("sensitive_word_whole") or set())
+        # 三态与值级白名单：整表换对象发布（与 BUILTIN_RULES 同一口径，
+        # 读者只会看到上一代或新一代，不会看到半填充的中间态）。
+        RULE_ACTIONS = dict(s.get("rule_actions") or {})
+        ALLOW_VALUES = set(s.get("allow_values") or set())
+        # 凭据分类判定：与面板进程同一份集合。漏同步 = 中文分类里的密钥明文落库。
+        try:
+            set_credential_categories(s.get("credential_categories"))
         except Exception:
             pass
-    try:
-        mt = _DATA_ROOT.joinpath("config.json").stat().st_mtime
-    except Exception:
-        return
-    if not force and mt == _cfg_mtime[0]:
-        return
-    _cfg_mtime[0] = mt
-    s = _read_settings()
-    if not s:
-        return
-    TARGET_DOMAINS = s["domains"]
-    DOMAINS_DISABLED = s["disabled"]
-    API_PATHS = s["paths"]
-    SECRET_PREFIXES = s["prefixes"]
-    SESSION_TTL = s["ttl"]
-    DEBUG = s["debug"]
-    DIAGNOSTIC_UNMATCHED = s["diagnostic_unmatched"]
-    # 整表换对象，不做就地 clear/update：就地重建的中间态里词表是**空的或半填充**
-    # 的，而 `_custom_words_sorted()` 一见内容变化就会把当时的 `CUSTOM_WORDS` 发布
-    # 成当前词表 —— 于是并发那一轮少脱敏用户自定义词，明文直接上行。
-    # 换成整体赋值后，读者只会看到上一代或新一代。
-    CUSTOM_WORDS = dict(s["words"])
-    # 配置变更后允许对注入请求头的占位符/空值重新告警一次（用户改了配置就该重新提醒）
-    _EXTRA_HEADER_SKIP_WARNED = set()
-    SENSITIVE_DISABLED = set(s.get("sensitive_disabled") or set())
-    SENSITIVE_WORD_DISABLED = {
-        k: set(v) for k, v in (s.get("sensitive_word_disabled") or {}).items()
-    }
-    SENSITIVE_WORD_WHOLE = set(s.get("sensitive_word_whole") or set())
-    # 三态与值级白名单：整表换对象发布（与 BUILTIN_RULES 同一口径，
-    # 读者只会看到上一代或新一代，不会看到半填充的中间态）。
-    RULE_ACTIONS = dict(s.get("rule_actions") or {})
-    ALLOW_VALUES = set(s.get("allow_values") or set())
-    # 凭据分类判定：与面板进程同一份集合。漏同步 = 中文分类里的密钥明文落库。
-    try:
-        set_credential_categories(s.get("credential_categories"))
-    except Exception:
-        pass
-    # 永久映射的重建必须排在禁用集赋值**之后**：_sync_custom_word_mappings 用
-    # SENSITIVE_DISABLED / SENSITIVE_WORD_DISABLED 判断哪些词仍启用，放在前面会
-    # 永远按上一代配置计算（禁用词要等第二次改配置才被清掉）。
-    _refresh_custom_words_sorted()
-    _CUSTOM_WORD_RX_CACHE = {}
-    # 词表换代：上一代的问题登记作废（新词表会在下次构建计划时重新评估）；
-    # 计划缓存的键已含词表内容，本来就会自行失效，显式置空只为可读性。
-    _CUSTOM_COMBINED_CACHE["plan"] = None
-    _clear_word_table_issues()
-    # 三态动作 / 值白名单 / 规则开关 / 敏感标签禁用都直接改变脱敏输出，但它们
-    # 不进 `_leaf_cache_gen()`（那里只放对象身份，无法区分「内容变了」）。配置
-    # 真的变了就在这里统一换代：旧结果在下次查找时整体作废。漏这一步，扩大
-    # 命中面之后会静默沿用旧策略 —— 例如把某标签从 mask 改成 warn，历史叶子
-    # 仍被遮住，用户在面板上改了却看不到任何效果。
-    _leaf_cache_bump()
-    # `_KNOWN_NEW` / `_CONFIRMED` 建立在「这套覆盖项下该值确实敏感」之上，
-    # 配置换代时一并作废（与叶子缓存同一时机）。
-    _known_transient_reset()
+        # 永久映射的重建必须排在禁用集赋值**之后**：_sync_custom_word_mappings 用
+        # SENSITIVE_DISABLED / SENSITIVE_WORD_DISABLED 判断哪些词仍启用，放在前面会
+        # 永远按上一代配置计算（禁用词要等第二次改配置才被清掉）。
+        _refresh_custom_words_sorted()
+        _CUSTOM_WORD_RX_CACHE = {}
+        # 词表换代：上一代的问题登记作废（新词表会在下次构建计划时重新评估）；
+        # 计划缓存的键已含词表内容，本来就会自行失效，显式置空只为可读性。
+        _CUSTOM_COMBINED_CACHE["plan"] = None
+        _clear_word_table_issues()
+        # 三态动作 / 值白名单 / 规则开关 / 敏感标签禁用都直接改变脱敏输出，但它们
+        # 不进 `_leaf_cache_gen()`（那里只放对象身份，无法区分「内容变了」）。配置
+        # 真的变了就在这里统一换代：旧结果在下次查找时整体作废。漏这一步，扩大
+        # 命中面之后会静默沿用旧策略 —— 例如把某标签从 mask 改成 warn，历史叶子
+        # 仍被遮住，用户在面板上改了却看不到任何效果。
+        _leaf_cache_bump()
+        # `_KNOWN_NEW` / `_CONFIRMED` 建立在「这套覆盖项下该值确实敏感」之上，
+        # 配置换代时一并作废（与叶子缓存同一时机）。
+        _known_transient_reset()
 
-    br = dict(DEFAULT_BUILTIN_RULES)
-    raw_br = s.get("builtin_rules") or {}
-    # 旧配置 IP 键迁移（与 panel.normalize_config 一致）：IP 拆 IP_PRIVATE/IP_INTERNAL
-    if "IP" in raw_br and "IP_PRIVATE" not in raw_br:
-        raw_br = dict(raw_br)
-        raw_br["IP_PRIVATE"] = bool(raw_br.get("IP"))
-        raw_br["IP_INTERNAL"] = False
-    br.update(raw_br)
-    # 构建完成后一次性发布：原地 update 会让读者看到「默认值已覆盖、用户开关未生效」
-    # 的中间态（用户刚禁用的规则会短暂重新生效）。
-    BUILTIN_RULES = br
-    AUDIT_ENABLED = s["audit_enabled"]
-    AUDIT_PASSIVE = s["audit_passive"]
-    AUDIT_ACTIVE_PROBES = s["audit_active_probes"]
-    AUDIT_SEVERITY_FLOOR = s["audit_severity_floor"]
-    global AUDIT_FAIL_CLOSED
-    AUDIT_FAIL_CLOSED = bool(s.get("audit_fail_closed", False))
-    AUDIT_SIGNALS = s["audit_signals"]
-    # A-1 预算：配置换代必须让缓存指纹同步换代（指纹含这两个值），
-    # 否则改了窗口大小还会拿到按旧窗口算出来的结论。
-    AUDIT_SCAN_MAX = int(s.get("audit_scan_max") or AUDIT_SCAN_MAX)
-    AUDIT_PARSE_MAX = int(s.get("audit_parse_max") or AUDIT_PARSE_MAX)
-    AUDIT_TIME_BUDGET_S = float(s.get("audit_time_budget") or AUDIT_TIME_BUDGET_S)
-    # 命令拦截：整段替换（含编译好的正则）——不能就地改，否则已停用的条目
-    # 会在下一轮热重载里「复活」（_parse_command_block 每次返回全新结构）
-    COMMAND_BLOCK = s.get("command_block") or _parse_command_block(None)
-    global NER_ENABLED
-    NER_ENABLED = bool(s.get("ner_enabled", False))
-    try:
-        import ner_engine
-        ner_engine.set_backend(s.get("ner_backend") or "builtin")
-    except Exception as e:                                  # pragma: no cover
-        # `_log` 只接受一个字符串：传关键字会在这里二次抛 TypeError，
-        # 把整个配置热重载打断（脱敏链路直接报错）。
-        _log("NER 后端切换失败（沿用当前后端）：%s" % type(e).__name__)
-    global VISION_OCR_ENABLED
-    VISION_OCR_ENABLED = bool(s.get("multimodal_vision", False))
-    # 端点下发给 visual_redactor（它自己不读盘）。只在能力开着或模块已加载时注入，
-    # 确保敏感词/白名单变更或视觉配置更新时能同步并清理缓存，未加载时仍零开销。
-    if VISION_OCR_ENABLED or "visual_redactor" in sys.modules:
+        br = dict(DEFAULT_BUILTIN_RULES)
+        raw_br = s.get("builtin_rules") or {}
+        # 旧配置 IP 键迁移（与 panel.normalize_config 一致）：IP 拆 IP_PRIVATE/IP_INTERNAL
+        if "IP" in raw_br and "IP_PRIVATE" not in raw_br:
+            raw_br = dict(raw_br)
+            raw_br["IP_PRIVATE"] = bool(raw_br.get("IP"))
+            raw_br["IP_INTERNAL"] = False
+        br.update(raw_br)
+        # 构建完成后一次性发布：原地 update 会让读者看到「默认值已覆盖、用户开关未生效」
+        # 的中间态（用户刚禁用的规则会短暂重新生效）。
+        BUILTIN_RULES = br
+        AUDIT_ENABLED = s["audit_enabled"]
+        AUDIT_PASSIVE = s["audit_passive"]
+        AUDIT_ACTIVE_PROBES = s["audit_active_probes"]
+        AUDIT_SEVERITY_FLOOR = s["audit_severity_floor"]
+        global AUDIT_FAIL_CLOSED
+        AUDIT_FAIL_CLOSED = bool(s.get("audit_fail_closed", False))
+        AUDIT_SIGNALS = s["audit_signals"]
+        # A-1 预算：配置换代必须让缓存指纹同步换代（指纹含这两个值），
+        # 否则改了窗口大小还会拿到按旧窗口算出来的结论。
+        AUDIT_SCAN_MAX = int(s.get("audit_scan_max") or AUDIT_SCAN_MAX)
+        AUDIT_PARSE_MAX = int(s.get("audit_parse_max") or AUDIT_PARSE_MAX)
+        AUDIT_TIME_BUDGET_S = float(s.get("audit_time_budget") or AUDIT_TIME_BUDGET_S)
+        # 命令拦截：整段替换（含编译好的正则）——不能就地改，否则已停用的条目
+        # 会在下一轮热重载里「复活」（_parse_command_block 每次返回全新结构）
+        COMMAND_BLOCK = s.get("command_block") or _parse_command_block(None)
+        global NER_ENABLED
+        NER_ENABLED = bool(s.get("ner_enabled", False))
         try:
-            import visual_redactor
-            visual_redactor.configure(ocr_endpoint=s.get("ocr_endpoint"),
-                                      allow_remote=s.get("ocr_allow_remote", False),
-                                      engine=s.get("ocr_engine"),
-                                      cover_mode=s.get("vision_cover_mode", "tile"),
-                                      tile_timeout_s=s.get("vision_tile_timeout_s"),
-                                      cover_on_scan_fail=s.get("vision_cover_on_scan_fail",
-                                                               False))
+            import ner_engine
+            ner_engine.set_backend(s.get("ner_backend") or "builtin")
+            ner_engine.set_idle_release_ttl(s.get("ner_idle_release_s", 300))
+        except Exception as e:                                  # pragma: no cover
+            # `_log` 只接受一个字符串：传关键字会在这里二次抛 TypeError，
+            # 把整个配置热重载打断（脱敏链路直接报错）。
+            _log("NER 后端切换失败（沿用当前后端）：%s" % type(e).__name__)
+        global VISION_OCR_ENABLED
+        VISION_OCR_ENABLED = bool(s.get("multimodal_vision", False))
+        _ocr_ttl = s.get("ocr_idle_release_s", 600)
+        # 仅在视觉能力启用或 ocr_engine 已加载时下发，避免关闭视觉时强行导入 ocr_engine/ner_engine 并创建线程池。
+        if VISION_OCR_ENABLED or "ocr_engine" in sys.modules:
+            try:
+                import ocr_engine as _ocr_idle_mod
+                _ocr_idle_mod.set_idle_release_ttl(_ocr_ttl)
+            except Exception:
+                pass
+        # 端点下发给 visual_redactor（它自己不读盘）。只在能力开着或模块已加载时注入，
+        # 确保敏感词/白名单变更或视觉配置更新时能同步并清理缓存，未加载时仍零开销。
+        if VISION_OCR_ENABLED or "visual_redactor" in sys.modules:
+            try:
+                import visual_redactor
+                visual_redactor.configure(ocr_endpoint=s.get("ocr_endpoint"),
+                                          allow_remote=s.get("ocr_allow_remote", False),
+                                          engine=s.get("ocr_engine"),
+                                          cover_mode=s.get("vision_cover_mode", "tile"),
+                                          tile_timeout_s=s.get("vision_tile_timeout_s"),
+                                          cover_on_scan_fail=s.get("vision_cover_on_scan_fail",
+                                                                   False),
+                                          ocr_idle_release_s=_ocr_ttl)
+            except Exception:
+                pass
+        global NER_REQUIRE_COMPLETE
+        NER_REQUIRE_COMPLETE = bool(s.get("ner_require_complete", False))
+        # P0-a：预算上限随配置热重载（内部已处理优先级与环境变量硬覆盖）
+        set_ner_req_budget(s.get("ner_req_budget_s"))
+        # U5：自定义姓名字段标签词发布到 `zh_names`（纯内存元组，无 IO，可随热重载调）。
+        # 失败不影响主链路：词表只是"多一条强证据"，坏了最多回到内置表。
+        try:
+            import zh_names as _zn
+            _zn.set_extra_context_words(s.get("ner_context_words") or ())
         except Exception:
             pass
-    global NER_REQUIRE_COMPLETE
-    NER_REQUIRE_COMPLETE = bool(s.get("ner_require_complete", False))
-    # P0-a：预算上限随配置热重载（内部已处理优先级与环境变量硬覆盖）
-    set_ner_req_budget(s.get("ner_req_budget_s"))
-    # U5：自定义姓名字段标签词发布到 `zh_names`（纯内存元组，无 IO，可随热重载调）。
-    # 失败不影响主链路：词表只是"多一条强证据"，坏了最多回到内置表。
-    try:
-        import zh_names as _zn
-        _zn.set_extra_context_words(s.get("ner_context_words") or ())
-    except Exception:
-        pass
-    UPSTREAMS = s["upstreams"]
-    EGRESS_PROXY = s.get("egress_proxy")
-    SUBSCRIPTION_PROXY = s.get("subscription_proxy") or normalize_subscription_proxy_config(None)
-    if SUBSCRIPTION_PROXY.get("enabled"):
-        _SUBSCRIPTION_EVER_ENABLED = True
-    # C1 连接池必须跟着配置换代走：接管全关时它还在跑（面板说了不算），
-    # 出口代理改了时它还在用构造时那份（改了不生效且无提示）。见 `_c1_reconcile`。
-    _c1_reconcile(s)
-    CAPTURE_MODE = s["capture_mode"]
-    FILTER_ENABLED = bool(s.get("filter_enabled", True))
-    FAIL_CLOSED = bool(s.get("fail_closed", True))
-    # 敏感词统计明文开关：事件由本进程 enqueue_event 写库，必须在这里同步
-    try:
-        import event_store as _es
-        _es.set_record_plaintext_words(s.get("record_plaintext_words", True))
-        # 日志写入模式基值（§D1）：引擎是主要写入方，必须与面板同口径热重载。
-        # trace 是限时运行时状态，不在这里（由 engine-signals.json 单独控制）。
-        _es.set_log_mode(s.get("log_mode"))
-    except Exception:
-        pass
-    # 单条请求体上限（§H4a）：与面板 _EXT_MAX_BODY 同源，可配置热重载。
-    set_max_request_body(s.get("max_request_body_mb"))
-    RESPONSE_SCAN = bool(s.get("response_scan", True))
-    STREAM_RESPONSE = bool(s.get("stream_response", True))
-    # 空集合是用户在面板里显式清空黑名单的意思，必须原样生效。
-    # 曾写 `or {"opencode.ai"}`：空列表 falsy 直接回落默认黑名单，用户清空后
-    # opencode.ai 仍被永久排除，实测 2798 次流式请求 100% 退化成整包路径。
-    excl = s.get("stream_exclude_hosts")
-    STREAM_EXCLUDE_HOSTS = set(excl) if excl is not None else set(_DEFAULT_STREAM_EXCLUDE_HOSTS)
-    disabled_rules = [k for k, v in BUILTIN_RULES.items() if not v]
-    _log(
-        "[LLM Shield] config loaded: "
-        f"mode={CAPTURE_MODE} upstreams={len(UPSTREAMS)} "
-        f"egress={'%s://%s:%d' % (EGRESS_PROXY[0], EGRESS_PROXY[1][0], EGRESS_PROXY[1][1]) if EGRESS_PROXY else 'off'}"
-        f"({sum(1 for u in UPSTREAMS if u.get('use_proxy'))} 个客户端走代理) "
-        f"domains={len(TARGET_DOMAINS)} disabled={len(DOMAINS_DISABLED)} "
-        f"paths={len(API_PATHS)} words={len(CUSTOM_WORDS)} "
-        f"label_off={len(SENSITIVE_DISABLED)} rule_off={len(disabled_rules)} "
-        f"prefixes={len(SECRET_PREFIXES)} sub={'on' if SUBSCRIPTION_PROXY.get('enabled') else 'off'} "
-        f"debug={'on' if DEBUG else 'off'} diagnostic={'on' if DIAGNOSTIC_UNMATCHED else 'off'}"
-    )
-
+        UPSTREAMS = s["upstreams"]
+        EGRESS_PROXY = s.get("egress_proxy")
+        SUBSCRIPTION_PROXY = s.get("subscription_proxy") or normalize_subscription_proxy_config(None)
+        if SUBSCRIPTION_PROXY.get("enabled"):
+            _SUBSCRIPTION_EVER_ENABLED = True
+        # C1 连接池必须跟着配置换代走：接管全关时它还在跑（面板说了不算），
+        # 出口代理改了时它还在用构造时那份（改了不生效且无提示）。见 `_c1_reconcile`。
+        _c1_reconcile(s)
+        CAPTURE_MODE = s["capture_mode"]
+        FILTER_ENABLED = bool(s.get("filter_enabled", True))
+        FAIL_CLOSED = bool(s.get("fail_closed", True))
+        # 敏感词统计明文开关：事件由本进程 enqueue_event 写库，必须在这里同步
+        try:
+            import event_store as _es
+            _es.set_record_plaintext_words(s.get("record_plaintext_words", True))
+            # 日志写入模式基值（§D1）：引擎是主要写入方，必须与面板同口径热重载。
+            # trace 是限时运行时状态，不在这里（由 engine-signals.json 单独控制）。
+            _es.set_log_mode(s.get("log_mode"))
+        except Exception:
+            pass
+        # 单条请求体上限（§H4a）：与面板 _EXT_MAX_BODY 同源，可配置热重载。
+        set_max_request_body(s.get("max_request_body_mb"))
+        RESPONSE_SCAN = bool(s.get("response_scan", True))
+        STREAM_RESPONSE = bool(s.get("stream_response", True))
+        # 空集合是用户在面板里显式清空黑名单的意思，必须原样生效。
+        # 曾写 `or {"opencode.ai"}`：空列表 falsy 直接回落默认黑名单，用户清空后
+        # opencode.ai 仍被永久排除，实测 2798 次流式请求 100% 退化成整包路径。
+        excl = s.get("stream_exclude_hosts")
+        STREAM_EXCLUDE_HOSTS = set(excl) if excl is not None else set(_DEFAULT_STREAM_EXCLUDE_HOSTS)
+        disabled_rules = [k for k, v in BUILTIN_RULES.items() if not v]
+        _log(
+            "[LLM Shield] config loaded: "
+            f"mode={CAPTURE_MODE} upstreams={len(UPSTREAMS)} "
+            f"egress={'%s://%s:%d' % (EGRESS_PROXY[0], EGRESS_PROXY[1][0], EGRESS_PROXY[1][1]) if EGRESS_PROXY else 'off'}"
+            f"({sum(1 for u in UPSTREAMS if u.get('use_proxy'))} 个客户端走代理) "
+            f"domains={len(TARGET_DOMAINS)} disabled={len(DOMAINS_DISABLED)} "
+            f"paths={len(API_PATHS)} words={len(CUSTOM_WORDS)} "
+            f"label_off={len(SENSITIVE_DISABLED)} rule_off={len(disabled_rules)} "
+            f"prefixes={len(SECRET_PREFIXES)} sub={'on' if SUBSCRIPTION_PROXY.get('enabled') else 'off'} "
+            f"debug={'on' if DEBUG else 'off'} diagnostic={'on' if DIAGNOSTIC_UNMATCHED else 'off'}"
+        )
 
 def _prune_debug_logs(max_days=7):
     """清理超过 max_days 天的 debug-YYYYMMDD.log。"""
@@ -18354,14 +18451,42 @@ def _prune_debug_logs(max_days=7):
         pass
 
 
+def _ner_startup_warmup_enabled() -> bool:
+    """启动时是否预热 NER 模型（默认不预热，按需懒加载 + 空闲释放）。
+
+    2026-12-31 调整：默认开启 NER 空闲自动释放后，若启动即预热，主代理与订阅代理
+    会在一开机就各背一份约 200MB 的模型 session，用户不发起对话也看到 ~1GB 总内存。
+    改为默认按需懒加载：首次真实含中文的新文本请求在后台脱敏线程多付约 0.3s 加载模型，
+    随后持续对话期间一直保持热常驻（不重复加载），只有闲置满 TTL 才卸载。
+    例外：用户显式选择「常驻不释放」(ner_idle_release_s=0) 或设 ner_warmup_on_start=True
+    或 MASKIT_NER_WARMUP=1 时，仍在启动时预热，保证首个请求零冷加载。
+    """
+    raw = (os.environ.get("MASKIT_NER_WARMUP") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    try:
+        s = _read_settings()
+    except Exception:
+        return False
+    try:
+        idle_s = int(s.get("ner_idle_release_s", 300) or 0)
+    except (TypeError, ValueError):
+        idle_s = 300
+    if idle_s == 0:
+        return True
+    return bool(s.get("ner_warmup_on_start", False))
+
+
 def _warmup_ner_async():
     """在代理子进程后台预热 NER 模型（只在 mitmproxy load() 时触发，不在面板进程跑）。
 
     面板进程日常不做流量脱敏，之前把预热放在面板入口，导致面板白白常驻一份约 160MB
-    的模型会话，而真正做脱敏的 mitmdump 子进程反而把模型加载成本算进第一个用户请求。
-    后台 daemon 线程预热：不阻塞代理端口监听，模型就绪后首个请求直接命中热模型。
+    的模型会话。2026-12-31 起默认改为按需懒加载（见 `_ner_startup_warmup_enabled`），
+    用户选择常驻模型或显式开启预热时仍走后台 daemon 线程预热，不阻塞端口监听。
     """
-    if not NER_ENABLED:
+    if not NER_ENABLED or not _ner_startup_warmup_enabled():
         return
 
     def _run():

@@ -1072,23 +1072,104 @@ def _split_endpoint(value):
     return host, _int_or_none(port)
 
 
+def _win32_tcp_connections():
+    """Windows 原生 iphlpapi.GetExtendedTcpTable 获取活跃 TCP 本地端口→PID（零 netstat 子进程）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        iphlpapi = ctypes.windll.iphlpapi
+        tcp_table_owner_pid_all = 5
+
+        class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wintypes.DWORD),
+                ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        size = wintypes.DWORD(0)
+        rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, 2, tcp_table_owner_pid_all, 0)
+        if rc not in (0, 122) or size.value < 4:
+            return None
+        for _ in range(3):
+            buf_size = int(size.value) + 512
+            buf = ctypes.create_string_buffer(buf_size)
+            size.value = buf_size
+            rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2, tcp_table_owner_pid_all, 0)
+            if rc == 0:
+                num = ctypes.c_uint32.from_buffer(buf, 0).value
+                row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+                offset = 4
+                ports = {}
+                for _i in range(num):
+                    if offset + row_size > len(buf):
+                        break
+                    row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(buf, offset)
+                    offset += row_size
+                    local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+                    pid = int(row.dwOwningPid)
+                    if local_port and pid:
+                        ports.setdefault(local_port, pid)
+                return ports
+            if rc != 122:
+                break
+    except Exception:
+        pass
+    return None
+
+
+def _win32_process_image(pid):
+    """Windows 原生 OpenProcess + QueryFullProcessImageNameW（<0.2ms，替代 15s PowerShell WMI）。"""
+    if sys.platform != "win32":
+        return "", ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return "", ""
+        try:
+            buf_len = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(buf_len.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+                full_path = buf.value or ""
+                if full_path:
+                    return os.path.basename(full_path), full_path
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return "", ""
+
+
 def _refresh_tcp_cache(now=None):
     now = time.time() if now is None else float(now)
     with _source_lock:
         if now - _tcp_cache["ts"] < 2.0:
             return dict(_tcp_cache["ports"])
-    ports = {}
-    try:
-        for line in _run_console(["netstat", "-ano", "-p", "tcp"], 1.2).splitlines():
-            parts = line.split()
-            if len(parts) < 5 or parts[0].upper() != "TCP":
-                continue
-            _, port = _split_endpoint(parts[1])
-            pid = _int_or_none(parts[-1])
-            if port and pid:
-                ports.setdefault(port, pid)
-    except Exception:
+    ports = _win32_tcp_connections()
+    if ports is None:
         ports = {}
+        try:
+            for line in _run_console(["netstat", "-ano", "-p", "tcp"], 1.2).splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP":
+                    continue
+                _, port = _split_endpoint(parts[1])
+                pid = _int_or_none(parts[-1])
+                if port and pid:
+                    ports.setdefault(port, pid)
+        except Exception:
+            ports = {}
     with _source_lock:
         _tcp_cache["ts"] = now
         _tcp_cache["ports"] = ports
@@ -1102,32 +1183,32 @@ def _process_info(pid):
     now = time.time()
     with _source_lock:
         cached = _process_cache.get(pid)
-        if cached and now - cached["ts"] < 15:
+        if cached and now - cached["ts"] < 120:
             return cached["name"], cached["cmd"]
-    name = ""
-    cmd = ""
-    try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        ps = (
-            "$p=Get-CimInstance Win32_Process -Filter \"ProcessId=%d\";"
-            "if($p){[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-            "$p|Select-Object Name,CommandLine|ConvertTo-Json -Compress}"
-        ) % pid
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1.5,
-            creationflags=flags,
-        )
-        if proc.stdout.strip():
-            data = json.loads(proc.stdout)
-            name = str(data.get("Name") or "")
-            cmd = str(data.get("CommandLine") or "")
-    except Exception:
-        pass
+    name, cmd = _win32_process_image(pid)
+    if not name:
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ps = (
+                "$p=Get-CimInstance Win32_Process -Filter \"ProcessId=%d\";"
+                "if($p){[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                "$p|Select-Object Name,CommandLine|ConvertTo-Json -Compress}"
+            ) % pid
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+                creationflags=flags,
+            )
+            if proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                name = str(data.get("Name") or "")
+                cmd = str(data.get("CommandLine") or "")
+        except Exception:
+            pass
     if not name:
         try:
             out = _run_console(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], 1.0)
@@ -1138,7 +1219,7 @@ def _process_info(pid):
     with _source_lock:
         _process_cache[pid] = {"ts": now, "name": name, "cmd": cmd}
         if len(_process_cache) > 200:
-            expired = [p for p, v in _process_cache.items() if now - v["ts"] > 60]
+            expired = [p for p, v in _process_cache.items() if now - v["ts"] > 240]
             for p in expired:
                 del _process_cache[p]
     return name, cmd
@@ -1553,6 +1634,7 @@ def clear_audit_events():
 
 _writer_error_ts = 0.0
 _writer_thread = None
+_writer_stop_event = None
 # 写线程故障监控（审计要求）：重启次数 / 死信（写入失败被丢弃）计数 / 队列溢出丢弃计数
 _writer_stats = {"restarts": 0, "dead_letters": 0, "drops": 0, "last_err": ""}
 # 批量写窗口（秒）：一次事务攒多条事件，显著降低逐条连接+提交的开销
@@ -1562,8 +1644,40 @@ _BATCH_WINDOW = 0.05
 _clear_cutoff = 0.0
 
 
-def _append_many(records):
-    """批量写事件：一次连接 + 一个事务。
+def _append_many_on_conn(conn, records):
+    """在既有连接上执行单事务批量写入。"""
+    for rec in records:
+        rec = _normalize_ingress(_enrich_source(onboarding.scrub(rec)))
+        rec.setdefault("ts", time.time())
+        payload = json.dumps(project_event_for_log(rec), ensure_ascii=False)
+        conn.execute(
+            """
+            INSERT INTO events
+            (ts, type, sid, host, method, path, count, restored, status, http_status, ingress, payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                float(rec.get("ts") or time.time()),
+                str(rec.get("type") or ""),
+                rec.get("sid"),
+                rec.get("host"),
+                rec.get("method"),
+                rec.get("path"),
+                _int_or_none(rec.get("count")) or 0,
+                _int_or_none(rec.get("restored")) or 0,
+                rec.get("status"),
+                _int_or_none(rec.get("http_status")),
+                str(rec.get("ingress") or "proxy"),
+                payload,
+            ),
+        )
+        _update_stats(conn, rec)
+    conn.commit()
+    return len(records)
+
+
+def _append_many(records, conn=None):
+    """批量写事件：复用传入连接（写线程长连接）或按需建连 + 单事务。
 
     降级策略（审计性能项）：整批失败（DB 打不开/锁）抛异常由调用方记死信；
     单条坏事件（字段类型异常等）在批量模式无法单独定位，先整体回滚，
@@ -1573,53 +1687,37 @@ def _append_many(records):
     if not records:
         return 0
     _ensure_db()
-    with closing(_connect()) as conn:
-        for rec in records:
-            rec = _normalize_ingress(_enrich_source(onboarding.scrub(rec)))
-            rec.setdefault("ts", time.time())
-            # 与 append_event 同口径：统计用完整 rec，落库 payload 按模式投影。
-            payload = json.dumps(project_event_for_log(rec), ensure_ascii=False)
-            conn.execute(
-                """
-                INSERT INTO events
-                (ts, type, sid, host, method, path, count, restored, status, http_status, ingress, payload)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    float(rec.get("ts") or time.time()),
-                    str(rec.get("type") or ""),
-                    rec.get("sid"),
-                    rec.get("host"),
-                    rec.get("method"),
-                    rec.get("path"),
-                    _int_or_none(rec.get("count")) or 0,
-                    _int_or_none(rec.get("restored")) or 0,
-                    rec.get("status"),
-                    _int_or_none(rec.get("http_status")),
-                    str(rec.get("ingress") or "proxy"),
-                    payload,
-                ),
-            )
-            _update_stats(conn, rec)
-        conn.commit()
-    return len(records)
+    if conn is not None:
+        return _append_many_on_conn(conn, records)
+    with closing(_connect()) as tmp_conn:
+        return _append_many_on_conn(tmp_conn, records)
 
 
-def _append_many_with_degrade(records):
+def _append_many_with_degrade(records, conn=None):
     """批量写；失败后逐条降级重试（单条失败跳过继续，返回 (成功数, 失败数)）。
 
     防"一条坏事件导致整批 50 条全部回滚丢弃"（审计性能项）。
     """
     try:
-        return _append_many(records), 0
+        return _append_many(records, conn=conn), 0
     except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         ok_count = 0
         fail_count = 0
         for rec in records:
             try:
-                _append_many([rec])
+                _append_many([rec], conn=conn)
                 ok_count += 1
             except Exception:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 fail_count += 1
         return ok_count, fail_count
 
@@ -1635,7 +1733,7 @@ def db_max_event_id():
         return 0
 
 
-def _sync_clear_cutoff_from_db():
+def _sync_clear_cutoff_from_db(conn=None):
     """从 meta 表对齐清空 cutoff（跨进程：面板进程清空时写入，引擎写线程消费）。
 
     只升不降：本进程内存值更新（如自己也刚清空过）不受影响。读失败静默——
@@ -1643,8 +1741,11 @@ def _sync_clear_cutoff_from_db():
     """
     global _clear_cutoff
     try:
-        with closing(_connect()) as conn:
+        if conn is not None:
             row = conn.execute("SELECT value FROM meta WHERE key='clear_cutoff'").fetchone()
+        else:
+            with closing(_connect()) as tmp_conn:
+                row = tmp_conn.execute("SELECT value FROM meta WHERE key='clear_cutoff'").fetchone()
         if row:
             stored = float(row[0] or 0)
             if stored > _clear_cutoff:
@@ -1653,58 +1754,94 @@ def _sync_clear_cutoff_from_db():
         pass
 
 
-def _writer_loop():
-    while True:
-        record = _event_queue.get()
-        batch = [record]
-        try:
-            deadline = time.time() + _BATCH_WINDOW
-            while time.time() < deadline:
-                try:
-                    batch.append(_event_queue.get_nowait())
-                except queue.Empty:
-                    break
-        except Exception:
-            pass
-        # 本批真实丢失的事件条数，异常分支据此按条累加死信。
-        # 必须在 try 之外初始化：否则 cutoff 过滤那行抛错时 lost 未绑定，
-        # except 里引用它会再抛 UnboundLocalError 把写线程打死。
-        lost = 0
-        try:
-            # 清空 cutoff：面板进程与本进程（mitmdump 引擎）各自有内存值，面板
-            # 清空时把 cutoff 落进 meta，这里每批对齐一次——否则引擎队列里积压
-            # 的旧事件会在清空完成后"复活"（跨进程竞态，审计 P2）。
-            _sync_clear_cutoff_from_db()
-            # 清空 cutoff 前的旧事件：丢弃，防"清空又冒出来"
-            fresh = [r for r in batch if not _clear_cutoff or float(r.get("ts") or 0) >= _clear_cutoff]
-            if fresh:
-                _ok_n, _fail_n = _append_many_with_degrade(fresh)
-                if _fail_n:
-                    # 降级后仍有失败（DB 打不开等系统性故障）：记死信（审计 AUDIT-001 同口径）
-                    lost = _fail_n
-                    raise RuntimeError(f"{_fail_n}/{len(fresh)} events failed after degrade")
-        except Exception as e:
-            # 注意：给 _writer_error_ts 赋值前必须声明 global，
-            # 否则 UnboundLocalError 会把写线程打死（曾真实发生，日志静默丢失）
-            global _writer_error_ts
-            now = time.time()
-            # 按**事件条数**累加，与 drops 同口径：一批 50 条全失败只 +1 会让
-            # dead_letters 远小于真实丢失量，DB 持续故障时数字看着"还好"。
-            # lost 为 0 说明异常来自 _append_many_with_degrade 之外（如 cutoff 过滤
-            # 时 float() 抛错），此时整批都没落库，按 batch 全长计。
-            _writer_stats["dead_letters"] += lost or len(batch)
-            _writer_stats["last_err"] = str(e)[:200]
-            if now - _writer_error_ts > 30:
-                _writer_error_ts = now
-                try:
-                    import sys
-                    sys.stderr.write(f"[shield-event-writer] batch write failed, {len(batch)} events dropped: {e}\n")
-                    sys.stderr.flush()
-                except Exception:
-                    pass
-        finally:
-            for _ in batch:
-                _event_queue.task_done()
+def _writer_loop(stop_event):
+    writer_conn = None
+    writer_db_path = None
+    try:
+        while not stop_event.is_set():
+            try:
+                record = _event_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            batch = [record]
+            try:
+                # 真正按 _BATCH_WINDOW (50ms) 攒批（上限 64 条），避免 get_nowait() 遇空即 break 退化为逐条提交。
+                deadline = time.monotonic() + _BATCH_WINDOW
+                while len(batch) < 64:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        batch.append(_event_queue.get(timeout=remaining))
+                    except queue.Empty:
+                        break
+            except Exception:
+                pass
+            # 本批真实丢失的事件条数，异常分支据此按条累加死信。
+            # 必须在 try 之外初始化：否则 cutoff 过滤那行抛错时 lost 未绑定，
+            # except 里引用它会再抛 UnboundLocalError 把写线程打死。
+            lost = 0
+            try:
+                # 写线程复用单个常驻连接（WAL + synchronous=NORMAL）；DB_PATH 变更时自动重开。
+                if writer_conn is None or writer_db_path != DB_PATH:
+                    if writer_conn is not None:
+                        try:
+                            writer_conn.close()
+                        except Exception:
+                            pass
+                    _ensure_db()
+                    writer_conn = _connect()
+                    try:
+                        writer_conn.execute("PRAGMA synchronous=NORMAL")
+                    except Exception:
+                        pass
+                    writer_db_path = DB_PATH
+                # 清空 cutoff：面板进程与本进程（mitmdump 引擎）各自有内存值，复用同一连接对齐一次。
+                _sync_clear_cutoff_from_db(conn=writer_conn)
+                # 清空 cutoff 前的旧事件：丢弃，防"清空又冒出来"
+                fresh = [r for r in batch if not _clear_cutoff or float(r.get("ts") or 0) >= _clear_cutoff]
+                if fresh:
+                    _ok_n, _fail_n = _append_many_with_degrade(fresh, conn=writer_conn)
+                    if _fail_n:
+                        # 降级后仍有失败（DB 打不开等系统性故障）：重置连接以便下次恢复并记死信
+                        try:
+                            writer_conn.close()
+                        except Exception:
+                            pass
+                        writer_conn = None
+                        lost = _fail_n
+                        raise RuntimeError(f"{_fail_n}/{len(fresh)} events failed after degrade")
+            except Exception as e:
+                # 注意：给 _writer_error_ts 赋值前必须声明 global，
+                # 否则 UnboundLocalError 会把写线程打死（曾真实发生，日志静默丢失）
+                global _writer_error_ts
+                if writer_conn is not None:
+                    try:
+                        writer_conn.close()
+                    except Exception:
+                        pass
+                    writer_conn = None
+                now = time.time()
+                _writer_stats["dead_letters"] += lost or len(batch)
+                _writer_stats["last_err"] = str(e)[:200]
+                if now - _writer_error_ts > 30:
+                    _writer_error_ts = now
+                    try:
+                        import sys
+                        sys.stderr.write(f"[shield-event-writer] batch write failed, {len(batch)} events dropped: {e}\n")
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+            finally:
+                for _ in batch:
+                    _event_queue.task_done()
+    finally:
+        # 退出前关闭常驻 SQLite 连接，释放数据库文件句柄（避免 Windows 下句柄占用）。
+        if writer_conn is not None:
+            try:
+                writer_conn.close()
+            except Exception:
+                pass
 
 
 def _ensure_writer():
@@ -1713,7 +1850,7 @@ def _ensure_writer():
     DB 初始化失败（磁盘满/权限/路径失效）不阻止线程启动：写失败记死信，
     DB 恢复后后续事件自动续写，而不是整个日志链路静默失明。
     """
-    global _writer_started, _writer_thread
+    global _writer_started, _writer_thread, _writer_stop_event
     if _writer_thread is not None and _writer_thread.is_alive():
         return
     with _writer_lock:
@@ -1725,21 +1862,38 @@ def _ensure_writer():
         except Exception:
             pass  # DB 暂不可用：线程照起，写失败记死信
         _writer_started = True
-        t = threading.Thread(target=_writer_loop, name="shield-event-writer", daemon=True)
-        t.start()
+        stop_ev = threading.Event()
+        t = threading.Thread(target=_writer_loop, args=(stop_ev,), name="shield-event-writer", daemon=True)
+        # 先绑定停止信号与线程引用再 start，避免新线程抢先运行看到未初始化状态
+        _writer_stop_event = stop_ev
         _writer_thread = t
+        t.start()
         if was_dead:
             _writer_stats["restarts"] += 1
 
 
 def _reset_writer():
-    """Reset writer and DB state. Intended for tests."""
-    global _writer_started, _db_ready, _writer_thread, _clear_cutoff
+    """Reset writer and DB state. Intended for tests.
+
+    先 set 专属停止信号让旧线程退出循环，再在锁外 join 等待其结束（含关闭常驻连接），
+    避免旧写线程永不退出导致 SQLite 文件句柄占用、或与后续新写线程抢同一队列。
+    """
+    global _writer_started, _db_ready, _writer_thread, _writer_stop_event, _clear_cutoff
     with _writer_lock:
+        old_t = _writer_thread
+        old_ev = _writer_stop_event
         _writer_started = False
         _db_ready = False
         _writer_thread = None
+        _writer_stop_event = None
         _clear_cutoff = 0.0
+    if old_ev is not None:
+        old_ev.set()
+    if old_t is not None and old_t is not threading.current_thread():
+        try:
+            old_t.join(timeout=5.0)
+        except Exception:
+            pass
 
 
 _event_queue_overflow_ts = 0.0

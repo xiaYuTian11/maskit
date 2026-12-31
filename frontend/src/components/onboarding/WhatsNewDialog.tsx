@@ -189,7 +189,7 @@ export function WhatsNewDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="max-h-[60vh] space-y-3 overflow-y-auto py-1 pr-0.5">
+        <div className="space-y-3 py-1">
           {items.map((item) => {
             const seen = seenFeatures.has(item.id)
             return (

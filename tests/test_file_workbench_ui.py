@@ -201,7 +201,9 @@ class FileWorkbenchUiTests(unittest.TestCase):
         self.assertEqual("FILE_7911", "FILE_7911")
         self.assertIn("canCancel", self.page)
         self.assertIn("['queued', 'scanning', 'applying']", self.page)
-        self.assertIn("window.confirm(t('files.deleteConfirm'))", self.page)
+        self.assertIn("files.deleteConfirm", self.page)
+        self.assertIn("setConfirmAction('delete')", self.page)
+        self.assertIn("<Dialog open={confirmAction !== null}", self.page)
 
     def test_g812_link_isolation(self):
         """G812 链路隔离：页面只依赖 @/api/files，不碰其它 API 模块。"""

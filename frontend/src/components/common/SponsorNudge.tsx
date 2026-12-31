@@ -48,7 +48,7 @@ function writeState(next: NudgeState) {
   } catch {}
 }
 
-export function SponsorNudge({ onSponsor }: { onSponsor: () => void }) {
+export function SponsorNudge({ onSponsor, suppressed = false }: { onSponsor: () => void; suppressed?: boolean }) {
   const { t, tf } = useI18n()
   const [visible, setVisible] = useState(false)
   const { data } = useQuery({
@@ -85,7 +85,7 @@ export function SponsorNudge({ onSponsor }: { onSponsor: () => void }) {
     setVisible(true)
   }, [data])
 
-  if (!visible) return null
+  if (!visible || suppressed) return null
 
   // 文案里放真实数字：用户看到「已有 12,557 次请求在发出前完成脱敏」时，
   // 获益是他自己算出来的，比你写十句「请支持」都有效。

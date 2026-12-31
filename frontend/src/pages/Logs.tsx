@@ -15,13 +15,11 @@
  * 5) placeholderData: keepPreviousData（切筛选时保留上一份直到新数据到，不闪空）。
  * 6) 删掉所有 setEvents([]) 副作用 effect（数据跟着 queryKey 走，不再手动清空）。
  */
-import { PageHeader } from '@/components/patterns/PageHeader'
-import { Toolbar } from '@/components/patterns/Toolbar'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Download, Trash2, RefreshCw, Search, Loader2, X, Globe, FileText, History } from 'lucide-react'
+import { Download, Trash2, RefreshCw, Search, Loader2, X, Globe, FileText, History, SlidersHorizontal, MoreHorizontal } from 'lucide-react'
 import { getLogs, exportLogs, clearLogs, getLogMode, setLogMode, startLogTrace, stopLogTrace } from '@/api/logs'
 import { getAuditEvents } from '@/api/audit'
 import { EventTypeIcon, EVENT_TYPE_META } from '@/components/events/EventTypeIcon'
@@ -31,6 +29,7 @@ import { AuditEventDetailDialog, severityMeta, signalInfo } from '@/components/a
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import {
   Select,
   SelectContent,
@@ -247,6 +246,31 @@ export default function LogsPage() {
   const [hideNoise, setHideNoise] = useState<boolean>(readHideNoisePreference)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const filtersRef = useRef<HTMLDivElement | null>(null)
+  const moreRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!filtersOpen && !moreOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node
+      if ((target as Element)?.closest?.('[role="listbox"], [data-radix-popper-content-wrapper]')) return
+      if (filtersOpen && filtersRef.current && !filtersRef.current.contains(target)) setFiltersOpen(false)
+      if (moreOpen && moreRef.current && !moreRef.current.contains(target)) setMoreOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFiltersOpen(false)
+        setMoreOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [filtersOpen, moreOpen])
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // —— 反向游标（§D3.1）：往回翻历史 ——
@@ -996,140 +1020,34 @@ export default function LogsPage() {
     )
   }
 
+  const activeFilterCount =
+    (filterType !== FILTER_ALL ? 1 : 0) +
+    (ingress !== INGRESS_ALL ? 1 : 0) +
+    (timeAnchor ? 1 : 0) +
+    (fulltext ? 1 : 0) +
+    (sensitive ? 1 : 0) +
+    (!hideNoise ? 1 : 0)
+
+  const quickOutcome =
+    filterType === FILTER_ALL
+      ? 'all'
+      : filterType === outcomeFilterValue('success')
+        ? 'success'
+        : filterType === outcomeFilterValue('failed')
+          ? 'failed'
+          : 'other'
+
   return (
-    <div className="flex h-full min-h-0 flex-col space-y-4">
-      {/* 页头 */}
-      <PageHeader title={t('logs.pageTitle')} subtitle={t('logs.subtitle')} />
-
-      {/* 筛选栏：条件在左、动作在右（actions 由 Toolbar 推到行末） */}
-      <Toolbar
-        actions={<>
-          <Button size="sm" variant="ghost" className="px-2.5" onClick={refresh} title={t('logs.refresh')}>
-            <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="px-2.5 transition-colors hover:border-border/80 hover:bg-muted/50"
-            onClick={loadOlder}
-            loading={olderLoading}
-            disabled={!events.length || olderLoading || (historyMode && !hasOlder)}
-            title={t('logs.olderTitle')}
-          >
-            {!olderLoading && <History className="mr-1 h-3.5 w-3.5 text-muted-foreground" />} {t('logs.older')}
-          </Button>
-          <Button size="sm" variant="outline" className="px-2.5 border-primary/30 bg-primary/5 text-primary-ink hover:bg-primary/10 transition-colors" onClick={doExport} loading={exporting}>
-            {!exporting && <Download className="mr-1 h-3.5 w-3.5" />} {t('logs.export')}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="px-2.5 border-destructive/30 text-destructive-ink hover:border-destructive/60 hover:bg-destructive/10 transition-colors"
-            onClick={() => setConfirmClear(true)}
-            disabled={clearing}
-          >
-            {!clearing && <Trash2 className="mr-1 h-3.5 w-3.5" />} {t('common.clear')}
-          </Button>
-        </>}
-      >
-        <Select value={filterType} onValueChange={(v) => { setFilterType(v); setPage(1) }}>
-          <SelectTrigger className="h-8 w-[156px] text-xs">
-            <SelectValue placeholder={t('logs.filterAll')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={FILTER_ALL}>{t('logs.filterAll')}</SelectItem>
-            {/* 按结论：列表的**主判据**。结论是前端派生量（后端只按 type 精确过滤），
-                所以这几项走客户端筛选 —— 与既有的「放行与透传」合并项同法。
-                这一组把「成功还是失败」变成可筛的维度，也是原 11 项类型列表里最缺的一层。 */}
-            <SelectGroup>
-              <SelectLabel>{t('logs.filterByOutcome')}</SelectLabel>
-              {OUTCOME_ORDER.map((k) => (
-                <SelectItem key={k} value={outcomeFilterValue(k)}>
-                  <div className="flex items-center gap-1.5">
-                    <span className={cn('h-2 w-2 shrink-0 rounded-full', OUTCOME_META[k].dot)} />
-                    <span>{t(OUTCOME_LABEL_KEY[k])}</span>
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectGroup>
-            {/* @guard G704 入口维度只由紧邻的「入口」下拉承担。这里原有一个 `EXT_ALL` 项，
-                与右侧 ingress 下拉是**同一维度、同一个值**（都按 `e.ingress === 'ext'` 过滤），
-                重复占位且把首项下拉的选项数翻倍。
-                只删下拉项：`EXT_ALL` 常量与 `log-events.ts` 的过滤判据全部保留，
-                老书签 `?type=EXT_ALL` 回填后仍能正常过滤。
-                主下拉精简为「全部 + 6 类结论」，移除底层原语分组以降低用户理解成本；
-                老 URL `?type=MASK` 等仍由 `log-events.ts` 兼容过滤。 */}
-          </SelectContent>
-        </Select>
-
-        {/* 入口维度筛选：与首页/统计页的词榜分组**同一个值**，跳转时带着走 */}
-        <Select
-          value={ingress}
-          onValueChange={(v) => {
-            setIngress(v)
-            setPage(1)
-            // 落 URL query（可分享/可回退）——只做组件内 state 的话，
-            // 首页词条按入口分组、日志列表却不认这个参数，又回到「数字对不上」。
-            setSearchParams(
-              (prev) => {
-                const next = new URLSearchParams(prev)
-                if (v === INGRESS_ALL) next.delete('ingress')
-                else next.set('ingress', v)
-                return next
-              },
-              { replace: false },
-            )
-          }}
-        >
-          <SelectTrigger className="h-8 w-[132px] text-xs" data-testid="ingress-filter">
-            <SelectValue placeholder={t('logs.ingress.all')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={INGRESS_ALL}>{t('logs.ingress.all')}</SelectItem>
-            <SelectItem value="proxy">{t('logs.ingress.proxy')}</SelectItem>
-            <SelectItem value="ext">{t('logs.ingress.ext')}</SelectItem>
-          </SelectContent>
-        </Select>
-
-        {/* 时间锚点（§D3.1 时间游标）：只看这个时间点**之前**的记录。
-            用原生 datetime-local：它不引入新依赖，且浏览器自带时区处理——
-            自己拼时区串是这类功能最常见的一类错。 */}
-        <div className="flex items-center gap-1">
-          <Input
-            type="datetime-local"
-            className="h-8 w-[196px] text-xs"
-            value={beforeTsInput}
-            onChange={(e) => {
-              const v = e.target.value
-              setBeforeTsInput(v)
-              if (!v) {
-                // 清空输入框 = 取消时间锚点，回到实时
-                if (timeAnchor) applyTimeAnchor(null)
-                return
-              }
-              const ts = dayjs(v).unix()
-              // 无效日期（dayjs 不抛错，只会给 NaN）一律不提交，避免把 NaN 发给后端
-              if (!Number.isFinite(ts) || ts <= 0) return
-              applyTimeAnchor(ts)
-            }}
-            title={t('logs.timeAnchorTitle')}
-            data-testid="logs-time-anchor"
-          />
-          {timeAnchor && (
-            <Button size="sm" variant="ghost" className="px-2"
-              onClick={() => applyTimeAnchor(null)} title={t('logs.timeAnchorClear')}>
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
-
-        <div className="relative">
+    <div className="flex h-full min-h-0 flex-col space-y-3">
+      {/* 单行 5 元素工具栏：搜索 + 快捷结论分段 + 筛选浮层(N) + 刷新 + 更多 */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-card/90 p-2 shadow-card">
+        <div className="relative min-w-[180px] flex-1 max-w-sm">
           <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             placeholder={t('logs.searchHost')}
-            className="h-8 w-56 pl-8 pr-7 text-xs"
+            className="h-8 w-full pl-8 pr-7 text-xs"
           />
           {searchInput && (
             <button
@@ -1137,8 +1055,6 @@ export default function LogsPage() {
               onClick={() => {
                 setSearchInput('')
                 setQ('')
-                // 只清「跳转带过来的搜索参数」（q/type/fulltext），**保留 ingress**：
-                // 这个按钮的语义是清搜索框，不是把入口筛选也一起重置。
                 setSearchParams(
                   (prev) => {
                     const next = new URLSearchParams(prev)
@@ -1158,105 +1074,222 @@ export default function LogsPage() {
           )}
         </div>
 
-        {/* 开关型筛选用 chip 底：与旁边的表单控件同属「筛选条件」，
-            而裸开关看起来像设置项，跟下拉/输入框排在一起时整排没有归组感。
-            选中态用 bg-card + 主色边框保持清晰，不用 90% 透明的 bg-primary/10（会被壁纸洗白）。 */}
-        <label
-          className={cn(
-            'flex cursor-pointer select-none items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors',
-            fulltext
-              ? 'border-primary/30 bg-card text-primary-ink'
-              : 'border-border bg-card text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-          )}
-        >
-          <Switch checked={fulltext} onCheckedChange={(v) => { setFulltext(v); setPage(1) }} className="shrink-0" />
-          <span>{t('logs.fulltext')}</span>
-        </label>
-        <label
-          className={cn(
-            'flex cursor-pointer select-none items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors',
-            sensitive
-              ? 'border-primary/30 bg-card text-primary-ink'
-              : 'border-border bg-card text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-          )}
-        >
-          <Switch checked={sensitive} onCheckedChange={(v) => { setSensitive(v); setPage(1) }} className="shrink-0" />
-          <span>{t('logs.sensitiveOnly')}</span>
-        </label>
-        {/* 切开关会改变列表行数：重置页码，避免停留在越界的空页（与全文搜索/仅敏感同口径） */}
-        <label
-          title={t('logs.hideNoiseTitle')}
-          className={cn(
-            'flex cursor-pointer select-none items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors',
-            hideNoise
-              ? 'border-primary/30 bg-card text-primary-ink'
-              : 'border-border bg-card text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-          )}
-        >
-          <Switch
-            checked={hideNoise}
-            onCheckedChange={(v) => { setHideNoise(v); setPage(1); writeHideNoisePreference(v) }}
-            className="shrink-0"
-          />
-          <span>{t('logs.hideNoise')}</span>
-        </label>
+        <SegmentedControl
+          size="sm"
+          ariaLabel={t('logs.filterByOutcome')}
+          value={quickOutcome === 'other' ? 'all' : quickOutcome}
+          onChange={(v) => {
+            if (v === 'all') setFilterType(FILTER_ALL)
+            else if (v === 'success') setFilterType(outcomeFilterValue('success'))
+            else if (v === 'failed') setFilterType(outcomeFilterValue('failed'))
+            setPage(1)
+          }}
+          options={[
+            { value: 'all', label: t('logs.filterAll') },
+            { value: 'success', label: t(OUTCOME_LABEL_KEY.success) },
+            { value: 'failed', label: t(OUTCOME_LABEL_KEY.failed) },
+          ]}
+        />
 
-        {/* 日志写入模式（§D1）：把「当前生效的记录粒度」摆在筛选栏，
-            用户不必去设置页猜为什么详情弹窗是空的。 */}
-        <div className="flex items-center gap-1.5">
-          <Select
-            value={modeState === 'trace' ? 'detailed' : (modeState ?? 'detailed')}
-            onValueChange={(v) => changeMode(v as 'summary' | 'detailed')}
-            disabled={modeBusy || modeState === 'trace'}
-          >
-            <SelectTrigger className="h-8 w-[136px] text-xs" title={t('logs.modeTitle')}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="summary">{t('logs.modeSummary')}</SelectItem>
-              <SelectItem value="detailed">{t('logs.modeDetailed')}</SelectItem>
-            </SelectContent>
-          </Select>
+        <div ref={filtersRef} className="relative">
           <Button
             size="sm"
-            variant={modeState === 'trace' ? 'default' : 'outline'}
-            className="px-2.5"
-            onClick={toggleTrace}
-            disabled={modeBusy}
-            title={t('logs.traceTitle')}
+            variant={activeFilterCount > 0 || filtersOpen ? 'secondary' : 'outline'}
+            className="h-8 gap-1.5 px-2.5 text-xs"
+            onClick={() => { setMoreOpen(false); setFiltersOpen((v) => !v) }}
+            aria-expanded={filtersOpen}
           >
-            {modeState === 'trace'
-              ? tf('logs.traceLeft', { t: traceLeft === null ? '—' : fmtCountdown(traceLeft) })
-              : t('logs.traceStart')}
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>{t('logs.filtersBtn')}</span>
+            {activeFilterCount > 0 && (
+              <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-primary px-1 text-micro font-semibold text-primary-foreground">
+                {activeFilterCount}
+              </span>
+            )}
           </Button>
-        </div>
-      </Toolbar>
+          {filtersOpen && (
+            <div className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+8px)] z-[60] w-[310px] space-y-3 rounded-2xl border border-border/70 p-4 shadow-popover">
+              <div className="space-y-1.5">
+                <label className="text-micro font-medium text-muted-foreground">{t('logs.filterByOutcome')}</label>
+                <Select value={filterType} onValueChange={(v) => { setFilterType(v); setPage(1) }}>
+                  <SelectTrigger className="h-8 w-full text-xs">
+                    <SelectValue placeholder={t('logs.filterAll')} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={FILTER_ALL}>{t('logs.filterAll')}</SelectItem>
+                    <SelectGroup>
+                      <SelectLabel>{t('logs.filterByOutcome')}</SelectLabel>
+                      {OUTCOME_ORDER.map((k) => (
+                        <SelectItem key={k} value={outcomeFilterValue(k)}>
+                          <div className="flex items-center gap-1.5">
+                            <span className={cn('h-2 w-2 shrink-0 rounded-full', OUTCOME_META[k].dot)} />
+                            <span>{t(OUTCOME_LABEL_KEY[k])}</span>
+                          </div>
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                    {/* @guard G704 入口维度只由紧邻的「入口」下拉承担；EXT_ALL 常量与 log-events.ts 判据保留以兼容老书签。 */}
+                  </SelectContent>
+                </Select>
+              </div>
 
-      {/* 状态说明图例：问号气泡（点击/键盘均可展开，与全站 Hint 一致）。
-           原为孤立占一行的右上角 ?，改为紧跟工具栏的右对齐辅助元素，减少独立漂浮层级。 */}
-      <div className="flex items-center justify-end gap-1.5 px-1 -mt-1">
-        <Hint
-          text={t('logs.legendTitle')}
-          side="right"
-          contentClassName="max-w-[340px] space-y-1"
-          content={
-            <>
-              <div className="font-semibold">{t('logs.legendTitle')}</div>
-              {OUTCOME_ORDER.map((k) => {
-                const Icon = OUTCOME_META[k].icon
-                return (
-                  <div key={k} className="flex items-start gap-1.5">
-                    <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', OUTCOME_META[k].cls)} />
-                    <span className="min-w-0">
-                      <span className={cn('font-medium', OUTCOME_META[k].cls)}>{t(OUTCOME_LABEL_KEY[k])}</span>
-                      <span className="text-muted-foreground"> · {t(OUTCOME_HINT_KEY[k])}</span>
-                    </span>
-                  </div>
-                )
-              })}
-            </>
-          }
-        />
+              <div className="space-y-1.5">
+                <label className="text-micro font-medium text-muted-foreground">{t('logs.ingress.all')}</label>
+                <Select
+                  value={ingress}
+                  onValueChange={(v) => {
+                    setIngress(v)
+                    setPage(1)
+                    setSearchParams(
+                      (prev) => {
+                        const next = new URLSearchParams(prev)
+                        if (v === INGRESS_ALL) next.delete('ingress')
+                        else next.set('ingress', v)
+                        return next
+                      },
+                      { replace: false },
+                    )
+                  }}
+                >
+                  <SelectTrigger className="h-8 w-full text-xs" data-testid="ingress-filter">
+                    <SelectValue placeholder={t('logs.ingress.all')} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={INGRESS_ALL}>{t('logs.ingress.all')}</SelectItem>
+                    <SelectItem value="proxy">{t('logs.ingress.proxy')}</SelectItem>
+                    <SelectItem value="ext">{t('logs.ingress.ext')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-micro font-medium text-muted-foreground">{t('logs.timeAnchorTitle')}</label>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type="datetime-local"
+                    className="h-8 flex-1 text-xs"
+                    value={beforeTsInput}
+                    onChange={(e) => {
+                      const v = e.target.value
+                      setBeforeTsInput(v)
+                      if (!v) {
+                        if (timeAnchor) applyTimeAnchor(null)
+                        return
+                      }
+                      const ts = dayjs(v).unix()
+                      if (!Number.isFinite(ts) || ts <= 0) return
+                      applyTimeAnchor(ts)
+                    }}
+                    title={t('logs.timeAnchorTitle')}
+                    data-testid="logs-time-anchor"
+                  />
+                  {timeAnchor && (
+                    <Button size="sm" variant="ghost" className="h-8 px-2" onClick={() => applyTimeAnchor(null)} title={t('logs.timeAnchorClear')}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-border/50 pt-2.5">
+                <label className="flex cursor-pointer items-center justify-between text-xs">
+                  <span>{t('logs.fulltext')}</span>
+                  <Switch size="sm" checked={fulltext} onCheckedChange={(v) => { setFulltext(v); setPage(1) }} />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between text-xs">
+                  <span>{t('logs.sensitiveOnly')}</span>
+                  <Switch size="sm" checked={sensitive} onCheckedChange={(v) => { setSensitive(v); setPage(1) }} />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between text-xs" title={t('logs.hideNoiseTitle')}>
+                  <span>{t('logs.hideNoise')}</span>
+                  <Switch size="sm" checked={hideNoise} onCheckedChange={(v) => { setHideNoise(v); setPage(1); writeHideNoisePreference(v) }} />
+                </label>
+              </div>
+
+              <div className="space-y-2 border-t border-border/50 pt-2.5">
+                <label className="text-micro font-medium text-muted-foreground">{t('logs.modeTitle')}</label>
+                <div className="flex items-center gap-1.5">
+                  <Select
+                    value={modeState === 'trace' ? 'detailed' : (modeState ?? 'detailed')}
+                    onValueChange={(v) => changeMode(v as 'summary' | 'detailed')}
+                    disabled={modeBusy || modeState === 'trace'}
+                  >
+                    <SelectTrigger className="h-8 flex-1 text-xs" title={t('logs.modeTitle')}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="summary">{t('logs.modeSummary')}</SelectItem>
+                      <SelectItem value="detailed">{t('logs.modeDetailed')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    size="sm"
+                    variant={modeState === 'trace' ? 'default' : 'outline'}
+                    className="h-8 shrink-0 px-2.5 text-xs"
+                    onClick={toggleTrace}
+                    disabled={modeBusy}
+                    title={t('logs.traceTitle')}
+                  >
+                    {modeState === 'trace'
+                      ? tf('logs.traceLeft', { t: traceLeft === null ? '—' : fmtCountdown(traceLeft) })
+                      : t('logs.traceStart')}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <Button size="sm" variant="ghost" className="h-8 w-8 px-0" onClick={refresh} title={t('logs.refresh')} aria-label={t('logs.refresh')}>
+          <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
+        </Button>
+
+        <div ref={moreRef} className="relative">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-8 w-8 px-0"
+            onClick={() => { setFiltersOpen(false); setMoreOpen((v) => !v) }}
+            title={t('layout.moreMenu')}
+            aria-label={t('layout.moreMenu')}
+            aria-expanded={moreOpen}
+          >
+            <MoreHorizontal className="h-4 w-4" />
+          </Button>
+          {moreOpen && (
+            <div className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+8px)] z-[60] w-44 rounded-2xl border border-border/70 p-1.5 shadow-popover">
+              <button
+                type="button"
+                disabled={!events.length || olderLoading || (historyMode && !hasOlder)}
+                onClick={() => { setMoreOpen(false); void loadOlder() }}
+                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-foreground/[0.06] disabled:opacity-45"
+                title={t('logs.olderTitle')}
+              >
+                <History className="h-3.5 w-3.5 text-muted-foreground" />
+                <span>{t('logs.older')}</span>
+              </button>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => { setMoreOpen(false); void doExport() }}
+                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-foreground/[0.06] disabled:opacity-45"
+              >
+                <Download className="h-3.5 w-3.5 text-primary-ink" />
+                <span>{t('logs.export')}</span>
+              </button>
+              <div className="my-1 border-t border-border/50" />
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={() => { setMoreOpen(false); setConfirmClear(true) }}
+                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-destructive-ink transition-colors hover:bg-destructive/10 disabled:opacity-45"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{t('common.clear')}</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {historyMode && (
@@ -1281,12 +1314,36 @@ export default function LogsPage() {
         {/* 表头（固定）：时间(两行 日期+时间) / 结论 / 上游 / 模型 / 处理摘要(脱敏·还原 宽列) / 状态 / 耗时 / 费用 */}
         <div
           className={cn(
-            'sticky top-0 z-10 grid gap-2 border-b bg-card px-3 py-2 text-2xs font-semibold uppercase tracking-wide text-muted-foreground',
+            'sticky top-0 z-10 grid items-center gap-2 border-b border-border/60 bg-inset px-3 py-2 text-2xs font-semibold uppercase tracking-wide text-muted-foreground',
             LOG_GRID_COLS,
           )}
         >
           <span>{t('logs.colTime')}</span>
-          <span>{t('logs.colResult')}</span>
+          <span className="inline-flex items-center gap-1">
+            <span>{t('logs.colResult')}</span>
+            <Hint
+              text={t('logs.legendTitle')}
+              side="right"
+              contentClassName="max-w-[340px] space-y-1 normal-case tracking-normal font-normal"
+              content={
+                <>
+                  <div className="font-semibold">{t('logs.legendTitle')}</div>
+                  {OUTCOME_ORDER.map((k) => {
+                    const Icon = OUTCOME_META[k].icon
+                    return (
+                      <div key={k} className="flex items-start gap-1.5">
+                        <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', OUTCOME_META[k].cls)} />
+                        <span className="min-w-0">
+                          <span className={cn('font-medium', OUTCOME_META[k].cls)}>{t(OUTCOME_LABEL_KEY[k])}</span>
+                          <span className="text-muted-foreground"> · {t(OUTCOME_HINT_KEY[k])}</span>
+                        </span>
+                      </div>
+                    )
+                  })}
+                </>
+              }
+            />
+          </span>
           <span>{t('logs.colUpstream')}</span>
           <span>{t('logs.colModel')}</span>
           <span>{t('logs.colSummary')}</span>
@@ -1303,12 +1360,10 @@ export default function LogsPage() {
               <div
                 key={`${row._audit ? 'a' : 'e'}-${row.seq}-${vi.index}`}
                 className={cn(
-                  // bg-card 必顶：虚拟列表行是 absolute 定位，父容器一旦半透明（自定背景开启时
-                  // 卡片跟随 --card-opacity），壁纸就从行底下透上来，同一张表每行底色不一样。
-                  'absolute left-0 top-0 grid w-full items-center gap-2 overflow-hidden border-b bg-card px-3 text-[12px]',
+                  'absolute left-0 top-0 grid w-full items-center gap-2 overflow-hidden border-b border-border/40 bg-transparent px-3 text-[12px]',
                   LOG_GRID_COLS,
-                  'transition-colors hover:bg-muted/40',
-                  row._audit && 'bg-warning/5 hover:bg-warning/10',
+                  'transition-colors hover:bg-foreground/[0.04]',
+                  row._audit && 'bg-warning/[0.06] hover:bg-warning/10',
                 )}
                 style={{ height: vi.size, transform: `translateY(${vi.start}px)` }}
                 onClick={() => openDetail(row)}

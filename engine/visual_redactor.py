@@ -262,15 +262,20 @@ def clear_cache():
 # 配置
 # ---------------------------------------------------------------------------
 
+_TILE_TIMEOUT_S = None
+_OCR_IDLE_RELEASE_S = 600
+
+
 def configure(ocr_endpoint=None, allow_remote=None, engine=None,
-              cover_on_scan_fail=None, cover_mode=None, tile_timeout_s=None):
+              cover_on_scan_fail=None, cover_mode=None, tile_timeout_s=None,
+              ocr_idle_release_s=None):
     """注入运行时配置（面板 / 引擎在配置热重载时调用）。
 
     本模块不自己读 config.json：它被两个进程（面板 / mitmdump）各自加载，
     路径与锁都不一样；让调用方把已归一化的值推进来，就不会有两份读盘逻辑慢慢漂开。
     """
     global _CONFIGURED_ENDPOINT, _ALLOW_REMOTE, _ENGINE_PREF, _COVER_ON_SCAN_FAIL, _COVER_MODE
-    global _TILE_TIMEOUT_S
+    global _TILE_TIMEOUT_S, _OCR_IDLE_RELEASE_S
     clear_cache()
     if ocr_endpoint is not None:
         _CONFIGURED_ENDPOINT = str(ocr_endpoint or "").strip()
@@ -293,6 +298,23 @@ def configure(ocr_endpoint=None, allow_remote=None, engine=None,
         except (TypeError, ValueError):
             value = 0.0
         _TILE_TIMEOUT_S = value if value > 0 else None
+    if ocr_idle_release_s is not None:
+        try:
+            _OCR_IDLE_RELEASE_S = max(0, min(86400, int(ocr_idle_release_s)))
+        except (TypeError, ValueError):
+            pass
+        import sys as _sys
+        _oe = _sys.modules.get("ocr_engine")
+        if _oe is not None and hasattr(_oe, "set_idle_release_ttl"):
+            try:
+                _oe.set_idle_release_ttl(_OCR_IDLE_RELEASE_S)
+            except Exception:
+                pass
+
+
+def configured_ocr_idle_release_s():
+    """供 ocr_engine 首次懒加载时同步读取最新配置的空闲释放秒数。"""
+    return _OCR_IDLE_RELEASE_S
 
 
 def cover_on_scan_fail():
@@ -645,31 +667,35 @@ def detect_blocks(image_bytes, *, deadline=None, max_tokens=None,
     pref = engine_pref()
     import ocr_engine
     if pref in ("auto", "local"):
-        ok, why = ocr_engine.available()
-        if ok:
+        def _local_detect_with_avail():
+            ok, why = ocr_engine.available()
+            if not ok:
+                return None, why
+            return _blocks_local(
+                image_bytes, deadline,
+                max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
+                partial=partial, tile_timeout_s=tile_timeout_s,
+            ), ""
+
+        try:
+            fut = _VISION_POOL.submit(_local_detect_with_avail)
+            rem = (deadline - time.monotonic()) if deadline is not None else None
+            timeout = max(0.001, rem) if rem is not None else None
             try:
-                fut = _VISION_POOL.submit(
-                    lambda: _blocks_local(
-                        image_bytes, deadline,
-                        max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
-                        partial=partial, tile_timeout_s=tile_timeout_s,
-                    )
-                )
-                rem = (deadline - time.monotonic()) if deadline is not None else None
-                timeout = max(0.001, rem) if rem is not None else None
-                try:
-                    return fut.result(timeout=timeout)
-                except concurrent.futures.TimeoutError:
-                    fut.cancel()
-                    raise _Blocked(BLOCK_TIMEOUT)
-            except ocr_engine.OcrError as e:
-                raise _Blocked(e.reason, e.detail)
-            except _Blocked:
-                raise
-            except Exception as e:
-                raise _Blocked(BLOCK_ENGINE_ERROR, type(e).__name__)
-        if pref == "local":
-            raise _Blocked(why or BLOCK_RUNTIME_MISSING)
+                result, avail_why = fut.result(timeout=timeout)
+            except concurrent.futures.TimeoutError:
+                fut.cancel()
+                raise _Blocked(BLOCK_TIMEOUT)
+            if not avail_why:
+                return result
+            if pref == "local":
+                raise _Blocked(avail_why or BLOCK_RUNTIME_MISSING)
+        except ocr_engine.OcrError as e:
+            raise _Blocked(e.reason, e.detail)
+        except _Blocked:
+            raise
+        except Exception as e:
+            raise _Blocked(BLOCK_ENGINE_ERROR, type(e).__name__)
     url, why = ocr_endpoint()
     if not url:
         raise _Blocked(why or BLOCK_UNAVAILABLE)

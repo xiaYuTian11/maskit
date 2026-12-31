@@ -3425,6 +3425,88 @@ def _harden_data_dir_acl():
         _emit_log(f"[panel] 数据目录 ACL 收紧异常: {_safe_public_text(e, 240)}")
 
 
+def _win32_listening_port_pids(wanted=None):
+    """Windows 原生 iphlpapi.GetExtendedTcpTable 查询监听端口→PID（零子进程，<0.1ms）。
+
+    wanted=None 时返回全量监听快照（供 _listening_port_pids 缓存复用，避免子集污染）。
+    返回 (found_dict, ok_bool)。ok=False 表示 API 不可用，调用方回退 netstat。
+    同时扫描 IPv4（AF_INET=2）与 IPv6（AF_INET6=23）监听表。
+    """
+    if sys.platform != "win32":
+        return {}, False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        iphlpapi = ctypes.windll.iphlpapi
+        tcp_table_owner_pid_listener = 3
+
+        class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wintypes.DWORD),
+                ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwState", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        def _query(af, row_cls):
+            size = wintypes.DWORD(0)
+            # ERROR_INSUFFICIENT_BUFFER = 122
+            rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, tcp_table_owner_pid_listener, 0)
+            if rc not in (0, 122) or size.value < 4:
+                return []
+            for _ in range(3):
+                buf_size = int(size.value) + 256
+                buf = ctypes.create_string_buffer(buf_size)
+                size.value = buf_size
+                rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, tcp_table_owner_pid_listener, 0)
+                if rc == 0:
+                    num = ctypes.c_uint32.from_buffer(buf, 0).value
+                    row_size = ctypes.sizeof(row_cls)
+                    offset = 4
+                    rows = []
+                    for _i in range(num):
+                        if offset + row_size > len(buf):
+                            break
+                        row = row_cls.from_buffer_copy(buf, offset)
+                        offset += row_size
+                        port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+                        pid = int(row.dwOwningPid)
+                        if port:
+                            rows.append((port, pid))
+                    return rows
+                if rc != 122:
+                    break
+            return []
+
+        found = {}
+        ok_any = False
+        for af, row_cls in ((2, _MIB_TCPROW_OWNER_PID), (23, _MIB_TCP6ROW_OWNER_PID)):
+            rows = _query(af, row_cls)
+            if rows:
+                ok_any = True
+            for port, pid in rows:
+                if wanted is None or port in wanted:
+                    found.setdefault(port, set()).add(pid)
+        return found, ok_any
+    except Exception:
+        return {}, False
+
+
 def _listening_port_pids(ports, fresh=False):
     """一次 netstat 返回指定监听端口 -> PID，避免逐端口 0.3s 超时累加。
 
@@ -3459,24 +3541,29 @@ def _listening_port_pids(ports, fresh=False):
     if sys.platform != "win32":
         found = _posix_listening_port_pids(wanted)
     else:
-        try:
-            _rc, out = _run_console(["netstat", "-ano", "-p", "tcp"], timeout=min(_CMD_TIMEOUT, 5))
-        except Exception:
-            out = ""
-        if out and out.strip():
+        win_found, win_ok = _win32_listening_port_pids(None)
+        if win_ok:
             full_snapshot = True
-            for line in out.splitlines():
-                if "LISTENING" not in line.upper() and "LISTEN" not in line.upper():
-                    continue
-                parts = line.split()
-                if len(parts) < 5:
-                    continue
-                try:
-                    port = int(parts[1].rsplit(":", 1)[-1])
-                    pid = int(parts[-1])
-                except Exception:
-                    continue
-                found.setdefault(port, set()).add(pid)
+            found = win_found
+        else:
+            try:
+                _rc, out = _run_console(["netstat", "-ano", "-p", "tcp"], timeout=min(_CMD_TIMEOUT, 5))
+            except Exception:
+                out = ""
+            if out and out.strip():
+                full_snapshot = True
+                for line in out.splitlines():
+                    if "LISTENING" not in line.upper() and "LISTEN" not in line.upper():
+                        continue
+                    parts = line.split()
+                    if len(parts) < 5:
+                        continue
+                    try:
+                        port = int(parts[1].rsplit(":", 1)[-1])
+                        pid = int(parts[-1])
+                    except Exception:
+                        continue
+                    found.setdefault(port, set()).add(pid)
     # 端口表取不到时（Windows 的 netstat 被安全软件/组策略拦截、连接数大导致 5s
     # 超时，或精简镜像缺 ss/lsof），连接探测只补充端口存在性，不伪造 PID
     # （PID 1 可能被误杀）。**必须全平台生效**：Windows 曾只在 netstat 分支取 PID
@@ -3974,7 +4061,7 @@ def _child_env_for_mitmdump():
     """
     base_clean = _sanitized_proxy_env(os.environ)
     if getattr(sys, "frozen", False):
-        return {
+        env = {
             **base_clean,
             "PYTHONUNBUFFERED": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -3983,6 +4070,10 @@ def _child_env_for_mitmdump():
             "MASKIT_OCR_MANIFEST_URL": base_clean.get(
                 "MASKIT_OCR_MANIFEST_URL") or OCR_MANIFEST_DEFAULT_URL,
         }
+        if _ner_rpc_server is not None and _ner_rpc_server.running:
+            env["MASKIT_NER_RPC_URL"] = _ner_rpc_server.url
+            env["MASKIT_NER_RPC_TOKEN"] = _ner_rpc_server.token
+        return env
     bundle_dirs = set()
     for d in (_BUNDLE_ROOT, getattr(sys, "_MEIPASS", None), Path(sys.executable).parent if getattr(sys, "frozen", False) else None):
         if d:
@@ -4005,6 +4096,9 @@ def _child_env_for_mitmdump():
     for k in ("_MEIPASS", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE",
               "_PYI_PARENT_PROCESS_LEVEL", "PYTHONHOME"):
         env.pop(k, None)
+    if _ner_rpc_server is not None and _ner_rpc_server.running:
+        env["MASKIT_NER_RPC_URL"] = _ner_rpc_server.url
+        env["MASKIT_NER_RPC_TOKEN"] = _ner_rpc_server.token
     return env
 
 
@@ -4343,13 +4437,15 @@ def _stop_subscription_proxy(standby=False, cfg=None):
         _subscription["runtime_egress"] = ""
         _subscription["egress_source"] = ""
         _subscription["egress_degraded"] = False
-        if standby and not REMOTE_MODE:
+        allow_standby = (not REMOTE_MODE) or _subscription_container_local_allowed()
+        if standby and allow_standby:
             _subscription["port"] = _subscription_port(cfg)
             try:
                 port = _subscription_port(cfg)
                 if port in (set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}):
                     return
-                server = _SubscriptionStandbyServer(("127.0.0.1", port), _SubscriptionStandby)
+                bind_host = "0.0.0.0" if _subscription_container_local_allowed() else "127.0.0.1"
+                server = _SubscriptionStandbyServer((bind_host, port), _SubscriptionStandby)
                 server.daemon_threads = True
                 _subscription["standby"] = server
                 threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
@@ -4376,15 +4472,26 @@ def _sync_subscription_proxy(cfg, force=False, watch=True, *, egress=None):
             signature = _subscription_restart_signature(cfg)
             if not force and signature == _subscription.get("signature") and _subscription_running():
                 return True
-            _stop_subscription_proxy(cfg=cfg)
+            if egress is None:
+                egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+            eg_url, eg_src, reachable = egress
             port = sub["port"]
+            # 出口不可达且同端口已有健康 standby 监听时，保持原 standby 不拆不建，消除周期性监听空窗。
+            if not reachable and (not _subscription_running()) and _subscription.get("standby") is not None and _subscription.get("port") == port:
+                err = "subscription_egress_unreachable"
+                prev_logged = str(_subscription.get("last_logged_error") or "")
+                _subscription["last_error"] = err
+                _streak = int(_subscription.get("err_streak") or 0) + 1
+                _subscription["err_streak"] = _streak
+                if _streak >= _SUB_LOG_AFTER_FAILURES and err != prev_logged:
+                    _subscription["last_logged_error"] = err
+                    _emit_log(f"[panel] CLI 代理接入通道不可用（连续 {_streak} 次，原代理不受影响）: {err}")
+                return False
+            _stop_subscription_proxy(cfg=cfg)
             _subscription["port"] = port
             main_ports = set(_expected_listen_ports(cfg)) | {PROXY_PORT, PANEL_PORT}
             if port in main_ports or _listening_port_pids({port}, fresh=True):
                 raise ValueError(f"subscription_port_occupied:{port}")
-            if egress is None:
-                egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
-            eg_url, eg_src, reachable = egress
             # fail-closed 边界（smoke_subscription.py 锁定契约）：启动/配置同步时出口探活不可达，
             # 一律拒绝以 upstream 启动并进入 503 blocking standby（避免 CLI 请求在死上游上卡超时），
             # 由 _subscription_watchdog 按退避间隔自动重试拉起。
@@ -4463,13 +4570,22 @@ def _subscription_watchdog(generation):
     while True:
         time.sleep(min(30, 5 * (2 ** min(failures, 2))))
         cfg = load_config()
+        # 锁外执行端口查询、配置签名计算与 TCP 探活，避免阻塞用户启停按钮与配置保存接口。
+        # 注意：cur_sig 必须在 _resolve_subscription_egress 之前计算，保持与锁内版本的调用顺序一致。
         with _subscription_lock:
             if generation != _subscription["generation"] or not state.get("proxy_requested"):
                 return
-            healthy = _subscription_running() and _subscription["port"] in _listening_port_pids({_subscription["port"]}, fresh=True)
-            config_changed = _subscription_restart_signature(cfg) != _subscription.get("signature")
-            egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
-            eg_url, _eg_src, eg_ok = egress
+            port = _subscription["port"]
+            running = _subscription_running()
+        listening = _listening_port_pids({port}, fresh=True)
+        cur_sig = _subscription_restart_signature(cfg)
+        egress = _resolve_subscription_egress(cfg, probe=True, fresh=True)
+        eg_url, _eg_src, eg_ok = egress
+        with _subscription_lock:
+            if generation != _subscription["generation"] or not state.get("proxy_requested"):
+                return
+            healthy = running and _subscription_running() and port == _subscription["port"] and port in listening
+            config_changed = cur_sig != _subscription.get("signature")
 
             if healthy and not config_changed and not eg_ok:
                 # 出口 TCP 探活未通 ≠ 运行参数改变：
@@ -4498,6 +4614,13 @@ def _subscription_watchdog(generation):
                     _subscription["egress_degraded"] = False
                     _emit_log("[panel] CLI 代理接入通道出口代理探活已恢复")
                 failures = 0
+                continue
+            standby_already_ok = (
+                not eg_ok and not config_changed and (not _subscription_running())
+                and _subscription.get("standby") is not None and _subscription.get("port") == port
+            )
+            if standby_already_ok:
+                failures = min(failures + 1, 2)
                 continue
             failures += 1
             _subscription["restarts"] += 1
@@ -5395,6 +5518,15 @@ def default_config():
         "autostart": False,
         "start_minimized": False,
         "auto_start_proxy": True,
+        # 托盘闲置自动释放界面（仅桌面壳生效；隐藏满 N 分钟且无窗口显示时销毁 WebView2，
+        # 点击托盘或再次启动时按需重建激活，草稿在 localStorage 保留恢复）。
+        "ui_idle_release": True,
+        "ui_idle_release_minutes": 10,
+        # 本地 OCR 模型空闲自动释放秒数（默认 10 分钟，0 = 常驻不释放）。释放后再次
+        # 收到图片请求时自动重新加载模型，不影响图片脱敏功能。
+        "ocr_idle_release_s": 600,
+        "ner_idle_release_s": 300,
+        "ner_warmup_on_start": False,
         # 向导完成标记与引擎自用的迁移标记袋（poison_scan_default_on 等）。
         # 两者都由 normalize_config 产出，必须在这里也列出来——本函数是「合法键」
         # 的唯一真相来源，_config_patch_node/_apply_config_patch 用 `key not in cfg`
@@ -5472,6 +5604,21 @@ def _files_int(value, default, lo, hi):
     except (TypeError, ValueError):
         n = default
     return max(lo, min(hi, n))
+
+
+def _norm_ui_idle_minutes(value):
+    """界面闲置自动释放分钟数：默认 10，范围 1~120 分钟，非法值回落默认。"""
+    return _files_int(value, 10, 1, 120)
+
+
+def _norm_ocr_idle_s(value):
+    """本地 OCR 模型空闲自动释放秒数：默认 600（10 分钟），0 = 禁用释放，上限 24h。"""
+    return _files_int(value, 600, 0, 86400)
+
+
+def _norm_ner_idle_s(value):
+    """NER 语义模型空闲自动释放秒数：默认 300（5 分钟），0 = 常驻不释放，上限 24h。"""
+    return _files_int(value, 300, 0, 86400)
 
 
 def _normalize_ocr_engine(raw):
@@ -6288,6 +6435,11 @@ def normalize_config(raw, warnings=None, *, validate_controls=True):
         "autostart": bool(raw.get("autostart", False)),
         "start_minimized": bool(raw.get("start_minimized", False)),
         "auto_start_proxy": bool(raw.get("auto_start_proxy", True)),
+        "ui_idle_release": bool(raw.get("ui_idle_release", True)),
+        "ui_idle_release_minutes": _norm_ui_idle_minutes(raw.get("ui_idle_release_minutes", 10)),
+        "ocr_idle_release_s": _norm_ocr_idle_s(raw.get("ocr_idle_release_s", 600)),
+        "ner_idle_release_s": _norm_ner_idle_s(raw.get("ner_idle_release_s", 300)),
+        "ner_warmup_on_start": bool(raw.get("ner_warmup_on_start", False)),
         "wizard_done": bool(raw.get("wizard_done", False)),
         "meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
         "audit": _normalize_audit(raw.get("audit")),
@@ -6539,8 +6691,22 @@ def _sync_runtime_config(cfg):
             "ext_convert_legacy_office": bool(cfg.get("ext_convert_legacy_office", False)),
             "multimodal_vision": bool(cfg.get("multimodal_vision", False)),
         })
-        # 图片 OCR 脱敏的端点：注入给 visual_redactor（它自己不读 config，
-        # 理由见 configure() 的 docstring）。环境变量 MASKIT_OCR_ENDPOINT 仍优先。
+        # 图片 OCR 脱敏与共享 NER 推理服务的配置缓存（不提前导入重模块）。
+        # 环境变量 MASKIT_OCR_ENDPOINT / MASKIT_OCR_IDLE_RELEASE_S 仍优先。
+        _ocr_idle_s = cfg.get("ocr_idle_release_s", 600)
+        _ner_idle_s = cfg.get("ner_idle_release_s", 300)
+        _ner_rpc_cfg["backend"] = _normalize_ner_backend(cfg.get("ner_backend"))
+        _ner_rpc_cfg["idle_s"] = _ner_idle_s
+        if "ocr_engine" in sys.modules:
+            try:
+                sys.modules["ocr_engine"].set_idle_release_ttl(_ocr_idle_s)
+            except Exception:
+                pass
+        if "ner_engine" in sys.modules:
+            try:
+                sys.modules["ner_engine"].set_idle_release_ttl(_ner_idle_s)
+            except Exception:
+                pass
         try:
             import visual_redactor
             visual_redactor.configure(ocr_endpoint=cfg.get("ocr_endpoint"),
@@ -6549,7 +6715,8 @@ def _sync_runtime_config(cfg):
                                       cover_mode=cfg.get("vision_cover_mode", "tile"),
                                       tile_timeout_s=cfg.get("vision_tile_timeout_s"),
                                       cover_on_scan_fail=cfg.get("vision_cover_on_scan_fail",
-                                                                 False))
+                                                                 False),
+                                      ocr_idle_release_s=_ocr_idle_s)
         except Exception:
             pass
         try:
@@ -10765,11 +10932,14 @@ def api_ext_mask_image():
         raw_bytes = base64.b64decode(b64_content)
         import transparent as tr
         tr._maybe_reload(force=True)
+        # P0-2：禁止盲信不可信扩展页面自造的 ext:* 会话标识。仅在服务端会话表中已存在
+        # （此前由 /api/ext/mask 等签发）时复用，否则强制重新签发随机 sid。
         with _EXT_LOCK:
             _sweep_throttled(tr)
-            tr._touch(sid)
-            if sid not in tr.sessions:
+            if not sid or not sid.startswith("ext:") or sid not in tr.sessions:
+                sid = "ext:" + secrets.token_hex(8)
                 tr._new_session(sid)
+            tr._touch(sid)
 
         import visual_redactor
         # 重活（解码 + OCR + 重编码）在锁外跑（B-6）：OCR 是秒级的，持锁会让
@@ -10871,11 +11041,13 @@ def api_ext_mask_file():
         import transparent as tr
         # 同 /api/ext/mask：force=True 是故意的（理由见那里的注释）。
         tr._maybe_reload(force=True)
+        # P0-2：与 /api/ext/mask-image 同口径，禁止盲信客户端自造的未注册 sid。
         with _EXT_LOCK:
             _sweep_throttled(tr)
-            tr._touch(sid)
-            if sid not in tr.sessions:
+            if not sid or not sid.startswith("ext:") or sid not in tr.sessions:
+                sid = "ext:" + secrets.token_hex(8)
                 tr._new_session(sid)
+            tr._touch(sid)
         # 文件脱敏是这条链路上最重的一步（解析 OOXML + 逐叶子脱敏），
         # 必须在锁外跑（B-6）：否则一个用户上传文档就把所有页签的请求堵住。
         # `visual_stats` 是出参：内嵌图扫了几张 / 打码几张 / 换占位图几张，
@@ -12009,6 +12181,7 @@ def _build_subscription_env(combined_ca_path, cli=None):
     ps_capture_lines = [
         "$__maskitPrevSslCa = $env:SSL_CERT_FILE",
         "$__maskitPrevNodeCa = $env:NODE_EXTRA_CA_CERTS",
+        "$__maskitPrevCodexCa = $env:CODEX_CA_CERTIFICATE",
     ]
     ps_lines = []
     for key, value in env.items():
@@ -12037,7 +12210,7 @@ def _build_subscription_env(combined_ca_path, cli=None):
         "$__maskitCombinedCa = $env:SSL_CERT_FILE",
         "$__maskitSessionCa = $null",
         "try {",
-        "  $__maskitExtraFiles = @($__maskitPrevSslCa, $__maskitPrevNodeCa) | Where-Object { $_ -and $_ -ne $__maskitCombinedCa -and (Test-Path -LiteralPath $_) }",
+        "  $__maskitExtraFiles = @($__maskitPrevSslCa, $__maskitPrevNodeCa, $__maskitPrevCodexCa) | Where-Object { $_ -and $_ -ne $__maskitCombinedCa -and (Test-Path -LiteralPath $_) } | Select-Object -Unique",
         "  if ($__maskitExtraFiles.Count -gt 0 -and (Test-Path -LiteralPath $__maskitCombinedCa)) {",
         "    $__maskitParts = @([IO.File]::ReadAllText($__maskitCombinedCa))",
         "    foreach ($__f in $__maskitExtraFiles) { $__maskitParts += [IO.File]::ReadAllText($__f) }",
@@ -12045,6 +12218,7 @@ def _build_subscription_env(combined_ca_path, cli=None):
         "    [IO.File]::WriteAllText($__maskitSessionCa, ($__maskitParts -join \"`n\"), (New-Object System.Text.UTF8Encoding($false)))",
         "    $env:SSL_CERT_FILE = $__maskitSessionCa",
         "    $env:NODE_EXTRA_CA_CERTS = $__maskitSessionCa",
+        "    if ($env:CODEX_CA_CERTIFICATE) { $env:CODEX_CA_CERTIFICATE = $__maskitSessionCa }",
         "  }",
         "  & __MASKIT_CLI__",
         "} finally {",
@@ -12526,6 +12700,21 @@ def _path_priority_info(wrapper_dir, real_bin, cli=None):
     native_idx = None
     native_shim_dir = ""
     path_parts = (os.environ.get("PATH") or "").split(os.pathsep)
+    wrapper_in_registry_path = False
+    if sys.platform == "win32":
+        # 不覆盖 os.environ["PATH"]（保证既有单测与当前终端诊断语义一致），
+        # 额外查询 HKCU\Environment\Path 作为新开终端是否已包含托管目录的参考字段。
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+                val, _ = winreg.QueryValueEx(key, "Path")
+                if val:
+                    w_norm = _norm_path_for_compare(w_res)
+                    wrapper_in_registry_path = any(
+                        _norm_path_for_compare(p) == w_norm for p in str(val).split(";") if p.strip()
+                    )
+        except Exception:
+            pass
     for idx, seg in enumerate(path_parts):
         seg = seg.strip()
         if not seg:
@@ -12579,6 +12768,7 @@ def _path_priority_info(wrapper_dir, real_bin, cli=None):
         native_in_system_path = any(_norm_path_for_compare(d) in sys_dirs for d in probe_dirs if d)
     return {
         "wrapper_in_path": w_idx is not None,
+        "wrapper_in_registry_path": bool(wrapper_in_registry_path),
         "precedes_native": (w_idx is not None) and (native_idx is None or w_idx < native_idx),
         "native_shim_dir": native_shim_dir,
         "native_in_system_path": bool(native_in_system_path),
@@ -12661,6 +12851,9 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
     cmd_lines = [
         "@echo off",
         "setlocal",
+        'set "__MASKIT_CP="',
+        'for /f "tokens=2 delims=:" %%a in (\'chcp\') do set "__MASKIT_CP=%%a"',
+        "chcp 65001 >nul 2>&1",
         f"REM {_WRAPPER_MARKER}: scoped proxy+CA for {cli}; does not alter global env or system proxy.",
         f'set "{proxy_var}={cmd_lit(proxy_url)}"',
         f'set "HTTP_PROXY=%{proxy_var}%"',
@@ -12723,7 +12916,11 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
         cmd_lines.append(f'call "%{real_var}%" %*')
     else:
         cmd_lines.append(f'"%{real_var}%" %*')
-    cmd_lines.append("exit /b %ERRORLEVEL%")
+    cmd_lines.extend([
+        'set "__MASKIT_RC=%ERRORLEVEL%"',
+        'if defined __MASKIT_CP chcp %__MASKIT_CP: =% >nul 2>&1',
+        "exit /b %__MASKIT_RC%",
+    ])
 
     sh_lines = [
         "#!/usr/bin/env bash",
@@ -12747,20 +12944,65 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
         'done; printf \'%s\' "$out")"'
     )
     sh_lines.append('export NO_PROXY="$__maskit_np" no_proxy="$__maskit_np"')
-    sh_lines.append(f"export SSL_CERT_FILE={shlex.quote(ca_bash)}")
-    sh_lines.append(f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}")
+    sh_lines.extend([
+        '__maskit_prev_ssl_ca="${SSL_CERT_FILE:-}"',
+        '__maskit_prev_node_ca="${NODE_EXTRA_CA_CERTS:-}"',
+        '__maskit_prev_codex_ca="${CODEX_CA_CERTIFICATE:-}"',
+        f'__maskit_combined_ca={shlex.quote(ca_bash)}',
+        f"export SSL_CERT_FILE={shlex.quote(ca_bash)}",
+        f"export NODE_EXTRA_CA_CERTS={shlex.quote(ca_bash)}",
+    ])
     for ek, etpl in extra_env.items():
         if not ek:
             continue
         ev = str(etpl).replace("{ca}", ca_bash)
         sh_lines.append(f"export {ek}={shlex.quote(ev)}")
-    sh_lines.append(f"{real_var}={shlex.quote(real_bash)}")
+    sh_lines.extend([
+        '__maskit_session_ca=""',
+        '__maskit_cleanup_ca() { [ -n "$__maskit_session_ca" ] && rm -f "$__maskit_session_ca" 2>/dev/null || true; }',
+        '__maskit_extra_found=0',
+        'for __f in "$__maskit_prev_ssl_ca" "$__maskit_prev_node_ca" "$__maskit_prev_codex_ca"; do',
+        '  if [ -n "$__f" ] && [ "$__f" != "$__maskit_combined_ca" ] && [ -r "$__f" ]; then __maskit_extra_found=1; break; fi',
+        'done',
+        'if [ "$__maskit_extra_found" = "1" ] && [ -r "$__maskit_combined_ca" ]; then',
+        '  __maskit_session_ca="$(mktemp "${TMPDIR:-/tmp}/maskit-session-ca.XXXXXX" 2>/dev/null || true)"',
+        '  if [ -n "$__maskit_session_ca" ]; then',
+        '    cat "$__maskit_combined_ca" > "$__maskit_session_ca"',
+        '    for __f in "$__maskit_prev_ssl_ca" "$__maskit_prev_node_ca" "$__maskit_prev_codex_ca"; do',
+        '      if [ -n "$__f" ] && [ "$__f" != "$__maskit_combined_ca" ] && [ -r "$__f" ]; then',
+        '        printf "\\n" >> "$__maskit_session_ca"; cat "$__f" >> "$__maskit_session_ca"',
+        '      fi',
+        '    done',
+        '    export SSL_CERT_FILE="$__maskit_session_ca"',
+        '    export NODE_EXTRA_CA_CERTS="$__maskit_session_ca"',
+    ])
+    for ek, etpl in extra_env.items():
+        if ek and str(etpl).strip() == "{ca}":
+            sh_lines.append(f'    export {ek}="$__maskit_session_ca"')
+    sh_lines.extend([
+        '    trap __maskit_cleanup_ca EXIT',
+        '  fi',
+        'fi',
+        f"{real_var}={shlex.quote(real_bash)}",
+        'if [ -n "$__maskit_session_ca" ]; then',
+    ])
     if launch_kind == "js":
-        sh_lines.append(f'exec {shlex.quote(node_bash)} "${real_var}" "$@"')
+        sh_lines.append(f'  {shlex.quote(node_bash)} "${real_var}" "$@"')
+        sh_lines.append('  __maskit_rc=$?; __maskit_cleanup_ca; exit "$__maskit_rc"')
+        sh_lines.append('else')
+        sh_lines.append(f'  exec {shlex.quote(node_bash)} "${real_var}" "$@"')
     elif launch_kind == "cmd":
-        sh_lines.append(f'exec cmd //c "${real_var}" "$@"')
+        real_cmd_win = real_str.replace("/", "\\")
+        sh_lines.append(f'  cmd //c {shlex.quote(real_cmd_win)} "$@"')
+        sh_lines.append('  __maskit_rc=$?; __maskit_cleanup_ca; exit "$__maskit_rc"')
+        sh_lines.append('else')
+        sh_lines.append(f'  exec cmd //c {shlex.quote(real_cmd_win)} "$@"')
     else:
-        sh_lines.append(f'exec "${real_var}" "$@"')
+        sh_lines.append(f'  "${real_var}" "$@"')
+        sh_lines.append('  __maskit_rc=$?; __maskit_cleanup_ca; exit "$__maskit_rc"')
+        sh_lines.append('else')
+        sh_lines.append(f'  exec "${real_var}" "$@"')
+    sh_lines.append('fi')
     files = {posix_name: "\n".join(sh_lines) + "\n"}
     if sys.platform == "win32":
         files[cmd_name] = "\r\n".join(cmd_lines) + "\r\n"
@@ -12820,13 +13062,27 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
             "  $np = ($__npParts -join ',')",
             "  $env:NO_PROXY = $np",
             "  $env:no_proxy = $np",
-            f"  $env:SSL_CERT_FILE = {_ps_single_quote(ca_win)}",
-            f"  $env:NODE_EXTRA_CA_CERTS = {_ps_single_quote(ca_win)}",
+            "  $__maskitBaseCa = " + _ps_single_quote(ca_win),
+            "  $__maskitActiveCa = $__maskitBaseCa",
+            "  $__maskitSessionCa = $null",
+            "  $__maskitExtraCas = @($__maskitPrev['SSL_CERT_FILE'].Value, $__maskitPrev['NODE_EXTRA_CA_CERTS'].Value, $__maskitPrev['CODEX_CA_CERTIFICATE'].Value) | Where-Object { $_ -and $_ -ne $__maskitBaseCa -and (Test-Path -LiteralPath $_) } | Select-Object -Unique",
+            "  if ($__maskitExtraCas.Count -gt 0 -and (Test-Path -LiteralPath $__maskitBaseCa)) {",
+            "    $__maskitParts = @([IO.File]::ReadAllText($__maskitBaseCa))",
+            "    foreach ($__f in $__maskitExtraCas) { $__maskitParts += [IO.File]::ReadAllText($__f) }",
+            "    $__maskitSessionCa = Join-Path $env:TEMP ('maskit-session-ca-' + [guid]::NewGuid().ToString('N') + '.pem')",
+            "    [IO.File]::WriteAllText($__maskitSessionCa, ($__maskitParts -join \"`n\"), (New-Object System.Text.UTF8Encoding($false)))",
+            "    $__maskitActiveCa = $__maskitSessionCa",
+            "  }",
+            "  $env:SSL_CERT_FILE = $__maskitActiveCa",
+            "  $env:NODE_EXTRA_CA_CERTS = $__maskitActiveCa",
         ])
         for ek, etpl in extra_env.items():
             if not ek:
                 continue
-            ps_lines.append(f"  $env:{ek} = {_ps_single_quote(str(etpl).replace('{ca}', ca_win))}")
+            if str(etpl).strip() == "{ca}":
+                ps_lines.append(f"  $env:{ek} = $__maskitActiveCa")
+            else:
+                ps_lines.append(f"  $env:{ek} = {_ps_single_quote(str(etpl).replace('{ca}', ca_win))}")
         ps_lines.extend([
             f"  ${real_var} = {_ps_single_quote(real_str)}",
             f"  if (-not (Test-Path -LiteralPath ${real_var})) {{ "
@@ -12854,6 +13110,7 @@ def _wrapper_file_specs(target_dir, real_bin, combined_ca_path, cli="agy"):
             "  if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }",
             "  exit 0",
             "} finally {",
+            "  if ($__maskitSessionCa -and (Test-Path -LiteralPath $__maskitSessionCa)) { Remove-Item -LiteralPath $__maskitSessionCa -Force -ErrorAction SilentlyContinue }",
             "  foreach ($__k in $__maskitKeys) {",
             "    $__s = $__maskitPrev[$__k]",
             "    if ($__s.Exists) { Set-Item -LiteralPath ('Env:' + $__k) -Value $__s.Value }",
@@ -12933,6 +13190,36 @@ def _subscription_cli_status(cli="agy", target_dir=None):
     real_bin = _find_real_cli_binary(cli, skip_dirs=skip_dirs)
     path_info = _path_priority_info(tdir, real_bin, cli=cli)
     wrapper_tampered = bool(reg) and not managed_all
+    drift_reasons = []
+    if managed_all and rec_files:
+        cur_port = str(_subscription_port())
+        cur_ca = str(_combined_ca_path())
+        for name, info in files_info.items():
+            rec_meta = rec_files.get(name) if isinstance(rec_files.get(name), dict) else {}
+            fp = Path(info["path"])
+            if not info.get("exists"):
+                continue
+            rec_sha = str(rec_meta.get("sha256") or "").strip().lower()
+            if rec_sha:
+                try:
+                    actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
+                    if actual_sha != rec_sha:
+                        wrapper_tampered = True
+                        drift_reasons.append(f"sha256_mismatch:{name}")
+                except Exception:
+                    wrapper_tampered = True
+                    drift_reasons.append(f"read_error:{name}")
+            try:
+                content = fp.read_text(encoding="utf-8", errors="ignore")
+                if f"127.0.0.1:{cur_port}" not in content:
+                    wrapper_tampered = True
+                    drift_reasons.append(f"port_mismatch:{name}")
+                ca_norm_fwd = cur_ca.replace("\\", "/")
+                if cur_ca not in content and ca_norm_fwd not in content:
+                    wrapper_tampered = True
+                    drift_reasons.append(f"ca_path_mismatch:{name}")
+            except Exception:
+                pass
     target_missing = False
     rec_native = str(reg.get("native_binary") or "").strip()
     if rec_native:
@@ -12951,20 +13238,26 @@ def _subscription_cli_status(cli="agy", target_dir=None):
         "registry_recorded": bool(reg),
         "launch_kind": _wrapper_launch_kind(real_bin or rec_native),
         "wrapper_tampered": bool(wrapper_tampered),
+        "drift_reasons": drift_reasons,
         "target_missing": bool(target_missing),
         "ps_execution_policy_blocked": _windows_ps_execution_policy_blocked(),
         **path_info,
     }
 
 
-_PS_EXEC_POLICY_CACHE = {"checked": False, "blocked": False}
+_PS_EXEC_POLICY_CACHE = {"checked": False, "checked_at": 0.0, "blocked": False}
+_PS_EXEC_POLICY_TTL_S = 60.0
 
 
 def _windows_ps_execution_policy_blocked():
-    """探测 Windows PowerShell 执行策略是否会拦截本地托管 .ps1 封装（进程内缓存一次）。"""
+    """探测 Windows PowerShell 执行策略是否会拦截本地托管 .ps1 封装（60s 短 TTL 缓存）。"""
     if sys.platform != "win32":
         return False
-    if _PS_EXEC_POLICY_CACHE["checked"]:
+    now = time.monotonic()
+    if (
+        _PS_EXEC_POLICY_CACHE.get("checked")
+        and (now - float(_PS_EXEC_POLICY_CACHE.get("checked_at") or 0.0) < _PS_EXEC_POLICY_TTL_S)
+    ):
         return bool(_PS_EXEC_POLICY_CACHE["blocked"])
     blocked = False
     try:
@@ -13018,6 +13311,7 @@ def _windows_ps_execution_policy_blocked():
     except Exception:
         blocked = False
     _PS_EXEC_POLICY_CACHE["checked"] = True
+    _PS_EXEC_POLICY_CACHE["checked_at"] = time.monotonic()
     _PS_EXEC_POLICY_CACHE["blocked"] = blocked
     return blocked
 
@@ -13679,6 +13973,55 @@ def set_autostart(enable, exe_path=None):
         return False
 
 
+_ner_rpc_lock = threading.Lock()
+_ner_rpc_server = None
+_ner_rpc_cfg = {"backend": "builtin", "idle_s": 300}
+
+
+def _sync_ner_for_rpc(requested_backend=None):
+    """共享 NER RPC 首调/换后端前按需同步配置（不阻塞启动，也不在空闲期导入模型）。"""
+    import ner_engine
+
+    ner_engine.set_idle_release_ttl(_ner_rpc_cfg.get("idle_s", 300))
+    raw_target = requested_backend or _ner_rpc_cfg.get("backend") or "builtin"
+    target = _normalize_ner_backend(raw_target)
+    if target != getattr(ner_engine, "_ACTIVE_BACKEND", "builtin"):
+        ner_engine.set_backend(target)
+
+
+def _start_ner_rpc_server():
+    """启动宿主进程唯一的回环共享 NER RPC 服务（幂等；MASKIT_NER_SHARED=0 可关闭）。"""
+    global _ner_rpc_server
+    if (os.environ.get("MASKIT_NER_SHARED") or "").strip() == "0":
+        return None
+    with _ner_rpc_lock:
+        if _ner_rpc_server is not None and _ner_rpc_server.running:
+            return _ner_rpc_server
+        try:
+            import ner_rpc
+
+            srv = ner_rpc.NerRpcServer(config_sync_cb=_sync_ner_for_rpc)
+            url = srv.start()
+            _ner_rpc_server = srv
+            _emit_log(f"[panel] 共享 NER 推理服务已就绪：{url}（仅回环）")
+            return srv
+        except Exception as exc:
+            _emit_log(f"[panel] 共享 NER 推理服务启动失败（代理将按配置降级）: {type(exc).__name__}")
+            return None
+
+
+def _stop_ner_rpc_server():
+    global _ner_rpc_server
+    with _ner_rpc_lock:
+        srv = _ner_rpc_server
+        _ner_rpc_server = None
+    if srv is not None:
+        try:
+            srv.stop()
+        except Exception:
+            pass
+
+
 def shutdown():
     global shutdown_done
     with shutdown_lock:
@@ -13693,6 +14036,7 @@ def shutdown():
         stop_proxy(skip_fallback=True)
     elif _passthrough.get("servers"):
         _stop_passthrough()
+    _stop_ner_rpc_server()
     # 仅当存在环境备份时才恢复，禁止无备份时越界清空用户的系统代理环境变量
     if ENV_BACKUP_PATH.exists():
         restore_client_env()
@@ -14956,6 +15300,7 @@ def start_panel_server(open_browser_on_start=True):
     # 启动时确保数据库就绪：自动建表/迁移，并在库文件损坏时自动隔离并重建自愈
     _ensure_db()
     load_config()  # 预热配置并同步运行时全局状态
+    _start_ner_rpc_server()  # 幂等启动回环共享 NER 推理服务（代理子进程共用单份模型）
     # 重启后恢复归档清扫，即使用户此后没有打开文件工作台。
     if (DATA_ROOT / "file-exports").is_dir():
         threading.Thread(target=_file_manager, daemon=True).start()

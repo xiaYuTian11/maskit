@@ -185,6 +185,13 @@ def main() -> None:
     # 代理进程的预热在 transparent.load() 的后台线程中执行；面板内文件工作台/试验台
     # 若用到 NER 则由 extract_entities 按需懒加载，功能完整保留且平时零模型内存占用。
 
+    # 1.2 先启动回环共享 NER RPC 服务，确保随后 _autostart 拉起的主代理与订阅代理
+    #     均继承 MASKIT_NER_RPC_URL/TOKEN，整机最多只加载一份 NER 模型。
+    try:
+        panel._start_ner_rpc_server()
+    except Exception:  # noqa: BLE001
+        pass
+
     # 1.5 代理自启/fallback：Flask 主线程阻塞期间由后台线程触发
     threading.Thread(target=_autostart, daemon=True).start()
 

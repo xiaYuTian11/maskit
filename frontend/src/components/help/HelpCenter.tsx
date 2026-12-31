@@ -5,6 +5,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
@@ -35,13 +36,21 @@ export function HelpCenter({
   onRestartTour,
   onOpenWhatsNew,
   unseenWhatsNewCount = 0,
+  externalOpen,
+  onExternalOpenChange,
+  hideTrigger = false,
 }: {
   onRestartTour: () => void
   onOpenWhatsNew?: () => void
   unseenWhatsNewCount?: number
+  externalOpen?: boolean
+  onExternalOpenChange?: (next: boolean) => void
+  hideTrigger?: boolean
 }) {
   const { t } = useI18n()
-  const [open, setOpen] = useState(false)
+  const [innerOpen, setInnerOpen] = useState(false)
+  const open = externalOpen !== undefined ? externalOpen : innerOpen
+  const setOpen = onExternalOpenChange || setInnerOpen
 
   const openDoc = async (url: string) => {
     try {
@@ -57,32 +66,31 @@ export function HelpCenter({
 
   return (
     <>
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => setOpen(true)}
-        title={t('help.open')}
-        aria-label={t('help.open')}
-        className="relative h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-      >
-        <CircleHelp className="h-4 w-4" />
-        <span className="hidden lg:inline">{t('help.open')}</span>
-        {unseenWhatsNewCount > 0 ? (
-          <span
-            aria-hidden="true"
-            className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold tabular-nums text-primary-ink"
-          >
-            {unseenWhatsNewCount}
-          </span>
-        ) : null}
-      </Button>
+      {!hideTrigger && (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => setOpen(true)}
+          title={t('help.open')}
+          aria-label={t('help.open')}
+          className="relative h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground"
+        >
+          <CircleHelp className="h-4 w-4" />
+          {unseenWhatsNewCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className="absolute right-1 top-1 h-2 w-2 rounded-full bg-primary"
+            />
+          ) : null}
+        </Button>
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2"><BookOpen className="h-5 w-5 text-primary-ink" />{t('help.title')}</DialogTitle>
             <DialogDescription>{t('help.description')}</DialogDescription>
           </DialogHeader>
-          <div className="max-h-[65vh] space-y-5 overflow-y-auto pr-1">
+          <div className="space-y-5">
             <section>
               <h3 className="text-sm font-semibold">{t('help.quickTitle')}</h3>
               <ol className="mt-2 list-decimal space-y-2 pl-5 text-sm leading-6 text-muted-foreground">
@@ -95,7 +103,7 @@ export function HelpCenter({
               <h3 className="text-sm font-semibold">{t('help.pagesTitle')}</h3>
               <dl className="mt-2 grid gap-2 sm:grid-cols-2">
                 {PAGES.map((page) => (
-                  <div key={page.titleKey} className="rounded-lg border bg-muted/20 p-2.5">
+                  <div key={page.titleKey} className="rounded-lg border border-border/50 bg-[hsl(var(--surface-inset))] p-2.5">
                     <dt className="text-xs font-semibold">{t(page.titleKey)}</dt>
                     <dd className="mt-1 text-xs leading-5 text-muted-foreground">{t(page.descKey)}</dd>
                   </div>
@@ -111,7 +119,7 @@ export function HelpCenter({
               </div>
             </section>
           </div>
-          <div className="flex flex-wrap justify-between gap-2 border-t pt-4">
+          <DialogFooter className="flex-wrap sm:justify-between">
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" onClick={() => { setOpen(false); onRestartTour() }}>
                 <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{t('help.restartTour')}
@@ -136,7 +144,7 @@ export function HelpCenter({
                 {t('help.fullManual')}<ExternalLink className="ml-1.5 h-3.5 w-3.5" />
               </Button>
             </div>
-          </div>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

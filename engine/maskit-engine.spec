@@ -66,6 +66,7 @@ hiddenimports = (
         'audit_signals',
         'audit_engine',
         'ner_engine',
+        'ner_rpc',
         # 0.6.0 新增（一键自检）：panel.py 里是**函数内**懒加载 `import selfcheck`，
         # 且三处调用点都包在 try 里 —— 万一打包态缺它，表现是“点了自检没反应”
         # 而不是报错（分析器的运气不能当保证）。tests/test_engine_packaging.py 锁这条。
@@ -158,6 +159,7 @@ datas = (
        , (str(ENGINE_DIR / 'audit_signals.py'), '.')
        , (str(ENGINE_DIR / 'audit_engine.py'), '.')
        , (str(ENGINE_DIR / 'ner_engine.py'), '.')
+       , (str(ENGINE_DIR / 'ner_rpc.py'), '.')
        # 图片 OCR 脱敏：`transparent.py` 在 `_mask_tree` 的叶子处理里懒加载它，
        # 而 transparent 是被 mitmdump 当**脚本**加载的（靠 PYTHONPATH 指向
        # `_BUNDLE_ROOT` 找同级明文文件），打进 PYZ 它够不着。
@@ -221,6 +223,18 @@ a = Analysis(
               # - test/_pytest：标准库与测试框架自身测试套件
               'tornado', 'urwid', 'wcwidth', 'publicsuffix2',
               'pyreadline3', 'pythonnet', 'clr', 'clr_loader', 'lxml', 'pkg_resources',
+              # Tier 1 无损瘦身（2026-12-31）：
+              # - mitmproxy web/console/onboardingapp：堵住 mitmproxy.tools.main 漏网静态资源（1.7 MiB）
+              # - PIL.AvifImagePlugin/_avif/_imagingcms：全仓仅支持 PNG/JPEG/WEBP/BMP/TIFF（7.8 MiB）
+              # - Crypto（pycryptodome）：pypdf 已用包内 cryptography，属构建机死冗余（1.7 MiB）
+              # - pygments/rich/fontTools/zopfli/bidi/ldap3/future/setuptools/trio/chardet/requests/
+              #   pydoc_data/numpy.{f2py,testing,polynomial,ma}：xref 实证零调用（PYZ 约 6.1 MiB）
+              'mitmproxy.tools.web', 'mitmproxy.tools.console', 'mitmproxy.addons.onboardingapp',
+              'PIL.AvifImagePlugin', 'PIL._avif', 'PIL._imagingcms',
+              'Crypto',
+              'pygments', 'rich', 'fontTools', 'zopfli', 'bidi',
+              'ldap3', 'future', 'setuptools', 'trio', 'chardet', 'requests', 'pydoc_data',
+              'numpy.f2py', 'numpy.testing', 'numpy.polynomial', 'numpy.ma',
               'onnxruntime.quantization', 'onnxruntime.tools', 'onnxruntime.datasets',
               'onnxruntime.transformers', '_pytest', 'test'],
     win_no_prefer_redirects=False,
@@ -237,10 +251,12 @@ if sys.platform == "win32":
     _drop_binary_names = {
         'onnxruntime.dll', 'onnxruntime_providers_shared.dll',
         '_testcapi.pyd', '_testlimitedcapi.pyd', '_testinternalcapi.pyd',
+        '_avif.cp313-win_amd64.pyd', '_imagingcms.cp313-win_amd64.pyd',
     }
     a.binaries = [
         entry for entry in a.binaries
         if os.path.basename(entry[0]).lower() not in _drop_binary_names
+        and not os.path.basename(entry[0]).lower().startswith(('_avif.', '_imagingcms.'))
     ]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=None)

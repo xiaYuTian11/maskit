@@ -27,6 +27,7 @@ if os.environ.get("MASKIT_OPENBLAS_THREADS"):
     os.environ["OPENBLAS_NUM_THREADS"] = os.environ["MASKIT_OPENBLAS_THREADS"]
 else:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+import gc
 import shutil
 import sys
 import tempfile
@@ -35,6 +36,7 @@ import time
 import urllib.request
 import zipfile
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -1105,14 +1107,18 @@ def _intra_threads():
 # 16 核宿主上 `docker run --cpus=2` 时后者返回 16，于是并发被开成 2、ONNX 线程被
 # 开成 4，容器被 CFS 限流成「2 核持续 100%」—— 正是 2c4g VPS 用户报障的形态。
 #
-# 档位从「≤4 核 1 / 其余 2」细化成「每 4 核 1 路」，上限 4 路（2026-12-14）：
-# 旧台阶在 16 核机器上只开 2 路 × 4 线程 = 8 线程，预算随之只有
-# 2×4×750 = 6000 CPU-ms/s —— 16 核机器常年只用 37% 的算力，而大段新正文的
-# 单请求预算（`ner_req_budget_s`）恰恰是拿算力换来的。每 4 核 1 路能在不改变
-# 弱机行为（4 核仍是 1 路）的前提下把 16 核用满到 4 路 / 12000 CPU-ms/s。
 _NER_CONCURRENCY = max(1, _env_int(
     "MASKIT_NER_CONCURRENCY", max(1, min(4, (effective_cpu_count() + 3) // 4))))
-_SEM = threading.Semaphore(_NER_CONCURRENCY)
+# 瞬时并发闸与每秒预算解耦（2026-12-31 CPU 尖峰治理）：
+# 预算额度（_NER_CONCURRENCY × 线程数 × 750）保持不变（16 核仍 12000 CPU-ms/s，绝不因压峰值
+# 而砍长上下文/严格模式通过率）；但 _SEM 实际发放的在途许可默认最多 2 路，使同时在跑的
+# ONNX 线程从 4×4=16 降到 2×4=8，多请求并发时的 CPU 瞬时尖峰减半，洪峰由令牌桶平滑限流。
+# 显式设置 MASKIT_NER_CONCURRENCY 或 MASKIT_NER_SLOTS 时以用户指定为准。
+_SEM_PERMITS = max(1, min(_NER_CONCURRENCY, _env_int(
+    "MASKIT_NER_SLOTS",
+    _NER_CONCURRENCY if (os.environ.get("MASKIT_NER_CONCURRENCY") or "").strip()
+    else min(2, _NER_CONCURRENCY))))
+_SEM = threading.Semaphore(_SEM_PERMITS)
 _SEM_STATS = {"inflight": 0, "peak_inflight": 0, "waits": 0,
               "wait_ms_total": 0.0, "wait_ms_max": 0.0, "timeouts": 0}
 # `_SEM` 只限"同时在推理的数量"，不保护这几个计数器的读改写：`inflight += 1` 是
@@ -1292,7 +1298,8 @@ def governor_status():
     with _SEM_STATS_LOCK:
         out = dict(_SEM_STATS)
     out.update({
-        "concurrency": _NER_CONCURRENCY,
+        "concurrency": _SEM_PERMITS,
+        "budget_concurrency": _NER_CONCURRENCY,
         "budget_ms_per_s": _NER_BUDGET_MS_PER_S,
         # 批次 8：预算单位从「墙钟毫秒/秒」改成「CPU 毫秒/秒」，同时把实际生效的
         # 核数与线程数外发 —— 用户问「为什么 2 核跑满」时，这三个数就是答案。
@@ -1432,7 +1439,7 @@ def record_skip(key: str, msg: str = "") -> None:
 # 此时 NER 本来就不产生任何替换，规则结果是完整的。
 _CACHE_POISON_SKIPS = frozenset({
     "global_throttled", "sem_timeout", "deadline", "cancelled",
-    "budget_exhausted", "infer_failed", "init_failed",
+    "budget_exhausted", "infer_failed", "init_failed", "rpc_unavailable",
 })
 _SKIP_EPOCH = 0
 
@@ -1880,6 +1887,145 @@ def status() -> Dict:
         "skips": skips,
         # B-2/A-4：并发与限流可见性（面板与自检都读这里）
         "governor": governor_status(),
+        "idle_release": ner_idle_release_status(),
+        "shared_rpc": bool(_rpc_config()[0]),
+    }
+
+
+# ── NER 模型空闲自动释放（2026-12-31）────────────────────────────────────────
+# 实测：内置 ONNX 模型加载后单进程独占物理内存（USS）增加约 192~214MB，且一旦加载
+# 永不释放，主代理与订阅代理两路各常驻一份 ≈ 400MB。
+# 实测释放 _SESSION/_TOKENIZER 并 gc 后 USS 从 228.6MB 掉回 36.1MB（真归还操作系统），
+# 下次懒加载重载 + 推理仅约 0.2s（在后台脱敏线程池执行，不卡 UI）。
+# 安全保证：
+# - `_NER_INFLIGHT` 借用计数：有请求正在加载/推理时任何释放（含 force=True）一律拒绝，
+#   避免旧请求持局部引用未跑完、新请求又加载第二份 session 造成内存瞬时翻倍；
+# - 释放置空与 `_init_ner()` 重建同在 `_INIT_LOCK` 内互斥，状态原子置回未初始化，
+#   下一次请求 100% 自动重载，绝不出现 session=None 还继续 run 的悬空窗口；
+# - 纯缓存命中/文本早退也刷新 `_LAST_NER_USED`：持续对话期间模型保持热常驻，
+#   只有停止对话满 TTL 秒后才自动释放。
+_NER_DEFAULT_IDLE_TTL_S = 300
+_NER_IDLE_TTL_S = float(max(0, _env_int("MASKIT_NER_IDLE_RELEASE_S", _NER_DEFAULT_IDLE_TTL_S)))
+_LAST_NER_USED = time.monotonic()
+_NER_BORROW_LOCK = threading.Lock()
+_NER_INFLIGHT = 0
+_NER_IDLE_CFG_LOCK = threading.Lock()
+_NER_REAPER_STARTED = False
+
+
+def set_idle_release_ttl(seconds):
+    """设置 NER 模型空闲释放秒数（0 = 常驻不释放）。环境变量 MASKIT_NER_IDLE_RELEASE_S 优先。"""
+    global _NER_IDLE_TTL_S
+    with _NER_IDLE_CFG_LOCK:
+        _NER_IDLE_TTL_S = float(max(0, min(86400, int(seconds))))
+
+
+def _effective_ner_idle_ttl_s() -> float:
+    with _NER_IDLE_CFG_LOCK:
+        env_raw = (os.environ.get("MASKIT_NER_IDLE_RELEASE_S") or "").strip()
+        if env_raw:
+            try:
+                return float(max(0, min(86400, int(env_raw))))
+            except ValueError:
+                pass
+        return float(_NER_IDLE_TTL_S)
+
+
+def _touch_ner_activity() -> None:
+    global _LAST_NER_USED
+    _LAST_NER_USED = time.monotonic()
+
+
+@contextmanager
+def _borrow_ner_model():
+    global _NER_INFLIGHT, _LAST_NER_USED
+    with _NER_BORROW_LOCK:
+        _NER_INFLIGHT += 1
+    _LAST_NER_USED = time.monotonic()
+    try:
+        yield
+    finally:
+        with _NER_BORROW_LOCK:
+            _NER_INFLIGHT = max(0, _NER_INFLIGHT - 1)
+        _LAST_NER_USED = time.monotonic()
+
+
+def _release_idle_ner_if_expired(force: bool = False) -> bool:
+    global _SESSION, _TOKENIZER, _ID2LABEL, _INITIALIZED, _INIT_FAILED, _LAST_ERROR, _WARMED
+    ttl = _effective_ner_idle_ttl_s()
+    if ttl <= 0:
+        return False
+    if not force:
+        with _NER_BORROW_LOCK:
+            if _NER_INFLIGHT > 0:
+                return False
+        if time.monotonic() - _LAST_NER_USED < ttl:
+            return False
+    # 锁顺序：_INIT_LOCK 在外、_NER_BORROW_LOCK 仅在锁内瞬读计数；
+    # `_borrow_ner_model` 持 _NER_BORROW_LOCK 时绝不碰 _INIT_LOCK，锁图单向无死锁。
+    with _INIT_LOCK:
+        if _SESSION is None and not _INITIALIZED:
+            return False
+        with _NER_BORROW_LOCK:
+            if _NER_INFLIGHT > 0:
+                return False
+        if not force and time.monotonic() - _LAST_NER_USED < ttl:
+            return False
+        # 与 set_backend 的清理口径一致；_CACHE 只存坐标三元组（不占原文内存）予以保留，
+        # 重载后命中缓存的叶子直接秒回，进一步降低重载感知。
+        _SESSION = None
+        _TOKENIZER = None
+        _ID2LABEL = {}
+        _INITIALIZED = False
+        _INIT_FAILED = False
+        _LAST_ERROR = ""
+        _WARMED = False
+    gc.collect()
+    return True
+
+
+def _ner_idle_reaper_loop() -> None:
+    while True:
+        ttl = _effective_ner_idle_ttl_s()
+        interval = 30.0 if ttl <= 0 else max(5.0, min(60.0, ttl / 3.0))
+        time.sleep(interval)
+        try:
+            _release_idle_ner_if_expired()
+        except Exception:
+            # 回收器任何异常绝不影响模型推理与脱敏主链路
+            pass
+
+
+def _ensure_idle_reaper() -> None:
+    global _NER_REAPER_STARTED
+    if _effective_ner_idle_ttl_s() <= 0:
+        return
+    with _NER_IDLE_CFG_LOCK:
+        if _NER_REAPER_STARTED:
+            return
+        _NER_REAPER_STARTED = True
+    t = threading.Thread(target=_ner_idle_reaper_loop, name="maskit-ner-idle-reaper", daemon=True)
+    t.start()
+
+
+def _rpc_config() -> Tuple[str, str]:
+    """返回共享 NER RPC 配置 `(url, token)`；未启用或显式关闭时返回空串元组。"""
+    if (os.environ.get("MASKIT_NER_SHARED") or "").strip() == "0":
+        return "", ""
+    url = (os.environ.get("MASKIT_NER_RPC_URL") or "").strip()
+    token = (os.environ.get("MASKIT_NER_RPC_TOKEN") or "").strip()
+    if not url:
+        return "", ""
+    return url, token
+
+
+def ner_idle_release_status() -> Dict:
+    return {
+        "idle_ttl_s": _effective_ner_idle_ttl_s(),
+        "loaded": bool(_INITIALIZED and _SESSION is not None),
+        "inflight": int(_NER_INFLIGHT),
+        "idle_s": round(max(0.0, time.monotonic() - _LAST_NER_USED), 1),
+        "shared_rpc": bool(_rpc_config()[0]),
     }
 
 
@@ -1893,8 +2039,10 @@ def _init_ner():
         # 先判文件（几次 stat，不建 session）。其它失败（依赖缺、标签非法）仍不重试 ——
         # 那个判据没变，反复重试只会把 cost 挂在每个请求上。
         if _LAST_ERROR and "模型文件缺失" in _LAST_ERROR and is_ner_available():
-            _INIT_FAILED = False
-            _LAST_ERROR = ""
+            with _INIT_LOCK:
+                if _LAST_ERROR and "模型文件缺失" in _LAST_ERROR and is_ner_available():
+                    _INIT_FAILED = False
+                    _LAST_ERROR = ""
         else:
             return False
 
@@ -1909,7 +2057,10 @@ def _init_ner():
             return True
         if _INIT_FAILED:
             return False
-        return _init_ner_locked()
+        ok = _init_ner_locked()
+        if ok:
+            _ensure_idle_reaper()
+        return ok
     finally:
         _INIT_LOCK.release()
 
@@ -1925,20 +2076,36 @@ def warmup(timeout_s: float = 60.0) -> bool:
     幂等；只做一次；失败不抛异常也不阻断（模型缺失/依赖缺失由既有告警路径说明）。
     """
     global _WARMED
-    if _WARMED:
-        return bool(_INITIALIZED)
+    if _WARMED and _INITIALIZED:
+        return True
+    rpc_url, rpc_token = _rpc_config()
+    if rpc_url:
+        try:
+            import ner_rpc
+            resp = ner_rpc.rpc_warmup(
+                rpc_url, rpc_token,
+                backend=_ACTIVE_BACKEND,
+                timeout_s=max(1.0, float(timeout_s)),
+            )
+            ok = bool(resp.get("warmed", True))
+            _WARMED = ok
+            return ok
+        except Exception as e:                                   # noqa: BLE001
+            _warn_once("warmup", f"共享语义识别预热失败（不影响后续请求）：{type(e).__name__}: {e}")
+            return False
     if not is_ner_available():
         return False
-    if not _init_ner():
-        return False
-    _WARMED = True
-    try:
-        # 只建 session 不推理时，首次 run 仍要付图优化与内存池分配的钱。
-        # 这里跑一个短窗（含汉字，不会被无汉字早返回跳过）把这份钱花在启动阶段。
-        _decode_chunks("预热", time.monotonic() + max(1.0, float(timeout_s)))
-    except Exception as e:                                   # noqa: BLE001
-        _warn_once("warmup", f"语义识别预热推理失败（不影响后续请求）：{type(e).__name__}: {e}")
-    return True
+    with _borrow_ner_model():
+        if not _init_ner():
+            return False
+        _WARMED = True
+        try:
+            # 只建 session 不推理时，首次 run 仍要付图优化与内存池分配的钱。
+            # 这里跑一个短窗（含汉字，不会被无汉字早返回跳过）把这份钱花在启动阶段。
+            _decode_chunks("预热", time.monotonic() + max(1.0, float(timeout_s)))
+        except Exception as e:                                   # noqa: BLE001
+            _warn_once("warmup", f"语义识别预热推理失败（不影响后续请求）：{type(e).__name__}: {e}")
+        return True
 
 
 def _init_ner_locked():
@@ -1979,6 +2146,10 @@ def _init_ner_locked():
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = _INTRA_THREADS
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # 默认关闭只涨不缩的 CPU Arena（与 ocr_engine 对齐）：单次长文本峰值后不再永久锁死高水位。
+        # 如需极限吞吐可显式设 MASKIT_NER_MEM_ARENA=1 恢复默认行为。
+        if _env_int("MASKIT_NER_MEM_ARENA", 0) == 0:
+            opts.enable_cpu_mem_arena = False
         # 关掉 ONNX 线程池的**空转**（批次 8 实测，这是「2 核跑满」的第三个来源）。
         # onnxruntime 的 intra-op 线程池默认在每次推理结束后继续忙等约 1 秒才挂起：
         # 实测一次推理完再空闲 1s，进程 CPU 又多了 1173ms（≈1.2 个核秒白烧）。
@@ -2553,11 +2724,12 @@ def extract_entities(text: str) -> List[Dict]:
     代码窗口里会把 `JSON.parse` 这类标识符判成人名，而误掩码会直接改坏模型
     看到的代码。过滤只删实体、不改变任何已通过判据的实体。
     """
+    backend_snap = _ACTIVE_BACKEND
     entities = _extract_entities_raw(text)
     # 两个后端共用同一出口，但降噪判据不同（`_is_false_positive_entity` 内部按后端分叉）：
     # 内置中文 BERT 要挡 ASCII 标识符与中文形态噪声；AstrLink 恰恰要覆盖英文地址/凭据。
     return [e for e in entities
-            if not _is_false_positive_entity(e.get("type"), e.get("text"), _ACTIVE_BACKEND)]
+            if not _is_false_positive_entity(e.get("type"), e.get("text"), backend_snap)]
 
 
 def _extract_entities_raw(text: str) -> List[Dict]:
@@ -2569,6 +2741,7 @@ def _extract_entities_raw(text: str) -> List[Dict]:
     """
     if not text or not isinstance(text, str) or len(text.strip()) < 2:
         return []
+    _touch_ner_activity()
 
     # 本次调用用哪个后端：**开头快照**，后面全部读这个局部值。
     # 配置热重载可能在任何时刻调 `set_backend`；中途换值会让“按 A 后端估价、
@@ -2616,6 +2789,98 @@ def _extract_entities_raw(text: str) -> List[Dict]:
         # 也就意味着文本逐字节相同，重建结果与当初完全一致。
         return [{"type": t, "start": s, "end": e, "text": text[s:e]}
                 for (s, e, t) in cached[1]]
+    # 真正走模型推理的分支：
+    # - 启用共享 NER RPC（主代理 / 订阅代理子进程）时绝不在本进程加载 ONNX，
+    #   所有 L1 缓存未命中统一委托给 panel 进程里的唯一共享推理服务；
+    # - 否则在本进程借用模型并加载/推理（服务端、面板、单测走此路径）。
+    rpc_url, rpc_token = _rpc_config()
+    if rpc_url:
+        return _extract_via_rpc(text, backend, _fp, rpc_url, rpc_token)
+    with _borrow_ner_model():
+        return _extract_uncached(text, backend, _fp)
+
+
+def _extract_single_for_rpc(text: str) -> Tuple[List[Dict], bool]:
+    """共享 NER 服务端入口：本进程强制本地推理并返回 `(entities, complete)`。"""
+    entities = _extract_entities_raw(text)
+    skips = getattr(_local, "skips", None) or {}
+    complete = not any(k in _CACHE_POISON_SKIPS for k in skips if skips.get(k))
+    return entities, complete
+
+
+def _extract_via_rpc(text: str, backend: str, _fp: str, rpc_url: str, rpc_token: str) -> List[Dict]:
+    """代理子进程通过回环 Keep-Alive RPC 委托共享 NER 服务执行单段推理。"""
+    deadline = _current_deadline()
+    if _stopped(deadline, "budget_exhausted"):
+        return []
+    remaining_s = max(0.05, deadline - time.monotonic())
+    patient = bool(getattr(_local, "patient", False))
+    try:
+        import ner_rpc
+        resp = ner_rpc.rpc_extract(
+            rpc_url,
+            rpc_token,
+            text,
+            backend=backend,
+            budget_s=remaining_s,
+            patient=patient,
+            timeout_s=min(remaining_s + 0.5, 30.0),
+        )
+    except TimeoutError:
+        _note_skip("deadline", "共享语义推理请求超时")
+        return []
+    except Exception as exc:
+        try:
+            import ner_rpc
+            ner_rpc.close_client_connections()
+        except Exception:
+            pass
+        if (os.environ.get("MASKIT_NER_RPC_FALLBACK_LOCAL") or "").strip() == "1":
+            with _borrow_ner_model():
+                return _extract_uncached(text, backend, _fp)
+        _note_skip("rpc_unavailable", f"共享语义推理服务暂不可达：{type(exc).__name__}")
+        return []
+
+    server_skips = resp.get("skips") if isinstance(resp.get("skips"), dict) else {}
+    poisoned = False
+    for raw_k, raw_cnt in server_skips.items():
+        k = str(raw_k)
+        try:
+            cnt = max(0, min(64, int(raw_cnt)))
+        except (TypeError, ValueError):
+            cnt = 0
+        if cnt <= 0:
+            continue
+        if k in _CACHE_POISON_SKIPS:
+            poisoned = True
+        for _ in range(cnt):
+            _note_skip(k)
+
+    server_metrics = resp.get("metrics") if isinstance(resp.get("metrics"), dict) else {}
+    for mk, mv in server_metrics.items():
+        if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+            _metric_add(str(mk), mv)
+
+    entities: List[Dict] = []
+    text_len = len(text)
+    raw_spans = resp.get("spans") if isinstance(resp.get("spans"), list) else []
+    for item in raw_spans:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        try:
+            s, e = int(item[0]), int(item[1])
+            etype = str(item[2])
+        except (TypeError, ValueError):
+            continue
+        if 0 <= s < e <= text_len:
+            entities.append({"type": etype, "start": s, "end": e, "text": text[s:e]})
+
+    if bool(resp.get("complete")) and not poisoned and not _stopped(deadline):
+        _cache_put(_fp, entities, text_len)
+    return entities
+
+
+def _extract_uncached(text: str, backend: str, _fp: str) -> List[Dict]:
     deadline = _current_deadline()
     if _stopped(deadline, "budget_exhausted"):
         return []

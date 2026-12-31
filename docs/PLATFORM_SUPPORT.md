@@ -9,7 +9,7 @@
 | Docker 无头服务 | linux/arm64 | 支持 | 由 Release 工作流构建，多数 ARM64 NAS/服务器可用；请确认 Docker 主机支持对应架构。 |
 | 源码引擎 + Web 控制台 | Windows / Linux / macOS | 可启动 | Python 3.13 + Flask；基础反向代理/Web 控制台可运行，系统代理/证书等平台特性请按目标系统单独验证。 |
 | 原生 macOS 桌面安装包 | arm64 (Apple Silicon) | 支持 | 由 GitHub Actions Release 工作流自动编译生成 DMG 安装包；内置 Python 引擎 sidecar 与开机自启（LaunchAgent）。 |
-| 原生 Linux 桌面安装包 | x86_64 | 暂未发布 | 官方桌面端目前只发布 Windows 与 macOS 两种原生包；Linux 建议使用 Docker 官方多架构镜像部署（源码引擎 + Web 控制台在 Linux 上可运行）。 |
+| 原生 Linux 桌面安装包 | x86_64 / aarch64 | 支持 | 由 GitHub Actions Release 工作流在 `ubuntu-22.04`（amd64）与 `ubuntu-24.04-arm`（arm64）原生编译生成 `.deb` 与 `.AppImage` 安装包；无头服务器/NAS 仍建议使用 Docker 官方多架构镜像。 |
 
 ## Docker 验证
 

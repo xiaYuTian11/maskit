@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import os
 import asyncio
 import h11
 import httpx
@@ -39,8 +40,6 @@ from urllib.parse import urlparse
 # 出口代理的形状判据与逆转换只有 shield_defaults 一份（见其 docstring）：
 # 本模块第一版照 config.json 的形状（`{"enabled":…, "url":…}`）去读元组，
 # `tuple.get(...)` 在 sidecar 构造当场抛 AttributeError——takeover 一开就退直连。
-from shield_defaults import egress_proxy_url
-
 try:
     from .shield_defaults import egress_proxy_url
 except ImportError:  # 源码态 mitmdump 以顶层文件方式加载 engine 模块

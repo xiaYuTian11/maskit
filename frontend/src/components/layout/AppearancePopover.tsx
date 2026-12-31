@@ -1,36 +1,43 @@
 /**
- * 顶栏「外观与玻璃质感」非模态实时预览浮层。
- *
- * 为什么不用模态 Dialog：调壁纸和通透度时需要实时看到底层壁纸与主界面卡片的变化，
- * 模态遮罩会把整屏盖住，用户等于「盲调」。
- *
- * 与设置页 `BackgroundCard` 共享同一组 localStorage 键，并在每次写入后派发对应 key 的
- * `StorageEvent`，因此：
- * - AppLayout 监听这 4 个 key → 背景、模糊度、卡片透明度立即刷新；
- * - BackgroundCard 同样监听 storage → 设置页滑块与选中预设状态也同步更新，双向不打架。
+ * 顶栏「外观与偏好」非模态实时预览浮层。
+ * 整合【浅/深主题】+【中/EN 语言】+【纯净微光 / 6 套明暗配对液态玻璃预设】+【统一常量滑块】。
  */
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Check, Image, Palette, Settings2, Sparkles } from 'lucide-react'
+import { Check, Languages, Moon, Palette, Settings2, Sparkles, Sun } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { cn } from '@/lib/utils'
 import { useI18n } from '@/lib/i18n'
 import {
+  BLUR_MAX,
+  BLUR_MIN,
+  CARD_OPACITY_MAX,
+  CARD_OPACITY_MIN,
   DEFAULT_BLUR,
   DEFAULT_CARD_OPACITY,
   DEFAULT_OPACITY,
+  OPACITY_MAX,
+  OPACITY_MIN,
   PRESET_OPACITY,
   PRESET_WALLPAPERS,
   getStoredWallpaperConfig,
   writeWallpaperPatch,
 } from '@/lib/wallpaper'
 
-export function AppearancePopover() {
-  const { t } = useI18n()
+export interface AppearancePopoverProps {
+  dark?: boolean
+  onToggleTheme?: (nextDark: boolean) => void
+}
+
+export function AppearancePopover({ dark, onToggleTheme }: AppearancePopoverProps) {
+  const { t, lang, setLang } = useI18n()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [cfg, setCfg] = useState(() => getStoredWallpaperConfig())
+
+  const isDark = dark ?? (typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark')
 
   useEffect(() => {
     if (!open) return
@@ -76,8 +83,8 @@ export function AppearancePopover() {
     applyPatch({
       bgImage: dataUrl,
       bgOpacity: nextOpacity,
-      bgBlur: cfg.bgBlur || 12,
-      cardOpacity: cfg.cardOpacity < 45 || cfg.cardOpacity > 90 ? 72 : cfg.cardOpacity,
+      bgBlur: cfg.bgBlur || 14,
+      cardOpacity: cfg.cardOpacity < 50 || cfg.cardOpacity > 92 ? 76 : cfg.cardOpacity,
     })
   }
 
@@ -91,6 +98,8 @@ export function AppearancePopover() {
   }
 
   const hasBg = Boolean(cfg.bgImage && cfg.bgOpacity > 0)
+  // 当前主题对应的 3 套预设排在前面，视觉与当前模式天然匹配
+  const themePresets = PRESET_WALLPAPERS.filter((p) => p.theme === (isDark ? 'dark' : 'light'))
 
   return (
     <div ref={rootRef} className="relative">
@@ -113,34 +122,74 @@ export function AppearancePopover() {
         <div
           role="dialog"
           aria-label={t('appearance.title')}
-          className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+10px)] z-[70] w-[308px] rounded-2xl border border-border/70 p-4 shadow-popover"
+          className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+10px)] z-[70] w-[320px] rounded-2xl border border-border/70 p-4 shadow-popover"
         >
-          <div className="flex items-start gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary-ink">
-              <Sparkles className="h-4 w-4" />
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary-ink">
+              <Sparkles className="h-3.5 w-3.5" />
             </div>
             <div className="min-w-0">
               <div className="text-[13px] font-semibold leading-tight text-foreground">{t('appearance.title')}</div>
-              <p className="mt-1 text-2xs leading-relaxed text-muted-foreground">{t('appearance.desc')}</p>
             </div>
           </div>
 
-          {/* 纯净实底 + 4 套预设（2x3 网格） */}
+          {/* 主题与语言合一控制 */}
+          <div className="mt-3 grid grid-cols-2 gap-2.5 border-b border-border/50 pb-3">
+            {onToggleTheme && (
+              <div className="space-y-1">
+                <div className="text-micro font-medium text-muted-foreground">{t('appearance.theme')}</div>
+                <SegmentedControl
+                  size="sm"
+                  className="w-full"
+                  ariaLabel={t('appearance.theme')}
+                  value={isDark ? 'dark' : 'light'}
+                  onChange={(v) => onToggleTheme(v === 'dark')}
+                  options={[
+                    { value: 'light', label: <Sun className="h-3.5 w-3.5" />, title: t('layout.toggleTheme') },
+                    { value: 'dark', label: <Moon className="h-3.5 w-3.5" />, title: t('layout.toggleTheme') },
+                  ]}
+                />
+              </div>
+            )}
+            <div className={cn('space-y-1', !onToggleTheme && 'col-span-2')}>
+              <div className="flex items-center gap-1 text-micro font-medium text-muted-foreground">
+                <Languages className="h-3 w-3" />
+                <span>{t('appearance.language')}</span>
+              </div>
+              <SegmentedControl
+                size="sm"
+                className="w-full"
+                ariaLabel={t('appearance.language')}
+                value={lang}
+                onChange={(v) => setLang(v)}
+                options={[
+                  { value: 'zh', label: '中文' },
+                  { value: 'en', label: 'EN' },
+                ]}
+              />
+            </div>
+          </div>
+
+          {/* 纯净微光 + 当前主题 3 套配对预设（2×2 网格，英文不截断） */}
           <div className="mt-3 grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={applyPureSolid}
               className={cn(
                 'group relative flex flex-col overflow-hidden rounded-xl border text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                !hasBg ? 'border-primary ring-2 ring-primary/20' : 'border-border hover:border-primary/45',
+                !hasBg ? 'border-primary ring-2 ring-primary/20' : 'border-border/70 hover:border-primary/45',
               )}
             >
-              <span className="flex h-11 w-full items-center justify-center bg-gradient-to-br from-muted to-muted-foreground/20 text-muted-foreground">
-                <Image className="h-4 w-4" />
-              </span>
+              <span
+                className="block h-10 w-full"
+                style={{
+                  backgroundImage: isDark
+                    ? 'radial-gradient(circle at 25% 15%, rgba(56,130,246,0.22), transparent 65%), linear-gradient(180deg, #161b26 0%, #0f131b 100%)'
+                    : 'radial-gradient(circle at 25% 15%, rgba(59,130,246,0.14), transparent 65%), linear-gradient(180deg, #f8fafc 0%, #eef2f7 100%)',
+                }}
+              />
               <span className="w-full bg-card px-2 py-1.5">
                 <span className="block truncate text-2xs font-semibold text-foreground">{t('appearance.pureSolid')}</span>
-                <span className="block truncate text-[10px] text-muted-foreground">{t('appearance.pureSolidDesc')}</span>
               </span>
               {!hasBg && (
                 <span className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
@@ -149,7 +198,7 @@ export function AppearancePopover() {
               )}
             </button>
 
-            {PRESET_WALLPAPERS.map((preset) => {
+            {themePresets.map((preset) => {
               const active = hasBg && cfg.bgImage === preset.dataUrl
               return (
                 <button
@@ -158,11 +207,11 @@ export function AppearancePopover() {
                   onClick={() => applyPreset(preset.dataUrl)}
                   className={cn(
                     'group relative flex flex-col overflow-hidden rounded-xl border text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                    active ? 'border-primary ring-2 ring-primary/20' : 'border-border hover:border-primary/45',
+                    active ? 'border-primary ring-2 ring-primary/20' : 'border-border/70 hover:border-primary/45',
                   )}
                 >
                   <span
-                    className="block h-11 w-full bg-cover bg-center transition-transform duration-300 group-hover:scale-105"
+                    className="block h-10 w-full bg-cover bg-center transition-transform duration-300 group-hover:scale-105"
                     style={{ backgroundImage: `url("${preset.dataUrl}")` }}
                   />
                   <span className="w-full bg-card px-2 py-1.5">
@@ -178,8 +227,8 @@ export function AppearancePopover() {
             })}
           </div>
 
-          {/* 实时调节滑块 */}
-          <div className="mt-3.5 space-y-3 border-t border-border/60 pt-3">
+          {/* 实时调节滑块（与 BackgroundCard 共用常量） */}
+          <div className="mt-3 space-y-2.5 border-t border-border/50 pt-3">
             <label className="block">
               <span className="flex items-center justify-between text-xs font-medium text-foreground">
                 <span>{t('appearance.bgOpacity')}</span>
@@ -187,15 +236,15 @@ export function AppearancePopover() {
               </span>
               <input
                 type="range"
-                min={5}
-                max={100}
+                min={OPACITY_MIN}
+                max={OPACITY_MAX}
                 step={5}
                 value={cfg.bgOpacity || PRESET_OPACITY}
                 onChange={(e) => {
                   const v = Number(e.target.value)
                   applyPatch({
                     bgOpacity: v,
-                    ...(cfg.bgImage ? {} : { bgImage: PRESET_WALLPAPERS[0].dataUrl }),
+                    ...(cfg.bgImage ? {} : { bgImage: themePresets[0].dataUrl }),
                   })
                 }}
                 className="glass-range mt-1.5 w-full"
@@ -210,8 +259,8 @@ export function AppearancePopover() {
               </span>
               <input
                 type="range"
-                min={0}
-                max={40}
+                min={BLUR_MIN}
+                max={BLUR_MAX}
                 step={2}
                 value={cfg.bgBlur}
                 disabled={!hasBg}
@@ -228,22 +277,21 @@ export function AppearancePopover() {
               </span>
               <input
                 type="range"
-                min={30}
-                max={100}
+                min={CARD_OPACITY_MIN}
+                max={CARD_OPACITY_MAX}
                 step={2}
                 value={cfg.cardOpacity}
                 onChange={(e) => applyPatch({ cardOpacity: Number(e.target.value) })}
                 className="glass-range mt-1.5 w-full"
                 aria-label={t('appearance.cardOpacity')}
               />
-              <span className="mt-1 block text-[10px] text-muted-foreground">{t('appearance.cardOpacityHint')}</span>
             </label>
           </div>
 
           <Button
             size="xs"
             variant="ghost"
-            className="mt-3 w-full justify-center gap-1.5 text-xs text-primary-ink hover:text-primary-ink"
+            className="mt-2.5 w-full justify-center gap-1.5 text-xs text-primary-ink hover:text-primary-ink"
             onClick={() => {
               setOpen(false)
               navigate('/settings?tab=appearance')

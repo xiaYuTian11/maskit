@@ -2603,7 +2603,7 @@ class WriterAccountingTests(unittest.TestCase):
         orig_stats = dict(event_store._writer_stats)
         try:
             # 模拟 DB 系统性不可写：降级后仍全部失败
-            event_store._append_many_with_degrade = lambda items: (0, len(items))
+            event_store._append_many_with_degrade = lambda items, conn=None: (0, len(items))
             event_store._writer_stats["dead_letters"] = 0
             event_store._reset_writer()
             for i in range(30):
@@ -2712,7 +2712,13 @@ class StabilityFixTests(unittest.TestCase):
         panel._netstat_cache["ts"] = 0.0
         panel._netstat_cache["data"] = {}
 
+        def fake_win32(ports=None):
+            # Windows 主路径走原生 _win32_listening_port_pids，netstat 仅作回退；
+            # 本用例测缓存与 fresh=True 语义，底层快照统一用可控桩返回，避免依赖宿主真实端口表。
+            return ({18777: {4321}} if listening["on"] else {}), True
+
         with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel, "_win32_listening_port_pids", side_effect=fake_win32, create=True), \
              mock.patch.object(panel.socket, "socket") as sock_cls:
             # 兜底探测必须 mock：netstat 返回空时 Windows 也会做 connect 探测（issue #41），
             # 真实探测结果取决于宿主 18777 有没有人监听（开发机上可能真有）→ 断言变随机。

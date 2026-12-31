@@ -137,6 +137,7 @@ class WindowsPortScanTests(unittest.TestCase):
 
     def test_netstat_empty_still_reports_listening_port(self):
         with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel, "_win32_listening_port_pids", return_value=({}, False)), \
              mock.patch.object(panel, "_run_console", return_value=(0, "")), \
              mock.patch.object(panel.socket, "socket") as sock_cls:
             sock = sock_cls.return_value.__enter__.return_value
@@ -148,6 +149,7 @@ class WindowsPortScanTests(unittest.TestCase):
     def test_netstat_empty_and_port_closed_reports_nothing(self):
         # 端口真实空闲时必须返回空，否则占用预检会把空闲端口误判成被占用、启动被自己挡住。
         with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel, "_win32_listening_port_pids", return_value=({}, False)), \
              mock.patch.object(panel, "_run_console", return_value=(0, "")), \
              mock.patch.object(panel.socket, "socket") as sock_cls:
             sock = sock_cls.return_value.__enter__.return_value
@@ -160,6 +162,7 @@ class WindowsPortScanTests(unittest.TestCase):
         # 崩溃残留进程就永远清不掉。
         out = "  TCP    127.0.0.1:18701   0.0.0.0:0   LISTENING   4321\n"
         with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel, "_win32_listening_port_pids", return_value=({}, False)), \
              mock.patch.object(panel, "_run_console", return_value=(0, out)), \
              mock.patch.object(panel.socket, "socket") as sock_cls:
             sock = sock_cls.return_value.__enter__.return_value

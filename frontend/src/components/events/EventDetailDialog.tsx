@@ -70,6 +70,7 @@ const NER_SKIP_LABELS: Record<string, string> = {
   // 契约测试（test_regressions.NerSkipReasonSurfacesTests）会要求引擎报出的
   // 每个键在两个界面上都有落点，否则用户看到的又是静默降级。
   global_throttled: 'settings.sw.nerSkipGlobalThrottled',
+  rpc_unavailable: 'settings.sw.nerSkipRpcUnavailable',
   sem_timeout: 'settings.sw.nerSkipSemTimeout',
   // 批次 2（统一检测口径）：`reason_codes` 里可能出现的非 NER 原因码。
   // 与 `inspection.REASON_CODES` 同源；新增码必须同时在这里与 i18n 里落地，
@@ -114,6 +115,7 @@ const DEGRADED_REASON_CODES = new Set([
   'model_unavailable',
   'model_missing',
   'global_throttled',
+  'rpc_unavailable',
   'om_compose',
   'runtime',
   'known_scan',

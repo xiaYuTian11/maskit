@@ -2006,6 +2006,7 @@ class StabilityAndEdgeRegressionTests(unittest.TestCase):
             panel._netstat_cache["covered"] = set()
 
         with mock.patch.object(panel.sys, "platform", "win32"), \
+             mock.patch.object(panel, "_win32_listening_port_pids", return_value=({}, False)), \
              mock.patch.object(panel, "_run_console", return_value=(0, netstat_out)) as rc, \
              mock.patch.object(panel.socket, "socket") as sock_cls:
             sock_cls.return_value.__enter__.return_value.connect_ex.return_value = 111

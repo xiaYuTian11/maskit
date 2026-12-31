@@ -8,13 +8,21 @@
 
 ### 更新摘要 / Summary
 
-- 界面与反馈焕新：弹窗外框固定、标题与按钮常驻，提示条增加分级图标与重复合并，顶栏可一键预览液态玻璃质感，调低安全开关前增加风险确认。
-- Refined dialogs, alerts and toasts: headers and action buttons stay visible, status banners and notifications are clearer, and a new quick-look Appearance panel previews glass effects live.
-- 订阅代理在运行中遇到上游短暂探活抖动时保持监听，不误切直连；模型下载增加防篡改校验，精简未用组件后安装与运行开销进一步降低。
-- Safer and steadier: active subscription listeners ride through brief upstream hiccups without switching to direct traffic, model downloads are hash-pinned, and unused modules are trimmed.
+- 界面焕新为液态玻璃 2.0 质感，精简顶栏与控制台布局，新增 3 套浅色专属预设并自动随明暗主题配对，设置页改为左侧分类导航。
+- Refreshed the UI with Liquid Glass 2.0, a cleaner top bar and dashboard, 3 light presets, and a left-rail Settings layout.
+- 主代理与订阅通道改为共享同一份语义识别服务，平时零模型常驻、多路对话也只占一份内存；大幅削减空闲时的后台耗电与磁盘写入。
+- Shared semantic recognition now keeps just one model in memory and cuts idle CPU and disk usage.
+- 修复多处凭据预检、扩展会话校验与命令行包装脚本问题，精简桌面引擎包体，稳定性与安全性进一步提升。
+- Fixed credential precheck, extension session and CLI wrapper issues, and trimmed unused engine modules.
 
 ### 新增 / Added
 
+- 跨进程共享语义识别服务：由面板进程按需托管唯一的回环共享推理端点，主代理与订阅通道共用同一份模型会话、全局并发治理与二级缓存，代理子进程不再加载重型推理库。
+- Added a loopback-only shared semantic recognition service hosted lazily by the panel process so main and subscription proxies share one model session, global concurrency governor and L2 cache without loading ML libraries in proxy children.
+- 桌面端与 OCR 闲置内存自动释放：界面隐藏到托盘超时后自动释放界面内存，再次打开自动恢复上次页面与未提交输入，OCR 模型空闲超时自动卸载且下次识别自动加载（均可在高级设置关闭或调整）。
+- Added automatic idle memory release for desktop UI and OCR: a hidden tray window unloads after a timeout and reopens to the last page and unsaved drafts, and the OCR model unloads when idle and reloads on the next image (both configurable in Advanced Settings).
+- 语义识别（NER）默认改为首次按需加载、闲置 5 分钟自动卸载：主代理与订阅代理平时不再各常驻约 200 MB 模型内存，首次新文本请求多花约 0.3 秒加载，持续对话期间保持热模型不重载；同时在途推理并发与文本缓存上限收敛，降低 CPU 尖峰与长期内存增长（选「常驻不释放」可恢复启动预热与常驻）。
+- NER now loads on demand on first use and unloads after 5 idle minutes (default), so proxies no longer each hold ~200 MB of idle model memory; first new text adds ~0.3 s to load and stays hot while you chat, with bounded inference concurrency and text caches to curb CPU spikes (choose "Keep loaded" to restore startup warmup and residency).
 - 侧栏新增四组语义分组；顶栏新增「外观与玻璃质感」实时预览浮层与「保护中 / 直通未脱敏」状态胶囊。
 - Grouped the sidebar into four semantic sections and added an Appearance quick-preview popover plus a clear Protected vs. Unmasked passthrough status pill in the top bar.
 - 高级设置新增中英文关键词搜索与快捷定位，点击结果平滑滚动并高亮对应设置卡片。
@@ -26,6 +34,12 @@
 
 ### 修复 / Fixed
 
+- 修复 AWS STS 临时凭据（`ASIA`）与混合大小写秘钥在预检中被跳过、PKCS#8 加密私钥漏检、OpenAI Responses 新增三类工具流式增量漏还原与 WebSocket 终态残段丢失问题。
+- Fixed `ACCESS_KEY` precheck skipping `ASIA` STS keys and mixed-case AWS secrets, encrypted PKCS#8 private key matching, three missing OpenAI Responses tool delta slots, and WebSocket terminal pending flushes.
+- 修复浏览器扩展 `mask-image` / `mask-file` 未校验会话标识、SW 重启离线误放行原图、`TypedArray` 切片偏移丢失、还原超时误卸载拦截及 `XHR` 恢复遗漏问题；服务端强制重签未注册的 `ext:` 会话。
+- Fixed extension image/file session validation, offline fail-open after SW restarts, `TypedArray` view offset loss, premature teardown on restore timeouts, and XHR restoration; server now re-signs unregistered `ext:` session IDs.
+- 修复 Windows 命令行包装脚本中文路径乱码、`.ps1`/`.sh` 会话私有 CA 拼接缺失、`upstream_sidecar` 漏 `import os` 致超时配置失效，以及 Win32 全量端口快照避免缓存子集污染。
+- Fixed UTF-8 handling in Windows `.cmd` wrappers, session private CA merging in `.ps1`/`.sh` wrappers, missing `import os` in `upstream_sidecar`, and full-snapshot Win32 port scanning to avoid subset cache poisoning.
 - 代理仍在转发但「过滤脱敏」已关闭时，顶栏与仪表盘原先仍显示绿色运行态及脱敏说明，现改为琥珀色「直通中 · 未脱敏」提示，且点击可直达设置开启脱敏。
 - Fixed misleading green running state and masking descriptions when traffic is forwarded with masking off; both now show a clear unmasked warning with a shortcut to re-enable masking.
 - 订阅监听在线期间遇到上游出口探活抖动不再误杀监听或降级为直连，并在界面区分「上游出口暂时不稳」与「本地通道断开」。
@@ -41,6 +55,12 @@
 
 ### 优化 / Improved
 
+- 优化短汉名自然语境识别并加固跨词碎片护栏：「请把张三和李四的资料交给王五」「把材料发给陈静」「会计刘敏」等自然表述中的人名首次出现也能脱敏，同时避免「商量一下」等普通动词短语被误遮。
+- Improved short Chinese name recognition in natural sentences and hardened cross-word fragment guards: first-time names in requests like "请把张三和李四的资料交给王五", "把材料发给陈静" or "会计刘敏" are now masked while ordinary verb phrases such as "商量一下" stay unmasked.
+- 消灭五大空闲 CPU 与磁盘写入风暴：桌面看门狗复用长连接并将稳态间隔调至 5 秒，Windows 端口与进程归因改用原生系统接口，SQLite 写线程真正攒批并复用常驻连接，代理心跳改为状态变更或 10 秒节流写盘。
+- Eliminated five idle CPU and I/O storms: reused a singleton watchdog HTTP client at a 5 s steady interval, replaced Windows `netstat`/PowerShell polling with native Win32 APIs, batched SQLite writes on a persistent connection, and throttled proxy heartbeats.
+- 升级至液态玻璃 2.0 视觉体系：新增 3 套浅色预设并自动随主题配对，顶栏合并为 4 组 48px 布局，侧栏精简为 3 组加底部固定设置，控制台整合单卡 Hero 与等比趋势图，设置页采用左侧分类导航并移除重复审计卡，日志工具栏收口为单行 5 元素，清除全部原始 Markdown 泄露并替换原生 `window.confirm`。
+- Upgraded to Liquid Glass 2.0 with 3 auto-pairing light presets, a 4-group 48 px header, a 3-group sidebar with pinned Settings, a unified Hero dashboard with proportional sparkline, a left-rail Settings layout without duplicate audit cards, a single-row 5-control Logs toolbar, stripped raw Markdown leaks, and replaced native `window.confirm` dialogs.
 - 面板控制进程不再常驻语义模型与图像识别引擎，组件状态探测与安装自检改在短生命周期隔离子进程中执行，模型预热移至代理进程后台，显著降低闲置内存占用。
 - Stopped keeping semantic and OCR models resident in the control-panel process: component probes and self-tests now run in short-lived isolated subprocesses and model warm-up moved to the proxy process.
 - 桌面引擎包剔除未使用的终端控制台与网页管理模块并关闭 UPX；桌面发布构建启用精简符号剥离与链接优化，进一步减小包体与启动开销。

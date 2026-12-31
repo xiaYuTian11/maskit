@@ -43,6 +43,7 @@ REASON_CODES = {
     "model_unavailable": ("degraded", "语义模型不可用"),
     "model_missing": ("degraded", "语义模型文件缺失"),
     "global_throttled": ("degraded", "语义推理被限流"),
+    "rpc_unavailable": ("degraded", "共享语义推理服务暂不可达"),
     "om_compose": ("degraded", "坐标合成降级，跳过语义识别"),
     "runtime": ("degraded", "语义识别运行时降级"),
     # B-1（2026-10-25）：已知值正向打码降级。与 NER 降级同一性质——

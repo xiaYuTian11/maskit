@@ -135,7 +135,7 @@ let cacheFromPing = false;
 // 默认 true：在第一次 ping 成功之前我们无法确认契约一致，按「不确定就不承诺」处理。
 // 注意它**不进 cache**：cache 会在 ping 失败时被写成 alive:false，而协议不匹配是
 // 「引擎可达但契约不对」，两件事必须分开表达。
-let protoMismatch = true;
+let protoMismatch = false;
 let downUntil = 0;
 // 403 配置性拒绝的退避状态（见 AUTH_HOLD_MS 注释）。与 downUntil 分开记：两者展示
 // 语义不同（一个黄标「引擎未运行」、一个红标「token 失效/扩展已关闭」），但**都**
@@ -441,10 +441,11 @@ function isBlocking(data) {
 // 的选择静默丢掉。所以拿到过就落一份到 session storage，冷启动时回读。
 // （用 session 而不是 local：它活过一个 SW 回收周期就够，不需要跨浏览器重启。）
 const BLOCK_ON_DOWN_KEY = 'maskit:blockWhenDown';
+const VISION_READY_KEY = 'maskit:visionReady';
 let blockRestorePromise = null;
 
 /**
- * SW 冷启动后把**曾经从引擎拿到过**的阻断开关读回来。
+ * SW 冷启动后把**曾经从引擎拿到过**的阻断开关与视觉就绪状态读回来。
  *
  * 只回读「拿到过」的值：首次安装 / 从未 ping 通时仍然回落 false —— 不能因为拿不到
  * 开关就擅自把网页打断（否则会在引擎没装时就断送用户的网页 AI）。
@@ -453,11 +454,19 @@ let blockRestorePromise = null;
 function restoreBlockWhenDownOnce() {
   if (!blockRestorePromise) {
     blockRestorePromise = chrome.storage.session
-      .get(BLOCK_ON_DOWN_KEY)
+      .get([BLOCK_ON_DOWN_KEY, VISION_READY_KEY])
       .then((s) => {
-        const v = s && s[BLOCK_ON_DOWN_KEY];
-        if (!cacheFromPing && typeof v === 'boolean') {
-          cache = { ...cache, blockWhenDown: v };
+        if (!cacheFromPing && s) {
+          const patch = {};
+          if (typeof s[BLOCK_ON_DOWN_KEY] === 'boolean') {
+            patch.blockWhenDown = s[BLOCK_ON_DOWN_KEY];
+          }
+          if (typeof s[VISION_READY_KEY] === 'boolean') {
+            patch.visionReady = s[VISION_READY_KEY];
+          }
+          if (Object.keys(patch).length) {
+            cache = { ...cache, ...patch };
+          }
         }
       })
       .catch(() => {});   // 读不到就按「不知道」处理，不影响主流程
@@ -501,6 +510,7 @@ async function isBlockOnDownFast() {
  * 而“到底扫不扫”的判据始终在引擎侧（它关着时本来也不会脱敏）。
  */
 async function isVisionOn() {
+  await restoreBlockWhenDownOnce();
   if (Date.now() - cache.at > PING_TTL_MS) {
     await refreshPing().catch(() => {});
   }
@@ -538,7 +548,10 @@ async function refreshPing() {
     // 落盘用户的选择：给 SW 冷启动留一条回读路径（见 restoreBlockWhenDownOnce）。
     // 写失败不影响本次 ping 结果（只损失一次冷启动后的回读）。
     try {
-      await chrome.storage.session.set({ [BLOCK_ON_DOWN_KEY]: cache.blockWhenDown });
+      await chrome.storage.session.set({
+        [BLOCK_ON_DOWN_KEY]: cache.blockWhenDown,
+        [VISION_READY_KEY]: cache.visionReady,
+      });
     } catch (e) { /* ignore */ }
     // ── 协议握手 ────────────────────────────────────────────────────
     // 比的是**协议版本**而不是产品版本（理由见 shared.js 的 EXT_PROTOCOL_VERSION 注释）。
@@ -786,9 +799,9 @@ async function handleMask(payload, tabId, host) {
 async function handleMaskFile(payload, tabId, host) {
   let filename = payload && typeof payload.filename === 'string' ? payload.filename.trim() : '';
   const base64 = payload && typeof payload.base64 === 'string' ? payload.base64 : '';
-  // sid 优先用页面传来的（MAIN world 持有本次会话值），没有则复用本 tab+host 最近签发的。
-  const sid = (payload && typeof payload.sid === 'string' && payload.sid)
-    || (await findRecentSid(tabId, host));
+  // P0-2：禁止盲信不可信 MAIN world 传入的 payload.sid，必须先经 validateSid 校验归属。
+  const rawSid = payload && typeof payload.sid === 'string' ? payload.sid : '';
+  const sid = (rawSid && (await validateSid(rawSid, tabId))) || (await findRecentSid(tabId, host));
   if (!base64) return { ok: false, passthrough: true };
   if (!filename) filename = 'attachment.xlsx';
 
@@ -815,8 +828,9 @@ async function handleMaskFile(payload, tabId, host) {
 
 async function handleMaskImage(payload, tabId, host) {
   const base64 = payload && typeof payload.base64 === 'string' ? payload.base64 : '';
-  const sid = (payload && typeof payload.sid === 'string' && payload.sid)
-    || (await findRecentSid(tabId, host));
+  // P0-2：禁止盲信不可信 MAIN world 传入的 payload.sid，必须先经 validateSid 校验归属。
+  const rawSid = payload && typeof payload.sid === 'string' ? payload.sid : '';
+  const sid = (rawSid && (await validateSid(rawSid, tabId))) || (await findRecentSid(tabId, host));
   if (!base64) return { ok: false, passthrough: true };
 
   const cfg = await getConfig();
@@ -826,7 +840,20 @@ async function handleMaskImage(payload, tabId, host) {
   if (!siteCovers(host, cfg.enabledSites)) {
     return { ok: false, passthrough: true, error: 'site_disabled' };
   }
-  if (!(await isVisionOn())) {
+  const visionOn = await isVisionOn();
+  // P0-3：SW 休眠重启后若引擎离线，绝不能把「探活失败」当成 vision_off（刻意放行），
+  // 必须按用户配置的「引擎不可用时阻断」策略执行阻断或上报异常。
+  if (cache.alive === false) {
+    const blocking = await isBlockOnDown();
+    await pushRecent({
+      host, path: 'mask-image', action: blocking ? 'block' : 'skip',
+      count: 0, status: blocking ? 'blocked:engine_unreachable' : 'passthrough:engine_unreachable',
+    });
+    return blocking
+      ? { ok: false, blocking: true, error: 'engine_unreachable' }
+      : { ok: false, passthrough: true, error: 'engine_unreachable' };
+  }
+  if (!visionOn) {
     // 能力关着：连图都不必传（省一次本地往返 + 一份 base64）。
     // 页面仍会按原逻辑原样上传，并由 attachment note 诚实提示“未脱敏”。
     await pushRecent({ host, path: 'mask-image', action: 'skip', count: 0, status: 'passthrough:vision_off' });

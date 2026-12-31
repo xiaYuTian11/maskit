@@ -13,6 +13,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVisibility } from '@/lib/useVisibility'
 import { pickUserNotes } from '@/lib/releaseNotes'
+import { useDraftState } from '@/lib/draft'
 import {
   Plus,
   Pencil,
@@ -22,7 +23,6 @@ import {
   FolderOpen,
   Loader2,
   Copy,
-  Play,
   X,
   FileText,
   Radar,
@@ -42,7 +42,6 @@ import {
   Upload,
 } from 'lucide-react'
 import { getConfig, saveConfig, saveBuiltinRules, patchConfig, testUpstream, openDataDir, restoreNetwork, getHealth, getConfigBackups, restoreConfigBackup, getPriceSyncStatus, syncPricesNow, getPriceList, getMappingStats, clearMappings, type ConfigBackup, type ConfigPatch, type SaveConfigResponse } from '@/api/settings'
-import { runAudit, cancelAudit, getAuditJob, getAuditReport } from '@/api/audit'
 import { getStatus } from '@/api/proxy'
 import { useMutation } from '@tanstack/react-query'
 import type { ShieldConfig, UpstreamConfig, TransportCapabilities } from '@/types/api'
@@ -590,7 +589,7 @@ const ADV_SEARCH_SECTIONS: Array<{ id: string; titleKey: string; subKeys: string
   { id: 'adv-lan-access', titleKey: 'settings.advanced.lanAccess', subKeys: ['settings.advanced.lanAccessToggle'] },
   { id: 'adv-stream-exclude', titleKey: 'settings.advanced.streamExclude', subKeys: [] },
   { id: 'adv-visual', titleKey: 'settings.visual.title', subKeys: ['settings.visual.multimodal'] },
-  { id: 'adv-system', titleKey: 'settings.advanced.system', subKeys: ['settings.language', 'settings.advanced.autostart'] },
+  { id: 'adv-system', titleKey: 'settings.advanced.system', subKeys: ['settings.language', 'settings.advanced.autostart', 'settings.advanced.uiIdleRelease', 'settings.advanced.ocrIdleRelease', 'settings.advanced.nerIdleRelease'] },
 ]
 
 function advItemTitleKey(key: string): string {
@@ -796,9 +795,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   const [testResult, setTestResult] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const [pendingRisk, setPendingRisk] = useState<PendingRiskToggle | null>(null)
-  const [advQuery, setAdvQuery] = useState('')
-  // 查看审计报告 / 健康检查是网络请求，需局部 pending 反馈
-  const [reportFetching, setReportFetching] = useState(false)
+  const [advQuery, setAdvQuery] = useDraftState('settings.advQuery', '')
   const [healthChecking, setHealthChecking] = useState(false)
   const [netRestoring, setNetRestoring] = useState(false)
   const [clientSearch, setClientSearch] = useState('')
@@ -819,7 +816,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   const [newPrefix, setNewPrefix] = useState('')
   const [newDomain, setNewDomain] = useState('')
   const [newPath, setNewPath] = useState('')
-  const [newExcludeHost, setNewExcludeHost] = useState('')
+  const [newExcludeHost, setNewExcludeHost] = useDraftState('settings.newExcludeHost', '')
   const [demoText, setDemoText] = useState('')
   const [demoResult, setDemoResult] = useState<{ ok: boolean; masked?: string; count?: number; items?: { label: string; original_len: number; token: string }[]; error?: string } | null>(null)
   // 真实脱敏测试（走代理）：客户端 / key / 模型 / 文本
@@ -905,11 +902,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     return () => { alive = false }
   }, [])
 
-  // 主动审计（探针）：参数 + 进度
-  const [auditUpstream, setAuditUpstream] = useState('')
-  const [auditModel, setAuditModel] = useState('')
-  const [auditProfile, setAuditProfile] = useState('general')
-  const [confirmAudit, setConfirmAudit] = useState(false)
   // 「清空内存映射」（§D3.3）：独立动作 + 独立确认弹窗。
   // 不复用清日志的确认：两者后果完全不同（那个删历史，这个让**当前对话**
   // 的历史占位符立即还原不了），合成一个弹窗只会让用户点错。
@@ -932,52 +924,8 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     },
     onError: (e) => toast(tf('settings.toast.mappingsClearFail', { e: String(e) }), 'error'),
   })
-  const { data: auditJob } = useQuery({
-    queryKey: ['auditJob'],
-    queryFn: getAuditJob,
-    refetchInterval: hidden ? false : 1200,
-  })
   // 版本号取引擎运行时值，不写死在前端，避免与实际产物脱节。
   const { data: status } = useQuery({ queryKey: ['proxyStatus'], queryFn: getStatus, refetchInterval: hidden ? false : 10000 })
-  const [auditReport, setAuditReport] = useState<string | null>(null)
-  const auditRunning = auditJob?.running ?? false
-  const auditDone = auditJob?.done ?? 0
-  const auditTotal = auditJob?.total ?? 0
-  const auditProgress = auditTotal > 0 ? Math.min(100, Math.round((auditDone / auditTotal) * 100)) : 0
-
-  const runAuditMutation = useMutation({
-    mutationFn: (opts: { upstream_name: string; model: string; profile: string }) =>
-      // W1-4：同审计中心，允许后端临时启用探针并在结束后自动恢复原值
-      runAudit({ ...opts, allow_temp_probes: true }),
-    onSuccess: (r) => {
-      if (!r.ok) {
-        toast(r.error || t('settings.toast.auditStartFail'), 'error')
-        return
-      }
-      toast(t('settings.toast.auditStarted'))
-    },
-    onError: (e: Error) => toast(`${t('settings.toast.auditStartFail')}：${e.message}`, 'error'),
-  })
-
-  const cancelAuditMutation = useMutation({
-    mutationFn: cancelAudit,
-    onSuccess: () => toast(t('settings.toast.cancelRequested')),
-    onError: (e: Error) => toast(`${t('settings.toast.cancelFail')}：${e.message}`, 'error'),
-  })
-
-  const showAuditReport = async () => {
-    if (reportFetching) return
-    setReportFetching(true)
-    try {
-      const r = await getAuditReport()
-      if (r.ok && r.report) setAuditReport(r.report)
-      else toast(r.error || t('settings.toast.noReport'), 'error')
-    } catch (e) {
-      toast(`${t('settings.toast.reportFail')}：${String(e)}`, 'error')
-    } finally {
-      setReportFetching(false)
-    }
-  }
 
   // 价格同步状态 + 手动触发
   const { data: priceSyncState, refetch: refetchPriceSync } = useQuery({
@@ -1273,11 +1221,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     setNewPrefix('')
   }
 
-  const toggleAuditSignal = (sig: string, on: boolean) => {
-    // 只改这一个信号开关；提交整个 audit 对象会连带覆盖并发的其他审计设置
-    save(() => patchConfig({ key: 'audit', op: 'set', path: ['signals', sig], value: on }), t('settings.toast.signalUpdated'))
-  }
-
   const doOpenDataDir = async () => {
     try {
       await openDataDir()
@@ -1317,8 +1260,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
     })
   }
 
-  const auditCfg = (cfg?.audit as Record<string, unknown>) ?? {}
-  const auditSignals = (auditCfg.signals as Record<string, boolean>) ?? {}
   const builtinRules = (cfg?.builtin_rules as Record<string, boolean>) ?? {}
   // per-kind 三态（B-4）：缺省 mask。`warn` = **只提醒、明文出网**，UI 必须标清。
   const ruleActions = (cfg?.rule_actions as Record<string, string>) ?? {}
@@ -1382,35 +1323,38 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
   }
 
   return (
-    <div className="space-y-5">
-      {/* 原来这里是一个「保存全部」按钮，onClick 是 save({})——提交一个空补丁。
-      它不只是坏，而是多余：本页每个开关都在 onChange 里即时保存，
-      文本框按 Enter 提交，压根没有「待保存」的本地状态。
-      留着它反而制造「我的改动还没存」的错觉，点一下又什么都没发生。
-      改为如实说明当前行为，避免让用户误以为存在待提交状态。 */}
-      <PageHeader
-        title={embeddedTab === 'words'
-          ? t('settings.pageTitle.words')
-          : embeddedTab === 'clients'
-            ? t('settings.pageTitle.clients')
-            : embeddedTab === 'extension'
-              ? t('settings.pageTitle.extension')
-              : t('settings.pageTitle.advanced')}
-        subtitle={embeddedTab === 'words'
-          ? t('settings.pageSubtitle.words')
-          : embeddedTab === 'clients'
-            ? t('settings.pageSubtitle.clients')
-            : embeddedTab === 'extension'
-              ? t('settings.pageSubtitle.extension')
-              : t('settings.pageSubtitle.advanced')}
-        actions={
-          <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+    <div className="space-y-4">
+      {/* 独立页（clients/words/extension）保留副标题与保存态；settings 主视图由顶栏提供唯一主标题 */}
+      {embeddedTab ? (
+        <PageHeader
+          title={embeddedTab === 'words'
+            ? t('settings.pageTitle.words')
+            : embeddedTab === 'clients'
+              ? t('settings.pageTitle.clients')
+              : t('settings.pageTitle.extension')}
+          subtitle={embeddedTab === 'words'
+            ? t('settings.pageSubtitle.words')
+            : embeddedTab === 'clients'
+              ? t('settings.pageSubtitle.clients')
+              : t('settings.pageSubtitle.extension')}
+          actions={
+            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              {saving
+                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{t('settings.saving')}</>
+                : <><Check className="h-3.5 w-3.5 text-success-ink" />{t('settings.autoSaved')}</>}
+            </span>
+          }
+        />
+      ) : (
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <p className="text-xs text-muted-foreground">{t('settings.pageSubtitle.advanced')}</p>
+          <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
             {saving
               ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{t('settings.saving')}</>
               : <><Check className="h-3.5 w-3.5 text-success-ink" />{t('settings.autoSaved')}</>}
           </span>
-        }
-      />
+        </div>
+      )}
 
       {!!cfg?._meta?.warnings?.length && (
         <div role="alert" className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive-ink">
@@ -1418,7 +1362,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
         </div>
       )}
 
-      {/* embeddedTab（独立页模式）：隐藏 tab 栏，只渲染对应内容；URL 保持 /words /clients */}
+      {/* macOS 系统设置风格：非 embedded 模式使用左侧固定分类栏 + 右侧居中阅读栏 */}
       <Tabs
         value={activeTab}
         onValueChange={(v) => {
@@ -1427,34 +1371,65 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
             setSearchParams(v === 'advanced' ? {} : { tab: v }, { replace: true })
           }
         }}
-        className="w-full"
+        className={embeddedTab ? 'w-full' : 'flex w-full flex-col gap-5 lg:flex-row lg:items-start'}
       >
         {!embeddedTab && (
-          <TabsList>
-            <TabsTrigger value="advanced" className="gap-1.5">
-              <span>{t('settings.tab.advanced')}</span>
-              {hasUnseenSettingsTabFeature('advanced', seenFeatures) && (
-                <span className="rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
-                  {t('whatsNew.badge')}
-                </span>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="security">{t('settings.tab.security')}</TabsTrigger>
-            <TabsTrigger value="tools">{t('settings.tab.tools')}</TabsTrigger>
-            <TabsTrigger value="appearance" className="gap-1.5">
-              <span>{t('settings.tab.appearance')}</span>
-              {hasUnseenSettingsTabFeature('appearance', seenFeatures) && (
-                <span className="rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
-                  {t('whatsNew.badge')}
-                </span>
-              )}
-            </TabsTrigger>
-            {/* 「关于」此前只有 TabsContent 没有 TabsTrigger：内容存在但点不进去，
-                只能靠 ?tab=about 这个没人知道的 URL 参数进入，等于授权激活、
-                版本与更新日志必须有明确的「关于」入口，避免内容渲染后却没有可达标签。 */}
-            <TabsTrigger value="about">{t('settings.tab.about')}</TabsTrigger>
-          </TabsList>
+          <div className="w-full shrink-0 lg:sticky lg:top-0 lg:w-[196px]">
+            <div className="rounded-xl border border-border/70 bg-card/85 p-2 shadow-card">
+              <div className="relative mb-2">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={advQuery}
+                  onChange={(e) => {
+                    setAdvQuery(e.target.value)
+                    if (activeTab !== 'advanced' && e.target.value.trim()) {
+                      setActiveTab('advanced')
+                      setSearchParams({}, { replace: true })
+                    }
+                  }}
+                  placeholder={t('settings.advanced.searchPlaceholder')}
+                  className="h-8 w-full pl-8 pr-2 text-xs"
+                />
+              </div>
+              <TabsList className="flex h-auto w-full flex-row gap-0.5 overflow-x-auto bg-transparent p-0 lg:flex-col lg:items-stretch">
+                <TabsTrigger value="advanced" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
+                  <span className="truncate">{t('settings.tab.advanced')}</span>
+                  {hasUnseenSettingsTabFeature('advanced', seenFeatures) && (
+                    <span className="ml-auto rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
+                      {t('whatsNew.badge')}
+                    </span>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="security" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.security')}</TabsTrigger>
+                <TabsTrigger value="tools" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.tools')}</TabsTrigger>
+                <TabsTrigger value="appearance" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
+                  <span className="truncate">{t('settings.tab.appearance')}</span>
+                  {hasUnseenSettingsTabFeature('appearance', seenFeatures) && (
+                    <span className="ml-auto rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
+                      {t('whatsNew.badge')}
+                    </span>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="about" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.about')}</TabsTrigger>
+              </TabsList>
+              <div className="mt-2 hidden space-y-0.5 border-t border-border/50 pt-2 lg:block">
+                <Link to="/clients" className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground">
+                  <span className="truncate">{t('nav.clients')}</span>
+                  <ChevronRight className="h-3 w-3 opacity-60" />
+                </Link>
+                <Link to="/extension" className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground">
+                  <span className="truncate">{t('nav.extension')}</span>
+                  <ChevronRight className="h-3 w-3 opacity-60" />
+                </Link>
+                <Link to="/words" className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground">
+                  <span className="truncate">{t('nav.words')}</span>
+                  <ChevronRight className="h-3 w-3 opacity-60" />
+                </Link>
+              </div>
+            </div>
+          </div>
         )}
+        <div className={embeddedTab ? 'w-full' : 'min-w-0 flex-1 max-w-3xl'}>
 
         {/* ===== 浏览器扩展（仅 embedded 独立页渲染；#/settings 不含此项） ===== */}
         {embeddedTab === 'extension' && (
@@ -1995,7 +1970,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   })}
                 </DialogDescription>
               </DialogHeader>
-              <DialogFooter className="gap-2 sm:gap-0">
+              <DialogFooter className="gap-2">
                 <Button variant="outline" size="sm" onClick={() => setConfirmDeleteCat(null)}>
                   {t('common.cancel')}
                 </Button>
@@ -2542,6 +2517,81 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     toggle('autostart', v)
                   }
                 }} />
+                {/* 内存与闲置释放：不影响后台网关，重新唤起时自动恢复 */}
+                <div className="mt-2 border-t border-border pt-2">
+                  <div className="px-1.5 pt-1 text-xs font-medium text-muted-foreground">
+                    {t('settings.advanced.idleMemoryTitle')}
+                  </div>
+                  {isTauri() && (
+                    <>
+                      <SettingToggle
+                        label={t('settings.advanced.uiIdleRelease')}
+                        desc={t('settings.advanced.uiIdleReleaseDesc')}
+                        checked={cfg?.ui_idle_release !== false}
+                        onChange={(v) => toggle('ui_idle_release', v)}
+                      />
+                      {cfg?.ui_idle_release !== false && (
+                        <div className="flex items-center justify-between gap-2 border-b border-border px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
+                          <span className="text-[13px]">{t('settings.advanced.uiIdleMinutes')}</span>
+                          <Select
+                            value={String(cfg?.ui_idle_release_minutes ?? 10)}
+                            onValueChange={(v) => save({ ui_idle_release_minutes: Number(v) })}
+                          >
+                            <SelectTrigger className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              {[5, 10, 15, 30, 60].map((m) => (
+                                <SelectItem key={m} value={String(m)}>
+                                  {tf('settings.advanced.idleMinutesUnit', { n: String(m) })}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="flex items-center justify-between gap-2 px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
+                    <div className="min-w-0 pr-2">
+                      <div className="text-[13px]">{t('settings.advanced.ocrIdleRelease')}</div>
+                      <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">
+                        {t('settings.advanced.ocrIdleReleaseDesc')}
+                      </div>
+                    </div>
+                    <Select
+                      value={String(cfg?.ocr_idle_release_s ?? 600)}
+                      onValueChange={(v) => save({ ocr_idle_release_s: Number(v) })}
+                    >
+                      <SelectTrigger className="h-7 w-28 shrink-0 text-xs"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="300">{tf('settings.advanced.idleMinutesUnit', { n: '5' })}</SelectItem>
+                        <SelectItem value="600">{tf('settings.advanced.idleMinutesUnit', { n: '10' })}</SelectItem>
+                        <SelectItem value="1800">{tf('settings.advanced.idleMinutesUnit', { n: '30' })}</SelectItem>
+                        <SelectItem value="0">{t('settings.advanced.idleNever')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
+                    <div className="min-w-0 pr-2">
+                      <div className="text-[13px]">{t('settings.advanced.nerIdleRelease')}</div>
+                      <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">
+                        {t('settings.advanced.nerIdleReleaseDesc')}
+                      </div>
+                    </div>
+                    <Select
+                      value={String(cfg?.ner_idle_release_s ?? 300)}
+                      onValueChange={(v) => save({ ner_idle_release_s: Number(v) })}
+                    >
+                      <SelectTrigger className="h-7 w-28 shrink-0 text-xs"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="180">{tf('settings.advanced.idleMinutesUnit', { n: '3' })}</SelectItem>
+                        <SelectItem value="300">{tf('settings.advanced.idleMinutesUnit', { n: '5' })}</SelectItem>
+                        <SelectItem value="600">{tf('settings.advanced.idleMinutesUnit', { n: '10' })}</SelectItem>
+                        <SelectItem value="1800">{tf('settings.advanced.idleMinutesUnit', { n: '30' })}</SelectItem>
+                        <SelectItem value="0">{t('settings.advanced.idleNever')}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
                 <p className="text-2xs text-muted-foreground">
                   {t('settings.advanced.moreSwitchesHint')}
                 </p>
@@ -2590,77 +2640,20 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           </Card>
 
           <Card className="border bg-card shadow-card">
-            <CardHeader className="flex-row items-center gap-2 space-y-0">
-              <Radar className="h-4 w-4 text-primary-ink" />
-              <CardTitle className="flex items-center gap-1.5 text-sm font-semibold">
-                {t('settings.advanced.auditProbe')}
-                <Hint text={t('settings.advanced.auditProbeDesc')} />
-              </CardTitle>
-              <Badge variant="outline" className="ml-auto text-2xs">{t('settings.advanced.auditTokenBadge')}</Badge>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="min-w-[160px]">
-                  <Label className="text-xs">{t('settings.advanced.upstream')}</Label>
-                  <Select value={auditUpstream} onValueChange={setAuditUpstream}>
-                    <SelectTrigger className="mt-1 h-8 text-xs"><SelectValue placeholder={t('settings.advanced.chooseUpstream')} /></SelectTrigger>
-                    <SelectContent>
-                      {upstreams.map((u) => (
-                        <SelectItem key={u.name} value={u.name}>{u.name} :{u.port}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div>
-                  <Label className="text-xs">{t('logs.colModel')}</Label>
-                  <Input className="mt-1 h-8 w-44 text-xs" value={auditModel} onChange={(e) => setAuditModel(e.target.value)} placeholder={t('settings.advanced.modelPh')} />
-                </div>
-                <div>
-                  <Label className="flex items-center gap-1 text-xs">{t('settings.advanced.profile')}
-                    <Hint text={t('settings.advanced.profileTooltip')} />
-                  </Label>
-                  <Select value={auditProfile} onValueChange={setAuditProfile}>
-                    <SelectTrigger className="mt-1 h-8 w-28 text-xs"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="general">{t('settings.advanced.profile.general')}</SelectItem>
-                      <SelectItem value="web3">{t('settings.advanced.profile.web3')}</SelectItem>
-                      <SelectItem value="full">{t('settings.advanced.profile.full')}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={() => setConfirmAudit(true)} disabled={auditRunning} className="gap-1.5">
-                    <Play className="h-4 w-4" />{t('settings.advanced.runAudit')}
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={() => cancelAuditMutation.mutate()} disabled={!auditRunning} className="gap-1.5">
-                    <X className="h-4 w-4" />{t('common.cancel')}
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={showAuditReport} loading={reportFetching} className="gap-1.5">
-                    {!reportFetching && <FileText className="h-4 w-4" />}{t('settings.advanced.viewReport')}
-                  </Button>
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <Radar className="h-4 w-4 shrink-0 text-primary-ink" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold">{t('settings.advanced.auditProbe')}</div>
+                  <div className="truncate text-xs text-muted-foreground">{t('settings.advanced.auditMovedHint')}</div>
                 </div>
               </div>
-              {auditRunning && (
-                <div className="rounded-lg border border-primary/30 bg-primary/5 p-3">
-                  <div className="flex items-center gap-2">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-primary-ink" />
-                    <span className="text-xs font-medium">{auditJob?.phase || t('settings.advanced.auditRunning')}</span>
-                    <Badge variant="outline" className="ml-auto shrink-0 font-mono text-2xs">{auditDone}/{auditTotal}</Badge>
-                  </div>
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                    <div className="h-full rounded-full bg-primary transition-[width] duration-500" style={{ width: `${auditProgress}%` }} />
-                  </div>
-                </div>
-              )}
-              {!auditRunning && auditJob?.phase && (
-                <p className="text-2xs text-muted-foreground">
-                  {t('settings.advanced.lastTask')}{auditJob.phase}
-                  {auditJob.error ? tf('settings.advanced.failed', { e: auditJob.error.slice(0, 120) }) : ''}
-                </p>
-              )}
-              {auditReport && (
-                <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap rounded-lg bg-muted/60 p-3 font-mono text-2xs leading-relaxed">{auditReport}</pre>
-              )}
+              <Button asChild size="sm" variant="outline" className="gap-1.5">
+                <Link to="/audit">
+                  <span>{t('nav.audit')}</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Link>
+              </Button>
             </CardContent>
           </Card>
 
@@ -2963,37 +2956,22 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           </Card>
           {/* 证书安装：reverse 模式不需要证书，隐藏避免误操作。
               explicit/local 模式需要证书，未来如果启用这些模式再恢复此卡片 */}
+          {/* 审计信号与开关已集中到「审计中心」页面，此处仅保留跳转入口避免重复卡片 */}
           <Card className="border bg-card shadow-card">
-            <CardHeader>
-              <CardTitle className="text-sm font-semibold">{t('settings.security.auditProbe')}</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid gap-2.5 md:grid-cols-2">
-                {(
-                  [
-                    ['enabled', t('audit.enable')],
-                    ['passive', t('settings.security.audit.passive')],
-                    ['active_probes', t('audit.probes')],
-                    ['auto_report', t('audit.autoReport')],
-                  ] as [string, string][]
-                ).map(([k, label]) => (
-                  <label key={k} className="flex cursor-pointer items-center justify-between rounded-lg border bg-muted/30 px-3 py-2.5">
-                    <span className="text-[13px]">{label}</span>
-                    <Switch checked={!!(auditCfg[k] as boolean)} onCheckedChange={(v) => save(() => patchConfig({ key: 'audit', op: 'set', path: [k], value: v }))} className="shrink-0" />
-                  </label>
-                ))}
-              </div>
-              <div>
-                <Label className="text-xs">{t('settings.security.signals')}</Label>
-                <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
-                  {Object.entries(auditSignals).map(([sig, on]) => (
-                    <label key={sig} className="flex cursor-pointer items-center justify-between rounded-lg border bg-muted/30 px-3 py-2">
-                      <span className="font-mono text-2xs">{sig}</span>
-                      <Switch checked={on} onCheckedChange={(v) => toggleAuditSignal(sig, v)} className="shrink-0" />
-                    </label>
-                  ))}
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <Radar className="h-4 w-4 shrink-0 text-primary-ink" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold">{t('settings.security.auditProbe')}</div>
+                  <div className="truncate text-xs text-muted-foreground">{t('settings.advanced.auditMovedHint')}</div>
                 </div>
               </div>
+              <Button asChild size="sm" variant="outline" className="gap-1.5">
+                <Link to="/audit">
+                  <span>{t('nav.audit')}</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Link>
+              </Button>
             </CardContent>
           </Card>
 
@@ -3289,6 +3267,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
           </Card>
         </TabsContent>
         )}
+        </div>
       </Tabs>
 
       {/* 编辑弹窗 */}
@@ -3312,34 +3291,6 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               setConfirmClearMappings(false)
               clearMappingsMutation.mutate()
             }}>{t('settings.advanced.mappingClear')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={confirmAudit} onOpenChange={setConfirmAudit}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('settings.confirm.auditTitle')}</DialogTitle>
-            <DialogDescription>
-              {tf('settings.confirm.auditDesc', { name: auditUpstream || t('settings.advanced.selectedUpstream') })}
-            </DialogDescription>
-          </DialogHeader>
-          {/* 主动探针关闭时明示「临时启用 + 自动恢复」（W1-4）：与审计中心同一口径 */}
-          {!auditCfg.active_probes && (
-            <p className="text-xs leading-relaxed text-warning-ink">
-              {t('settings.confirm.auditTempProbes')}
-            </p>
-          )}
-          <DialogFooter>
-            <Button size="sm" variant="outline" onClick={() => setConfirmAudit(false)}>{t('common.cancel')}</Button>
-            <Button size="sm" variant="destructive" onClick={() => {
-              setConfirmAudit(false)
-              runAuditMutation.mutate({
-                upstream_name: auditUpstream,
-                model: auditModel,
-                profile: auditProfile,
-              })
-            }}>{t('settings.confirm.auditStart')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

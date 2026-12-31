@@ -649,7 +649,7 @@ try {
   const pageConstants = ['MASK_TIMEOUT_MS', 'MASK_TIMEOUT_MS_LARGE', 'MASK_LARGE_CHARS', 'SW_MARGIN_MS',
     'HEAVY_CALL_TIMEOUT_MS']
   const workerConstants = ['CALL_TIMEOUT_MS', 'CALL_TIMEOUT_MS_MAX', 'DOWN_WINDOW_MS', 'PING_TTL_MS',
-    'SID_TTL_MS', 'PRUNE_INTERVAL_MS', 'BLOCK_ON_DOWN_KEY', 'AUTH_HOLD_MS', 'AUTH_PROBE_MS']
+    'SID_TTL_MS', 'PRUNE_INTERVAL_MS', 'BLOCK_ON_DOWN_KEY', 'VISION_READY_KEY', 'AUTH_HOLD_MS', 'AUTH_PROBE_MS']
   const workerFunctions = ['safeCall', 'handleMask', 'isBlocking', 'isTypingProbe', 'isBlockOnDown',
     'isBlockOnDownFast', 'restoreBlockWhenDownOnce', 'findRecentSid', 'rememberSid', 'pruneSids']
   const fixtureCode = [

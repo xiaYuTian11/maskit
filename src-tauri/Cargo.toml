@@ -43,10 +43,11 @@ tauri-plugin-updater = "2"
 socket2 = "0.6"
 
 [profile.release]
-# 缩减 Rust 桌面壳体积与编译冗余：thin LTO + 单 codegen unit 利于跨模块内联消除，
+# 缩减 Rust 桌面壳体积与编译冗余：opt-level="z" + full LTO + 单 codegen unit 深度裁剪体积，
 # strip="debuginfo" 去除二进制内调试信息（对 MSVC 生成独立 PDB 的场景友好、无 strip=symbols 兼容告警）。
 # 不加 panic="abort"：保留 Tauri 插件与 tokio 任务中的 panic unwind 边界。
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
 strip = "debuginfo"
 

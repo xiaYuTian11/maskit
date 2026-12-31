@@ -645,19 +645,19 @@ DEFAULT_BUILTIN_RULES = {
     # 在「甲方：XX有限公司」这类句式上常漏），而「工作单位」是常见泄漏点。
     # 判据是**确定性的机构后缀 + 长度区间**，不需要模型，误伤面可控（只认带后缀的长名）。
     "ORG_NAME": True,
-    "ACCESS_KEY": False,
+    "ACCESS_KEY": True,
     "HKID": False,
     "IBAN": False,
     "IP_INTERNAL": False,
     "IP_PRIVATE": False,
     "IP_PUBLIC": False,
     "IPV6_PRIVATE": False,
-    "JWT": False,
+    "JWT": True,
     "MAC": False,
     "PLATE": False,
-    "PRIVATE_KEY": False,
+    "PRIVATE_KEY": True,
     "SECRET": False,
-    "TOKEN": False,
+    "TOKEN": True,
     "USCC": False,
 }
 
@@ -1223,6 +1223,17 @@ def extract_usage(body_text, previous=None):
             usage.setdefault("completion_tokens", 0)
 
     if not body_text:
+        return usage
+    # 快速短路：不含任何供应商用量字段关键词时跳过必抛错的 json.loads（砍掉流式热路径绝大多数无效解析）。
+    if (
+        "usage" not in body_text
+        and "usageMetadata" not in body_text
+        and '"tokens"' not in body_text
+        and "total_tokens" not in body_text
+        and "prompt_tokens" not in body_text
+        and "input_tokens" not in body_text
+        and "output_tokens" not in body_text
+    ):
         return usage
     try:
         data = json.loads(body_text)

@@ -311,7 +311,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
               {t('settings.extBridge.rotateConfirmDesc')}
             </DialogDescription>
           </DialogHeader>
-          <DialogFooter className="gap-2 sm:gap-0">
+          <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => setConfirmRotate(false)} disabled={rotating}>
               {t('common.cancel')}
             </Button>

@@ -96,7 +96,7 @@ export default function AuditPage() {
   const { data: auditJob } = useQuery({
     queryKey: ['auditJob'],
     queryFn: getAuditJob,
-    refetchInterval: hidden ? false : 1500,
+    refetchInterval: (query) => (!hidden && query.state.data?.running ? 1500 : false),
   })
   const auditRunning = auditJob?.running ?? false
   const auditDone = auditJob?.done ?? 0

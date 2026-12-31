@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent};
 
@@ -466,14 +466,23 @@ impl EngineManager {
         Self::panel_alive_on(engine_port())
     }
 
-    /// `panel_alive` 的可测版本（显式端口）。
+    fn panel_alive_client() -> Option<&'static reqwest::blocking::Client> {
+        static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_millis(800))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// `panel_alive` 的可测版本（显式端口，复用单例 Client，不再每 2s 建拆 TLS/Tokio）。
     fn panel_alive_on(port: u16) -> bool {
-        let client = match reqwest::blocking::Client::builder().no_proxy()
-            .timeout(Duration::from_millis(800))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
+        let Some(client) = Self::panel_alive_client() else {
+            return false;
         };
         client
             .get(format!("http://127.0.0.1:{port}/healthz"))
@@ -622,7 +631,13 @@ impl EngineManager {
         // 路径的 strikes 分开，避免两条判定互相清零。
         let mut orphan_strikes: u32 = 0;
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            // 稳态 5s 轮询降噪；异常重试或连续失联期间切回 2s 快速自愈。
+            let poll_secs = if strikes > 0 || orphan_strikes > 0 || pending_restart.is_some() {
+                2
+            } else {
+                5
+            };
+            std::thread::sleep(Duration::from_secs(poll_secs));
             let exited = {
                 let mut c = match self.child.lock() {
                     Ok(c) => c,
@@ -1178,68 +1193,593 @@ fn hide_to_tray(w: &tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "windows")]
-fn win32_force_show_window(w: &tauri::WebviewWindow) {
+mod win32_placement {
     use std::ffi::c_void;
-    const SW_SHOWNORMAL: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct WinPoint {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct WinRect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct WindowPlacement {
+        pub length: u32,
+        pub flags: u32,
+        pub show_cmd: u32,
+        pub pt_min_position: WinPoint,
+        pub pt_max_position: WinPoint,
+        pub rc_normal_position: WinRect,
+    }
+
+    #[repr(C)]
+    pub struct MonitorInfoW {
+        pub cb_size: u32,
+        pub rc_monitor: WinRect,
+        pub rc_work: WinRect,
+        pub dw_flags: u32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
-        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
-        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn GetWindowPlacement(hwnd: *mut c_void, wp: *mut WindowPlacement) -> i32;
+        pub fn SetWindowPlacement(hwnd: *mut c_void, wp: *const WindowPlacement) -> i32;
+        pub fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        pub fn GetMonitorInfoW(hmon: *mut c_void, info: *mut MonitorInfoW) -> i32;
+        pub fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn IsIconic(hwnd: *mut c_void) -> i32;
     }
+
+    pub const SW_SHOWNORMAL: u32 = 1;
+    pub const SW_SHOWMAXIMIZED: u32 = 3;
+    pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+}
+
+#[cfg(target_os = "windows")]
+fn win32_force_show_window(w: &tauri::WebviewWindow) {
+    use win32_placement::*;
     if let Ok(hwnd) = w.hwnd() {
-        let raw = hwnd.0 as isize as *mut c_void;
+        let raw = hwnd.0 as isize as *mut std::ffi::c_void;
         if !raw.is_null() {
             unsafe {
-                ShowWindow(raw, SW_SHOWNORMAL);
+                let cmd = if w.is_maximized().unwrap_or(false) {
+                    SW_SHOWMAXIMIZED as i32
+                } else {
+                    9 // SW_RESTORE
+                };
+                ShowWindow(raw, cmd);
                 SetForegroundWindow(raw);
+                if IsIconic(raw) != 0 {
+                    ShowWindow(raw, cmd);
+                    SetForegroundWindow(raw);
+                }
             }
         }
     }
 }
 
-/// 唤醒窗口并置顶（方案 §13.2）。
-/// Win11 的 Foreground Lock 会拒绝后台进程直接抢焦点——单 show()+set_focus() 经常只是
-/// 任务栏闪一下、窗口仍在后面。标准规避：瞬时置顶再放开（延后到后台线程，不阻塞 UI 消息泵）。
-/// 先恢复外层宿主窗口（含最小化恢复、离屏归位及 tao 缓存可见性校准），再显示内嵌 WebView2。
-fn show_and_focus(w: &tauri::WebviewWindow) {
-    let _ = w.unminimize();
-    if let Ok(pos) = w.outer_position() {
-        if pos.x <= -30000 || pos.y <= -30000 {
-            let _ = w.center();
+/// 把 WINDOWPLACEMENT.showCmd 永久写回正常显示(1)或最大化(3)，并保证 rcNormalPosition 健康。
+/// 为什么必须写死 showCmd：tao 的 WindowFlags 任何 diff（包括 set_always_on_top、set_theme、
+/// WebView2 初始化回调）末尾都会调用 ShowWindow(hwnd, SW_SHOW)。若 showCmd 残留为 2（最小化），
+/// 这些后续的 SW_SHOW 会把窗口再次最小化到 (-18286,-18286) 屏幕外。
+#[cfg(target_os = "windows")]
+fn win32_normalize_placement(w: &tauri::WebviewWindow) {
+    use win32_placement::*;
+    if let Ok(hwnd) = w.hwnd() {
+        let raw = hwnd.0 as isize as *mut std::ffi::c_void;
+        if raw.is_null() {
+            return;
         }
-    }
-    let _ = w.show();
-    #[cfg(target_os = "windows")]
-    {
-        if !w.is_visible().unwrap_or(false) {
-            // 若 tao 内部 WindowFlags::VISIBLE 与系统状态失步，先 hide 再 show 强制刷出 SW_SHOW，
-            // 再用 Win32 ShowWindow 兜底确保 HWND 可见。
-            let _ = w.hide();
-            let _ = w.show();
-            if !w.is_visible().unwrap_or(false) {
-                win32_force_show_window(w);
+        unsafe {
+            let mut wp = WindowPlacement {
+                length: std::mem::size_of::<WindowPlacement>() as u32,
+                flags: 0,
+                show_cmd: SW_SHOWNORMAL,
+                pt_min_position: WinPoint { x: 0, y: 0 },
+                pt_max_position: WinPoint { x: 0, y: 0 },
+                rc_normal_position: WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 1200,
+                    bottom: 800,
+                },
+            };
+            if GetWindowPlacement(raw, &mut wp) != 0 {
+                let maxed = w.is_maximized().unwrap_or(false);
+                wp.show_cmd = if maxed {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                };
+                let r = wp.rc_normal_position;
+                let rw = r.right - r.left;
+                let rh = r.bottom - r.top;
+                if rw < 400 || rh < 200 || r.left <= -10000 || r.top <= -10000 {
+                    let work = monitor_work_rect(raw);
+                    let avail_w = (work.right - work.left).max(800);
+                    let avail_h = (work.bottom - work.top).max(600);
+                    let nw = w
+                        .inner_size()
+                        .map(|s| s.width as i32)
+                        .ok()
+                        .filter(|v| *v >= 900)
+                        .unwrap_or(1200)
+                        .min(avail_w);
+                    let nh = w
+                        .inner_size()
+                        .map(|s| s.height as i32)
+                        .ok()
+                        .filter(|v| *v >= 600)
+                        .unwrap_or(800)
+                        .min(avail_h);
+                    let left = work.left + (avail_w - nw).max(0) / 2;
+                    let top = work.top + (avail_h - nh).max(0) / 2;
+                    wp.rc_normal_position = WinRect {
+                        left,
+                        top,
+                        right: left + nw,
+                        bottom: top + nh,
+                    };
+                }
+                SetWindowPlacement(raw, &wp);
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn monitor_work_rect(raw: *mut std::ffi::c_void) -> win32_placement::WinRect {
+    use win32_placement::*;
+    unsafe {
+        let mut mi = MonitorInfoW {
+            cb_size: std::mem::size_of::<MonitorInfoW>() as u32,
+            rc_monitor: WinRect::default(),
+            rc_work: WinRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            dw_flags: 0,
+        };
+        let hmon = MonitorFromWindow(raw, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return mi.rc_work;
+        }
+        mi.rc_work
+    }
+}
+
+/// 读取窗口的「还原后正常矩形」（最小化状态下也能拿到用户最小化前的真实尺寸与坐标）。
+#[cfg(target_os = "windows")]
+fn win32_normal_rect(w: &tauri::WebviewWindow) -> Option<(u32, u32, i32, i32)> {
+    use win32_placement::*;
+    let hwnd = w.hwnd().ok()?;
+    let raw = hwnd.0 as isize as *mut std::ffi::c_void;
+    if raw.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut wp = WindowPlacement {
+            length: std::mem::size_of::<WindowPlacement>() as u32,
+            flags: 0,
+            show_cmd: SW_SHOWNORMAL,
+            pt_min_position: WinPoint { x: 0, y: 0 },
+            pt_max_position: WinPoint { x: 0, y: 0 },
+            rc_normal_position: WinRect {
+                left: 0,
+                top: 0,
+                right: 1200,
+                bottom: 800,
+            },
+        };
+        if GetWindowPlacement(raw, &mut wp) == 0 {
+            return None;
+        }
+        let r = wp.rc_normal_position;
+        let rw = r.right - r.left;
+        let rh = r.bottom - r.top;
+        if rw >= 400 && rh >= 200 && r.left > -10000 && r.top > -10000 {
+            Some((rw as u32, rh as u32, r.left, r.top))
+        } else {
+            None
+        }
+    }
+}
+
+/// 唤醒窗口并置顶。必须在主线程调用（外部请走 dispatch_show_and_focus），
+/// 确保 tao 的 show/unminimize/set_focus/set_always_on_top 在主线程 inline 立即按序执行。
+fn show_and_focus(w: &tauri::WebviewWindow) {
+    // 顺序关键：先 show 再 unminimize。
+    // 隐藏态 IsIconic=false，若先 unminimize，tao 认为无变化直接跳过，不清理 MINIMIZED 缓存位；
+    // 先 show 后窗口按 placement 显示，若处于最小化则 IsIconic=true，随后 unminimize 立即触发
+    // tao 的 SW_RESTORE + 清 WindowFlags::MINIMIZED + 去掉 WS_MINIMIZE 样式。
+    let _ = w.show();
+    let _ = w.unminimize();
+    #[cfg(target_os = "windows")]
+    {
+        win32_normalize_placement(w);
+        win32_force_show_window(w);
         let webview: &tauri::Webview = w.as_ref();
         let _ = webview.show();
+        let bad_size = w
+            .outer_size()
+            .map(|s| s.width < 400 || s.height < 200)
+            .unwrap_or(false);
+        let bad_pos = w
+            .outer_position()
+            .map(|p| p.x <= -10000 || p.y <= -10000)
+            .unwrap_or(false);
+        if bad_size || bad_pos {
+            let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(1200.0, 800.0)));
+            let _ = w.center();
+            win32_normalize_placement(w);
+            win32_force_show_window(w);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(pos) = w.outer_position() {
+            if pos.x <= -10000 || pos.y <= -10000 {
+                let _ = w.center();
+            }
+        }
     }
     let _ = w.set_focus();
     let _ = w.set_always_on_top(true);
-    let w_top = w.clone();
+    let app_for_top = w.app_handle().clone();
+    let app_for_top_cb = app_for_top.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(60));
-        let _ = w_top.set_always_on_top(false);
+        let _ = app_for_top.run_on_main_thread(move || {
+            if let Some(cur) = app_for_top_cb.get_webview_window("main") {
+                let _ = cur.set_always_on_top(false);
+            }
+        });
     });
     log::info!("window show_and_focus (visible={:?})", w.is_visible());
+}
+
+/// 把 show_and_focus 调度到窗口所属的 tao 主线程执行（已在主线程则直接同步执行）。
+/// 不阻塞后台调用线程，避免任何死锁；排队期间窗口若已被销毁或替换则自动放弃过期任务。
+fn dispatch_show_and_focus(app: &AppHandle, w: &tauri::WebviewWindow) {
+    if std::thread::current().id() == *main_thread_id() {
+        show_and_focus(w);
+        return;
+    }
+    let w_clone = w.clone();
+    let app_check = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        let still_valid = app_check
+            .get_webview_window("main")
+            .map(|cur| cur.label() == w_clone.label() && cur.hwnd().ok() == w_clone.hwnd().ok())
+            .unwrap_or(false);
+        if still_valid {
+            show_and_focus(&w_clone);
+        }
+    }) {
+        log::error!("dispatch show_and_focus failed: {e}");
+    }
+}
+
+// ========== 托盘闲置释放界面（隐藏超时销毁 WebView2，唤起时按需重建激活）==========
+//
+// 目标：Maskit 日常作为后台网关运行，用户点 X（或自定义标题栏关闭键）把窗口隐藏到托盘后，
+// 如果持续隐藏超过设定分钟数（默认 10 分钟，可在设置页开关/调整），就把整个 WebView2 窗口
+// 销毁以归还 Chromium 界面内存；当用户点击托盘图标、点托盘菜单「显示窗口」、再次双击桌面图标
+// （单实例插件回调）或点 macOS Dock 图标时，统一经 `ensure_main_window` 重新创建并激活窗口。
+//
+// 三条安全红线：
+// 1) **销毁绝不触发退出应用**：`WebviewWindow::destroy()` 不发送 `CloseRequested`，直接销毁；
+//    同时 `.run()` 里拦截 `RunEvent::ExitRequested` 中 `code.is_none()` 的被动退出请求
+//    （最后一个窗口关闭触发的默认行为），托盘网关与 Python 引擎永不因此退出；
+//    只有托盘菜单「退出」（`app.exit(0)` → `code=Some(0)`）或更新重启才真正退出。
+// 2) **重建配置不漂移**：重建使用 Tauri 已合并平台覆盖文件后的 `app.config().app.windows`
+//    里的 `"main"` 配置（含 Windows `tauri.windows.conf.json` 的 `decorations:false` 无边框、
+//    主题、背景色、最小尺寸等），再叠加用户上次关闭前的窗口尺寸/位置/最大化状态，
+//    并做显示器坐标有效性检查（拔掉外接显示器后不会恢复到屏幕外看不见的位置）。
+// 3) **草稿与页面不丢**：界面状态由前端写入 WebView2 磁盘持久化的 `localStorage`（不是进程
+//    内存），销毁窗口不影响磁盘 profile；重建加载后前端自动恢复上次路由与未提交输入草稿。
+
+fn last_hidden_at() -> &'static Mutex<Option<Instant>> {
+    static SLOT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// (width, height, x, y, maximized)
+type WindowGeom = (u32, u32, i32, i32, bool);
+
+fn last_window_geom() -> &'static Mutex<Option<WindowGeom>> {
+    static SLOT: OnceLock<Mutex<Option<WindowGeom>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn parse_ui_idle_prefs(value: &serde_json::Value) -> (bool, u64) {
+    let enabled = value
+        .get("ui_idle_release")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let minutes = value
+        .get("ui_idle_release_minutes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .clamp(1, 120);
+    (enabled, minutes)
+}
+
+fn read_ui_idle_prefs() -> (bool, u64) {
+    if let Some(root) = data_root() {
+        if let Ok(text) = std::fs::read_to_string(root.join("config.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                return parse_ui_idle_prefs(&val);
+            }
+        }
+    }
+    (true, 10)
+}
+
+fn should_release_hidden_window(
+    enabled: bool,
+    is_visible: bool,
+    hidden_since: Option<Instant>,
+    now: Instant,
+    idle_minutes: u64,
+) -> bool {
+    if !enabled || is_visible {
+        return false;
+    }
+    match hidden_since {
+        Some(since) => now.saturating_duration_since(since) >= Duration::from_secs(idle_minutes * 60),
+        None => false,
+    }
+}
+
+fn position_on_any_monitor(w: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
+    let Ok(monitors) = w.available_monitors() else {
+        return true;
+    };
+    if monitors.is_empty() {
+        return true;
+    }
+    monitors.iter().any(|m| {
+        let mx = m.position().x;
+        let my = m.position().y;
+        let mw = m.size().width as i32;
+        let mh = m.size().height as i32;
+        // 窗口左上角落在某块显示器可视范围内，且顶部不高于屏幕上沿（标题栏能拖得到）
+        x >= mx - 200
+            && x < mx + mw - 100
+            && y >= my - 10
+            && y < my + mh - 50
+    })
+}
+
+fn build_main_window_sync(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    // 防并发重复创建：若别的唤起线程已经建好，直接复用
+    if let Some(w) = app.get_webview_window("main") {
+        return Some(w);
+    }
+    let cfg = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|c| c.label == "main")
+        .cloned();
+    let builder = match cfg {
+        Some(ref c) => tauri::WebviewWindowBuilder::from_config(app, c).ok(),
+        None => None,
+    }
+    .unwrap_or_else(|| {
+        tauri::WebviewWindowBuilder::new(
+            app,
+            "main",
+            tauri::WebviewUrl::App("index.html".into()),
+        )
+        .title("Data Maskit")
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(900.0, 600.0)
+        .resizable(true)
+        .visible(false)
+    });
+
+    // 恢复上次销毁前的窗口尺寸/位置/最大化状态（统一使用物理像素，避免 HiDPI 150%/200% 屏每次重建放大 1.5~2 倍）。
+    // 先克隆读取，仅在 build() 成功后消费；build 失败时保留历史几何供下次重试。
+    let saved_geom = last_window_geom()
+        .lock()
+        .ok()
+        .and_then(|slot| *slot);
+    if let Some((gw, gh, gx, gy, maximized)) = saved_geom {
+        match builder.build() {
+            Ok(w) => {
+                if let Ok(mut slot) = last_window_geom().lock() {
+                    *slot = None;
+                }
+                if gw >= 400 && gh >= 200 {
+                    let _ = w.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(gw, gh)));
+                }
+                if gx > -10000 && gy > -10000 && position_on_any_monitor(&w, gx, gy) {
+                    let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(gx, gy)));
+                } else {
+                    let _ = w.center();
+                }
+                if maximized {
+                    let _ = w.maximize();
+                }
+                return Some(w);
+            }
+            Err(e) => {
+                log::error!("recreate main window failed: {e}");
+                return None;
+            }
+        }
+    }
+
+    match builder.build() {
+        Ok(w) => Some(w),
+        Err(e) => {
+            log::error!("recreate main window failed: {e}");
+            None
+        }
+    }
+}
+
+fn main_thread_id() -> &'static std::thread::ThreadId {
+    static ID: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    ID.get_or_init(|| std::thread::current().id()) // 首次调用兜底（正常路径在 setup 主线程预热）
+}
+
+/// 所有唤起主界面的入口统一走这里：窗口存在则显示激活，已被闲置释放则在主线程按需重建。
+fn ensure_main_window(app: &AppHandle) {
+    if let Ok(mut slot) = last_hidden_at().lock() {
+        *slot = None;
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        dispatch_show_and_focus(app, &w);
+        return;
+    }
+
+    // 防主线程自等死锁：托盘左键、单实例回调本身可能就在主线程触发。若当前已在主线程，
+    // 直接同步构建，绝不 run_on_main_thread 后再阻塞等待 channel（否则主线程卡到超时）。
+    if std::thread::current().id() == *main_thread_id() {
+        if let Some(w) = build_main_window_sync(app) {
+            dispatch_show_and_focus(app, &w);
+        } else {
+            log::error!("main window recreate on main thread returned None");
+        }
+        return;
+    }
+
+    // 跨主线程/子线程调用安全投递：窗口重建与显示激活全部放在同一个主线程任务里按序执行。
+    // 这样 w.show()/unminimize()/SetWindowPlacement() 在 builder.build() 完成后立即 inline 执行，
+    // 不会与后台线程产生时序竞态。
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        if let Some(w) = build_main_window_sync(&handle) {
+            show_and_focus(&w);
+        } else {
+            log::error!("main window recreate on scheduled main thread returned None");
+        }
+    }) {
+        log::error!("schedule recreate main window failed: {e}");
+    }
+}
+
+fn ui_idle_reaper_loop(app: AppHandle) {
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        // 先检查窗口存在且不可见，避免窗口已销毁或正可见时每 15s 无意义读盘解析 config.json。
+        let w = match app.get_webview_window("main") {
+            Some(w) => w,
+            None => {
+                if let Ok(mut slot) = last_hidden_at().lock() {
+                    *slot = None;
+                }
+                continue;
+            }
+        };
+        let visible = w.is_visible().unwrap_or(true);
+        if visible {
+            if let Ok(mut slot) = last_hidden_at().lock() {
+                *slot = None;
+            }
+            continue;
+        }
+        let (enabled, minutes) = read_ui_idle_prefs();
+        if !enabled {
+            if let Ok(mut slot) = last_hidden_at().lock() {
+                *slot = None;
+            }
+            continue;
+        }
+
+        let now = Instant::now();
+        let due = match last_hidden_at().lock() {
+            Ok(mut slot) => {
+                let since = slot.get_or_insert(now);
+                should_release_hidden_window(true, false, Some(*since), now, minutes)
+            }
+            Err(_) => false,
+        };
+        if !due {
+            continue;
+        }
+        // 临界复核：即将销毁前窗口可能刚被用户点开，再查一次可见性，绝不误关可见窗口
+        if w.is_visible().unwrap_or(true) {
+            if let Ok(mut slot) = last_hidden_at().lock() {
+                *slot = None;
+            }
+            continue;
+        }
+
+        let maximized = w.is_maximized().unwrap_or(false);
+        let mut recorded = false;
+        #[cfg(target_os = "windows")]
+        {
+            // 若窗口当前处于最小化（用户最小化后又点 X 隐藏），outer_size/outer_position
+            // 会是 (-18286,-18286,158x21)，必须用 WINDOWPLACEMENT.rcNormalPosition 保存还原尺寸。
+            if let Some((nw, nh, nx, ny)) = win32_normal_rect(&w) {
+                if let Ok(mut gs) = last_window_geom().lock() {
+                    *gs = Some((nw, nh, nx, ny, maximized));
+                    recorded = true;
+                }
+            }
+        }
+        if !recorded {
+            if maximized {
+                // 非 Windows 平台最大化时 outer_size/outer_position 是全屏矩形，不覆盖既有还原尺寸。
+                if let Ok(mut gs) = last_window_geom().lock() {
+                    let prev = gs.unwrap_or((1200, 800, 100, 100, true));
+                    *gs = Some((prev.0, prev.1, prev.2, prev.3, true));
+                }
+            } else if let (Ok(sz), Ok(pos)) = (w.outer_size(), w.outer_position()) {
+                if sz.width >= 400 && sz.height >= 200 && pos.x > -10000 && pos.y > -10000 {
+                    if let Ok(mut gs) = last_window_geom().lock() {
+                        *gs = Some((sz.width, sz.height, pos.x, pos.y, false));
+                    }
+                }
+            }
+        }
+        let app_main = app.clone();
+        let app_for_task = app_main.clone();
+        let res = app_main.run_on_main_thread(move || {
+            // 在真正销毁前最后一次确认窗口仍是隐藏状态
+            if let Some(cur) = app_for_task.get_webview_window("main") {
+                if !cur.is_visible().unwrap_or(true) {
+                    log::info!(
+                        "main window hidden over {}min; destroying WebView2 to free UI memory",
+                        minutes
+                    );
+                    // destroy() 不发送 CloseRequested，不会被关窗拦截逻辑改回 hide()
+                    let _ = cur.destroy();
+                } else if let Ok(mut slot) = last_hidden_at().lock() {
+                    *slot = None;
+                }
+            }
+        });
+        if res.is_err() {
+            log::error!("failed to schedule idle window destroy on main thread");
+        }
+    }
 }
 
 // 所有平台的托盘菜单共用动作；Linux 的 D-Bus 回调也走这里。
 fn handle_tray_menu_event(app: &AppHandle, id: &str) {
     match id {
         "show" => {
-            if let Some(w) = app.get_webview_window("main") {
-                show_and_focus(&w);
-            }
+            ensure_main_window(app);
         }
         "toggle" => {
             // 必须另开线程：菜单回调跑在主线程，这里要发两个阻塞 HTTP
@@ -2284,6 +2824,9 @@ fn get_window_chrome_mode() -> &'static str {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 在任何插件注册与单实例回调之前，先在本线程（进程主线程）固定 main_thread_id，
+    // 防止插件初始化期回调在非主线程抢先 get_or_init 污染主线程 ID。
+    let _ = main_thread_id();
     #[cfg(target_os = "windows")]
     {
         if let Some(old_pid) = parse_replace_pid(std::env::args_os().skip(1)) {
@@ -2309,9 +2852,7 @@ pub fn run() {
         .plugin(
             // 单实例：二次启动聚焦已有窗口（方案 §4.9）
             tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                if let Some(w) = app.get_webview_window("main") {
-                    show_and_focus(&w);
-                }
+                ensure_main_window(app);
             }),
         )
         .manage(manager.clone())
@@ -2368,17 +2909,25 @@ pub fn run() {
                 if let Some(w) = app.get_webview_window("main") {
                     show_and_focus(&w);
                     // 异步再次聚焦，确保 webview 渲染完全准备就绪后窗口依然在前台
-                    let w_clone = w.clone();
+                    let app_after_upd = app.handle().clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(200));
-                        show_and_focus(&w_clone);
+                        if let Some(cur) = app_after_upd.get_webview_window("main") {
+                            dispatch_show_and_focus(&app_after_upd, &cur);
+                        }
                     });
                 }
             } else if std::env::args().any(|a| a == "--minimized") {
                 // --minimized：配合 tauri.conf.json 的 visible: false，开机自启全程不闪窗，
-                // 并同步隐藏底层 WebView 避免 WebView2 在后台持续合成。
+                // 若已开启托盘闲置释放，直接销毁首帧未显示的 WebView2 避免白占 150~250MB 内存。
+                let (idle_enabled, _) = read_ui_idle_prefs();
                 if let Some(w) = app.get_webview_window("main") {
-                    hide_to_tray(&w);
+                    if idle_enabled {
+                        log::info!("started with --minimized and ui_idle_release enabled; destroying initial WebView2 immediately");
+                        let _ = w.destroy();
+                    } else {
+                        hide_to_tray(&w);
+                    }
                 }
             } else if let Some(w) = app.get_webview_window("main") {
                 // 正常启动时再显式显示主窗口
@@ -2416,14 +2965,21 @@ pub fn run() {
                         } = event
                         {
                             let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                show_and_focus(&w);
-                            }
+                            ensure_main_window(app);
                         }
                     })
                     .on_menu_event(|app, event| handle_tray_menu_event(app, event.id.as_ref()))
                     .build(app)?;
                 let _ = tray;
+            }
+            // 预热并固定主线程 ThreadId（setup 必在主线程执行）
+            let _ = *main_thread_id();
+            // 托盘闲置释放 WebView2 守护线程（每 15s 读一次配置，开关/分钟数热生效）
+            {
+                let app_idle = handle.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ui-idle-reaper".into())
+                    .spawn(move || ui_idle_reaper_loop(app_idle));
             }
             let mgr = app.state::<Arc<EngineManager>>();
             match mgr.spawn(&handle) {
@@ -2457,6 +3013,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| match event {
+            // 托盘常驻保护：最后一个窗口被闲置销毁（或被系统关闭）时 Tauri 默认会请求退出
+            // 整个进程（code=None）。这里拦截被动退出，保证后台网关与托盘永不误退出；
+            // 显式退出（托盘菜单 app.exit(0) → code=Some(0)、更新重启）照常放行。
+            RunEvent::ExitRequested { code, api, .. } => {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+            // macOS Dock 点击重新打开（窗口若已被闲置释放则按需重建）
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                ensure_main_window(app);
+            }
             // 三段式退出：Exit 前同步清理（引擎停 + 进程树）
             RunEvent::Exit => {
                 #[cfg(target_os = "linux")]
@@ -3068,5 +3637,54 @@ mod engine_port_tests {
         assert_eq!(strs, vec!["--foo", "--bar", "--replace-pid", "9876"]);
         assert_eq!(super::parse_replace_pid(&strs), Some(9876));
         assert_eq!(super::parse_replace_pid(["--foo", "123"]), None);
+    }
+}
+
+#[cfg(test)]
+mod ui_idle_release_tests {
+    #[test]
+    fn default_prefs_enabled_10_minutes() {
+        let (enabled, mins) = super::parse_ui_idle_prefs(&serde_json::json!({}));
+        assert!(enabled);
+        assert_eq!(mins, 10);
+    }
+
+    #[test]
+    fn prefs_clamp_and_bad_types_fall_back() {
+        let (enabled, mins) = super::parse_ui_idle_prefs(&serde_json::json!({
+            "ui_idle_release": false,
+            "ui_idle_release_minutes": 0
+        }));
+        assert!(!enabled);
+        assert_eq!(mins, 1);
+
+        let (_, m2) = super::parse_ui_idle_prefs(&serde_json::json!({"ui_idle_release_minutes": 9999}));
+        assert_eq!(m2, 120);
+
+        // 非布尔/非整数类型不 panic，安全回落默认
+        let (enabled3, m3) = super::parse_ui_idle_prefs(&serde_json::json!({
+            "ui_idle_release": "no",
+            "ui_idle_release_minutes": "abc"
+        }));
+        assert!(enabled3);
+        assert_eq!(m3, 10);
+    }
+
+    #[test]
+    fn release_only_when_enabled_hidden_and_expired() {
+        let now = std::time::Instant::now();
+        let ten_min_ago = now - std::time::Duration::from_secs(10 * 60);
+
+        // 开关关闭：永不释放
+        assert!(!super::should_release_hidden_window(false, false, Some(ten_min_ago), now, 10));
+        // 窗口可见：永不释放（哪怕时间超了）
+        assert!(!super::should_release_hidden_window(true, true, Some(ten_min_ago), now, 10));
+        // 刚隐藏 / 没有计时记录：不释放
+        assert!(!super::should_release_hidden_window(true, false, None, now, 10));
+        assert!(!super::should_release_hidden_window(
+            true, false, Some(now), now, 10
+        ));
+        // 隐藏刚满 10 分钟：允许释放
+        assert!(super::should_release_hidden_window(true, false, Some(ten_min_ago), now, 10));
     }
 }

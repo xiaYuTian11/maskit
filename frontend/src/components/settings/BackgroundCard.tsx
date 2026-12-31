@@ -24,7 +24,12 @@ import {
   PRESET_OPACITY,
   DEFAULT_BLUR,
   DEFAULT_CARD_OPACITY,
+  BLUR_MIN,
+  BLUR_MAX,
+  CARD_OPACITY_MIN,
+  CARD_OPACITY_MAX,
   getStoredWallpaperConfig,
+  writeWallpaperPatch,
 } from '@/lib/wallpaper'
 
 /**
@@ -144,9 +149,19 @@ export function BackgroundCard() {
   }
 
   const applyPreset = (dataUrl: string) => {
-    applyImage(dataUrl)
-    // DEFAULT_OPACITY 为 0（初始不启用），选预设时必须抬到可见值，否则点了没反应
-    if (opacity === 0) applyOpacity(PRESET_OPACITY)
+    const nextOpacity = opacity === 0 ? PRESET_OPACITY : opacity
+    const nextBlur = bgBlur || 14
+    const nextCard = cardOpacity < 50 || cardOpacity > 92 ? 76 : cardOpacity
+    writeWallpaperPatch({
+      bgImage: dataUrl,
+      bgOpacity: nextOpacity,
+      bgBlur: nextBlur,
+      cardOpacity: nextCard,
+    })
+    setBgImage(dataUrl)
+    setOpacity(nextOpacity)
+    setBgBlur(nextBlur)
+    setCardOpacity(nextCard)
     toast(t('settings.bg.applied'))
   }
 
@@ -229,7 +244,7 @@ export function BackgroundCard() {
             <Sparkles className="h-3.5 w-3.5 text-primary-ink" />
             <span>{t('settings.bg.presets')}</span>
           </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {PRESET_WALLPAPERS.map((p) => {
               const isSelected = bgImage === p.dataUrl
               return (
@@ -270,15 +285,16 @@ export function BackgroundCard() {
                 type="range"
                 min={0}
                 max={100}
+                step={5}
                 value={opacity}
                 aria-label={t('settings.bg.opacity')}
                 onChange={(e) => applyOpacity(Number(e.target.value))}
-                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-muted accent-primary"
+                className="glass-range w-full"
               />
               <p className="mt-1 text-2xs text-muted-foreground">{t('settings.bg.opacityHint')}</p>
             </div>
 
-            {/* 2. 背景虚化模糊度滑块 */}
+            {/* 2. 背景虚化模糊度滑块（与顶栏 AppearancePopover 共用常量 0~32px） */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="text-muted-foreground">{t('settings.bg.blur')}</span>
@@ -286,12 +302,13 @@ export function BackgroundCard() {
               </div>
               <input
                 type="range"
-                min={0}
-                max={20}
+                min={BLUR_MIN}
+                max={BLUR_MAX}
+                step={2}
                 value={bgBlur}
                 aria-label={t('settings.bg.blur')}
                 onChange={(e) => applyBlur(Number(e.target.value))}
-                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-muted accent-primary"
+                className="glass-range w-full"
               />
               <p className="mt-1 text-2xs text-muted-foreground">{t('settings.bg.blurHint')}</p>
             </div>
@@ -304,12 +321,13 @@ export function BackgroundCard() {
               </div>
               <input
                 type="range"
-                min={30}
-                max={100}
+                min={CARD_OPACITY_MIN}
+                max={CARD_OPACITY_MAX}
+                step={2}
                 value={cardOpacity}
                 aria-label={t('settings.bg.cardOpacity')}
                 onChange={(e) => applyCardOpacity(Number(e.target.value))}
-                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-muted accent-primary"
+                className="glass-range w-full"
               />
               <p className="mt-1 text-2xs text-muted-foreground">{t('settings.bg.cardOpacityHint')}</p>
             </div>

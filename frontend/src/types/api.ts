@@ -756,6 +756,14 @@ export interface ShieldConfig {
   update_include_beta?: boolean
   autostart: boolean
   auto_start_proxy: boolean
+  /** 托盘闲置释放界面（桌面壳）：窗口隐藏满 N 分钟后销毁 WebView2 释放内存，唤起时自动重建 */
+  ui_idle_release?: boolean
+  /** 托盘闲置释放界面的等待分钟数（1~120，默认 10） */
+  ui_idle_release_minutes?: number
+  /** OCR 模型空闲自动释放秒数（默认 600=10分钟，0=常驻不释放；下次图片识别自动重载） */
+  ocr_idle_release_s?: number
+  /** NER 语义模型空闲自动释放秒数（默认 300=5分钟，0=常驻不释放；下次识别自动重载） */
+  ner_idle_release_s?: number
   start_minimized: boolean
   debug: boolean
   log_retention_days?: number

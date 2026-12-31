@@ -24,7 +24,6 @@ import {
   Clock,
   ArrowRight,
   ChevronRight,
-  Gauge,
   Loader2,
   LockKeyhole,
   Heart,
@@ -47,13 +46,13 @@ import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { RiskToggleConfirmDialog, type PendingRiskToggle } from '@/components/common/RiskToggleConfirmDialog'
 import { riskConfirmDescKey } from '@/lib/risk-toggle'
 import { Switch } from '@/components/ui/switch'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { cn, formatCompactNumber, formatTokensShort, formatBytes, formatPercent } from '@/lib/utils'
+import { cn, formatCompactNumber, formatTokensShort } from '@/lib/utils'
 import { isCredentialLabel, maskWord } from '@/lib/sensitive-word'
 import { groupWordsByIngress, ingressQuery } from '@/lib/ingress-groups'
 import { Hint } from '@/components/common/Hint'
 import { StatCard } from '@/components/patterns/StatCard'
-import { PageHeader } from '@/components/patterns/PageHeader'
 import { toast } from '@/lib/toast'
 import { useI18n } from '@/lib/i18n'
 import { isTauri } from '@/lib/shield-fetch'
@@ -102,24 +101,19 @@ function renderStatValue(v?: string | null) {
 }
 
 /**
- * 迷你趋势图：一条面积折线，不引图表库。
- *
- * 为什么首页需要它：6 张数字卡 + 一堆开关，整页没有任何「视觉主体」，
- * 材质调得再细也只是「干净」。一张横跨的曲线卡能把视线先钉住，
- * 其余信息退成背景 —— 这是「好看」和「不难看」的分界。
+ * 等比趋势图（无 preserveAspectRatio="none"，消除圆点/字体拉伸）+ 悬停读数。
  */
 function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const W = 800
-  const H = 120
-  const pad = { t: 10, r: 8, b: 22, l: 8 }
+  const H = 128
+  const pad = { t: 16, r: 12, b: 24, l: 12 }
   const vals = points.map((p) => p.requests ?? 0)
   const max = Math.max(1, ...vals)
   const n = Math.max(1, vals.length - 1)
-  const x = (i: number) => pad.l + (i / n) * (W - pad.l - pad.r)
+  const x = (i: number) => pad.l + (vals.length === 1 ? (W - pad.l - pad.r) / 2 : (i / n) * (W - pad.l - pad.r))
   const y = (v: number) => pad.t + (1 - v / max) * (H - pad.t - pad.b)
 
-  // Catmull-Rom → 三次贝塞尔：控制点取相邻点的切线（p1 + (p2-p0)/6），
-  // 曲线贴合数据点。用「中点做控制点」会过度圆润，7 个点的日数据会被画成一团软波。
   let path = ''
   if (vals.length > 1) {
     path = `M ${x(0)} ${y(vals[0])}`
@@ -135,38 +129,84 @@ function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
   }
   const area = vals.length > 1 ? `${path} L ${x(vals.length - 1)} ${H - pad.b} L ${x(0)} ${H - pad.b} Z` : ''
   const last = vals.length - 1
+  const activeIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? hoverIdx : last
   const firstLabel = points[0]?.label ?? ''
   const lastLabel = points[last]?.label ?? ''
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="mt-3 block w-full" style={{ height: 120 }} preserveAspectRatio="none">
-      <defs>
-        <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="hsl(var(--primary))" stopOpacity="0.30" />
-          <stop offset="100%" stopColor="hsl(var(--primary))" stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      {area && <path d={area} fill="url(#spark-fill)" />}
-      {path && (
-        <path
-          d={path}
-          fill="none"
-          stroke="hsl(var(--primary))"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-        />
+    <div className="relative mt-2 w-full">
+      {points.length > 0 && activeIdx >= 0 && (
+        <div className="mb-1 flex items-center justify-end gap-2 text-2xs text-muted-foreground tabular-nums">
+          <span>{points[activeIdx]?.label}</span>
+          <span className="font-semibold text-foreground">{(points[activeIdx]?.requests ?? 0).toLocaleString()}</span>
+        </div>
       )}
-      {last >= 0 && (
-        <circle cx={x(last)} cy={y(vals[last])} r="3.5" fill="hsl(var(--primary))" stroke="hsl(var(--card))" strokeWidth="2" vectorEffect="non-scaling-stroke" />
-      )}
-      {/* 首尾日期锚点：没有它，曲线只是「一条好看的线」，看不出覆盖了哪几天 */}
-      <g fill="hsl(var(--muted-foreground))" fontSize="10" fontFamily="inherit">
-        <text x={pad.l} y={H - 6}>{firstLabel}</text>
-        <text x={W - pad.r} y={H - 6} textAnchor="end">{lastLabel}</text>
-      </g>
-    </svg>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="block aspect-[800/128] w-full max-h-[156px]"
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <defs>
+          <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="hsl(var(--primary))" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="hsl(var(--primary))" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <line x1={pad.l} y1={H - pad.b} x2={W - pad.r} y2={H - pad.b} stroke="hsl(var(--border))" strokeOpacity="0.5" strokeWidth="1" />
+        {area && <path d={area} fill="url(#spark-fill)" />}
+        {path && (
+          <path
+            d={path}
+            fill="none"
+            stroke="hsl(var(--primary))"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
+        {activeIdx >= 0 && points.length > 0 && (
+          <>
+            {hoverIdx !== null && (
+              <line
+                x1={x(activeIdx)}
+                y1={pad.t}
+                x2={x(activeIdx)}
+                y2={H - pad.b}
+                stroke="hsl(var(--primary))"
+                strokeOpacity="0.35"
+                strokeDasharray="3 3"
+              />
+            )}
+            <circle
+              cx={x(activeIdx)}
+              cy={y(vals[activeIdx])}
+              r="4.5"
+              fill="hsl(var(--primary))"
+              stroke="hsl(var(--card))"
+              strokeWidth="2"
+            />
+          </>
+        )}
+        {points.map((p, i) => {
+          const sliceW = vals.length > 1 ? (W - pad.l - pad.r) / (vals.length - 1) : W
+          return (
+            <rect
+              key={p.label + i}
+              x={Math.max(0, x(i) - sliceW / 2)}
+              y={0}
+              width={sliceW}
+              height={H}
+              fill="transparent"
+              onMouseEnter={() => setHoverIdx(i)}
+            />
+          )
+        })}
+        <g fill="hsl(var(--muted-foreground))" fontSize="11" fontFamily="inherit">
+          <text x={pad.l} y={H - 5}>{firstLabel}</text>
+          {vals.length > 1 && <text x={W - pad.r} y={H - 5} textAnchor="end">{lastLabel}</text>}
+        </g>
+      </svg>
+    </div>
   )
 }
 
@@ -263,6 +303,7 @@ export default function Dashboard() {
 
   const [pendingRisk, setPendingRisk] = useState<PendingRiskToggle | null>(null)
   const [errDetailOpen, setErrDetailOpen] = useState(false)
+  const [alertsExpanded, setAlertsExpanded] = useState(false)
 
   const performToggle = async (key: string, v: boolean) => {
     if (!cfg) return
@@ -311,10 +352,6 @@ export default function Dashboard() {
   }
 
   const tokensTotal = (stats?.tokens.prompt ?? 0) + (stats?.tokens.completion ?? 0)
-
-  // 前缀保真度：null = 本区间一条 MASK 事件都没有（空库 / 老库刚升级）。
-  // 与「有样本但零改写率 0%」必须分开渲染——前者是没数据，后者是数据很差。
-  const prefix = stats?.prefix ?? null
 
   // 最近事件：合并 MASK/RESTORE 成「一次请求一行」并取最新 10 行（与 Logs 页同口径）。
   // nowSec 与行一起返回：结论里的「进行中 / 未完成」需要它，且必须与筛选用同一个值。
@@ -410,6 +447,16 @@ export default function Dashboard() {
     onClick?: () => void
   }
   const hasAlert = (stats?.alerts ?? 0) > 0
+  const alertSubAll = [
+    { label: t('dash.blocked'), value: Number(stats?.blocked ?? ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.BLOCK?.events ?? 0) },
+    { label: t('dash.restoreFail'), value: Number(stats?.restore_failed ?? 0), title: t('logs.unresolvedHint') },
+    { label: t('dash.errors'), value: Number(((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.ERR?.events ?? 0) },
+    { label: t('dash.respWarn'), value: Number(((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.SCAN_WARN?.events ?? 0) },
+    { label: t('dash.egressNote'), value: Number(stats?.flagged ?? ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.EGRESS_NOTE?.events ?? 0), title: t('dash.egressNoteHint') },
+    { label: t('dash.foreignTokens'), value: Number(stats?.restore_by_status?.foreign ?? 0), title: t('dash.foreignTokensHint') },
+  ]
+  const alertSubVisible = alertSubAll.filter((item) => item.value > 0).slice(0, 3)
+
   const statCards: DashStatCard[] = [
     {
       label: t('dash.reqToday'),
@@ -448,316 +495,323 @@ export default function Dashboard() {
       value: alertNum.compact,
       fullValue: alertNum.full,
       isCompact: alertNum.isCompact,
-      sub: [
-        { label: t('dash.blocked'), value: stats?.blocked ?? ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.BLOCK?.events ?? 0 },
-        { label: t('dash.restoreFail'), value: stats?.restore_failed ?? 0, title: t('logs.unresolvedHint') },
-        { label: t('dash.errors'), value: ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.ERR?.events ?? 0 },
-        { label: t('dash.respWarn'), value: ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.SCAN_WARN?.events ?? 0 },
-        // 复检提示：出口前复检抓到残留、但按「用户第一准则」照常放行的条数。
-        // 2026-12-14 起它不再计入 alerts（改成独立事件类型），这里单独显示 ——
-        // 否则用户只会看到告警数凭空变小，却找不到那批记录去哪了。
-        { label: t('dash.egressNote'), value: stats?.flagged ?? ((stats as Record<string, unknown> | undefined)?.by_type as Record<string, {events:number}> | undefined)?.EGRESS_NOTE?.events ?? 0, title: t('dash.egressNoteHint') },
-        // 外部占位符：本机从未签发过的占位符形态字符串（客户端历史携带 / 文档示例 /
-        // 模型自造）。**既不计入 alerts、也不计入「还原失败」**——本机无论如何都
-        // 还原不了它们，混进还原失败只会让指标长期虚高（实测当天 4 条里 0 条是
-        // 本机签发过的）。恒显示（0 也是值），避免有时有有时无让用户以为漏了。
-        { label: t('dash.foreignTokens'), value: stats?.restore_by_status?.foreign ?? 0, title: t('dash.foreignTokensHint') },
-      ],
+      ...(alertSubVisible.length > 0 ? { sub: alertSubVisible } : { hint: t('dash.noAlertHint') }),
       tone: hasAlert ? 'warning' : undefined,
       to: '/logs',
     },
-    {
-      label: t('dash.tokenToday'),
-      icon: Zap,
-      value: tokenNum.compact,
-      fullValue: tokenNum.full,
-      isCompact: tokenNum.isCompact,
-      hint: `${t('dash.tokenHint')} ${formatTokensShort(stats?.tokens.prompt ?? 0, unitSystem)} · ${formatTokensShort(stats?.tokens.completion ?? 0, unitSystem)}`,
-      hintTitle: `${t('dash.tokenHint')} ${(stats?.tokens.prompt ?? 0).toLocaleString()} · ${(stats?.tokens.completion ?? 0).toLocaleString()}`,
-      to: '/stats',
-    },
-    {
-      // 今日费用估算：按模型价格 × 今日 token 用量估算，未定价模型不计入；
-      // 请求加载中显示破折号，有请求但全部未定价时提示估算不可用（不展示假 0 账单）。
-      label: t('dash.costToday'),
-      icon: Coins,
-      value: !todayCostReady || todayCostUnavailable ? '—' : `$${Number(todayCost || 0).toFixed(4)}`,
-      hint: !todayCostReady ? t('common.loading') : todayCostUnavailable ? t('dash.costUnavailable') : t('dash.costHint'),
-      to: '/stats',
-    },
   ]
 
-  return (
-    <div className="space-y-6">
-      {/* 页面标题：Logs / Settings 都有可见大标题，只有控制台把它藏成 sr-only，
-          于是这一页从状态条直接开始 —— 没有标题层级，整片内容缺一个「从哪读起」。 */}
-      <PageHeader title={t('nav.dashboard')} subtitle={t('dash.subtitle')} />
-      {/* ===== 大状态横幅 ===== */}
-      <div
-        className={cn(
-          // 状态条：单行、中性底，状态靠图标与文案表达。旧版每种状态一个渐变底色
-          // （绿/橙/灰三套），每屏最大的一块颜色被一个「一直在那里」的常驻区占死，
-          // 真正需要颜色的告警反而看不出。
-          'flex flex-wrap items-center gap-4 rounded-xl border border-border bg-card px-4 py-3.5 transition-colors duration-300',
-        )}
-      >
-        <div
-          className={cn(
-            'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg',
-            isStarting || isStopping
-              ? 'bg-warning/10 text-warning-ink'
-              : running && filterOn
-                ? 'bg-primary/10 text-primary-ink'
-                : running
-                  ? 'bg-warning/10 text-warning-ink'
-                  : 'bg-muted text-muted-foreground',
-          )}
-        >
-          {isStarting || isStopping ? (
-            <Loader2 className="h-[18px] w-[18px] animate-spin" />
-          ) : running && filterOn ? (
-            <ShieldCheck className="h-[18px] w-[18px]" />
-          ) : (
-            <ShieldOff className="h-[18px] w-[18px]" />
-          )}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[15px] font-semibold tracking-tight">
-              {isStarting
-                ? t('dash.startingTitle')
-                : isStopping
-                  ? t('layout.stoppingProxy')
-                  : !running
-                    ? t('dash.proxyStoppedTitle')
-                    : filterOn
-                      ? t('dash.filterOn')
-                      : t('dash.filterOff')}
-            </span>
-            {running && !isStarting && (
-              <span className="rounded-md border border-border bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-                {t(`dash.captureMode.${status?.capture_mode ?? 'reverse'}`)}
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-[12px] text-muted-foreground">
-            {isStarting
-              ? t('dash.startingDesc')
-              : running
-                ? (filterOn ? t('dash.maskingDesc') : t('dash.filterOffDesc'))
-                : status?.fallback_mode === 'passthrough'
-                  ? t('dash.passthroughDesc')
-                  : status?.fallback_mode === 'error'
-                    ? t('dash.proxy503')
-                    : t('dash.proxyStopped')}
-          </p>
-        </div>
-        <div className="flex items-center gap-6 text-[13px] text-muted-foreground">
-          <div className="text-right">
-            <div className="flex items-center gap-1 text-base font-semibold tabular-nums text-foreground">
-              <Clock className="h-3.5 w-3.5" />
-              {isStarting ? t('dash.starting') : running ? formatUptime(status?.uptime ?? 0) : '—'}
-            </div>
-            <div className="text-xs">{t('dash.uptime')}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* 趋势焦点卡：整页唯一的「视觉主体」。默认走实底卡片，启用壁纸时由 .has-custom-bg 自动叠加磨砂 */}
-      <Card className="border bg-card shadow-card">
-        <CardContent className="p-6">
-          <div className="flex flex-wrap items-start justify-between gap-6">
-            <div className="min-w-0">
-              <div className="text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
-                {trendDays === 7 ? t('dash.stats7d') : t('dash.stats30d')}
-              </div>
-              <div className="mt-2 flex items-baseline gap-3">
-                <div
-                  className="text-5xl font-bold leading-none tabular-nums tracking-tighter text-foreground"
-                  title={String(trendTotals.requests)}
-                >
-                  {formatCompactNumber(trendTotals.requests, unitSystem).compact}
-                </div>
-                {trendDelta !== null && (
-                  <span
-                    className={cn(
-                      'flex items-center text-sm font-medium tabular-nums',
-                      trendDelta > 0
-                        ? 'text-success-ink'
-                        : trendDelta < 0
-                          ? 'text-destructive-ink'
-                          : 'text-muted-foreground',
-                    )}
-                  >
-                    {trendDelta > 0 ? '↑' : trendDelta < 0 ? '↓' : '·'} {Math.abs(trendDelta)}%
-                  </span>
-                )}
-              </div>
-              <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-primary" />
-                  {t('dash.maskedReq')}{' '}
-                  <b className="font-semibold text-foreground">
-                    {formatCompactNumber(trendTotals.masks, unitSystem).compact}
-                  </b>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-success" />
-                  {t('dash.restored')}{' '}
-                  <b className="font-semibold text-foreground">
-                    {formatCompactNumber(trendTotals.restored, unitSystem).compact}
-                  </b>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-warning" />
-                  {t('dash.alerts')}{' '}
-                  <b
-                    className={cn(
-                      'font-semibold',
-                      trendTotals.alerts > 0 ? 'text-warning-ink' : 'text-foreground',
-                    )}
-                  >
-                    {formatCompactNumber(trendTotals.alerts, unitSystem).compact}
-                  </b>
-                </span>
-              </div>
-            </div>
-          </div>
-          <div className="mt-6">
-            <Sparkline points={trendPoints} />
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* ===== 异常、恢复与引导横幅：统一使用 Alert 原语（一致的圆角、图标、内边距与层级） ===== */}
-      <div className="space-y-2.5 empty:hidden">
-        {status?.ext_token_reject_active && (
-          <Alert
-            variant="warning"
-            action={
-              <Button asChild size="xs" variant="outline" className="border-warning/40 bg-card/80">
-                <Link to="/settings?tab=extension">{t('extAuth.goSettings')}</Link>
+  // 聚合顶部横幅：首屏最多展示 1 条，其余折叠到 +N 展开列表
+  type BannerItem = { id: string; node: React.ReactNode }
+  const banners: BannerItem[] = []
+  if (status?.last_error && !status.auto_recover_fail) {
+    banners.push({
+      id: 'engine-error',
+      node: (
+        <Alert
+          variant="destructive"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="xs" variant="ghost" className="h-7 text-xs text-destructive-ink" onClick={() => setErrDetailOpen((v) => !v)}>
+                <ChevronRight className={cn('mr-0.5 h-3.5 w-3.5 transition-transform', errDetailOpen && 'rotate-90')} />
+                {t('dash.errDetailToggle')}
               </Button>
-            }
-          >
-            <AlertTitle>{t('extAuth.title')}</AlertTitle>
-            <AlertDescription className="text-foreground/85">{t('extAuth.bannerDesc')}</AlertDescription>
-          </Alert>
-        )}
-
-        {status?.last_error && !status.auto_recover_fail && (
-          <Alert
-            variant="destructive"
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="h-7 text-xs text-destructive-ink"
-                  onClick={() => setErrDetailOpen((v) => !v)}
-                >
-                  <ChevronRight className={cn('mr-0.5 h-3.5 w-3.5 transition-transform', errDetailOpen && 'rotate-90')} />
-                  {t('dash.errDetailToggle')}
-                </Button>
-                <Button asChild size="xs" variant="outline" className="h-7 border-destructive/30 bg-card/80">
-                  <Link to="/logs">{t('dash.errViewLogs')}</Link>
-                </Button>
-                <DiagnosticPreviewButton />
-              </div>
-            }
-          >
-            <AlertTitle>{t(classifyEngineErrorKey(status.last_error))}</AlertTitle>
-            <AlertDescription className="text-foreground/85">{t('dash.engineErrorHint')}</AlertDescription>
-            {errDetailOpen && (
-              <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-destructive/20 bg-background/70 p-2.5 font-mono text-2xs text-foreground/90">
-                {status.last_error}
-              </pre>
-            )}
-          </Alert>
-        )}
-
-        {status?.panel_token_env_rejected && (
-          <Alert variant="warning">
-            {t('dash.panelTokenRejected')}
-          </Alert>
-        )}
-
-        {status?.auto_recovered_at && !status.auto_recover_fail && (
-          <Alert variant="success" onClose={() => void dismiss()} closeLabel={t('common.close')}>
-            {tf('dash.autoRecovered', { time: status.auto_recovered_at ? dayjs.unix(status.auto_recovered_at).format('HH:mm:ss') : '—' })}
-          </Alert>
-        )}
-        {status?.auto_recover_fail && (
-          <Alert
-            variant="destructive"
-            onClose={() => void dismiss()}
-            closeLabel={t('common.close')}
-            action={
               <Button asChild size="xs" variant="outline" className="h-7 border-destructive/30 bg-card/80">
                 <Link to="/logs">{t('dash.errViewLogs')}</Link>
               </Button>
-            }
-          >
-            <AlertTitle>{t('dash.autoRecoverFailTitle')}</AlertTitle>
-            <AlertDescription className="whitespace-pre-wrap break-words text-foreground/85">
-              {status.auto_recover_fail}
-            </AlertDescription>
-          </Alert>
-        )}
+              <DiagnosticPreviewButton />
+            </div>
+          }
+        >
+          <AlertTitle>{t(classifyEngineErrorKey(status.last_error))}</AlertTitle>
+          <AlertDescription className="text-foreground/85">{t('dash.engineErrorHint')}</AlertDescription>
+          {errDetailOpen && (
+            <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-destructive/20 bg-background/70 p-2.5 font-mono text-2xs text-foreground/90">
+              {status.last_error}
+            </pre>
+          )}
+        </Alert>
+      ),
+    })
+  }
+  if (status?.auto_recover_fail) {
+    banners.push({
+      id: 'auto-recover-fail',
+      node: (
+        <Alert
+          variant="destructive"
+          onClose={() => void dismiss()}
+          closeLabel={t('common.close')}
+          action={
+            <Button asChild size="xs" variant="outline" className="h-7 border-destructive/30 bg-card/80">
+              <Link to="/logs">{t('dash.errViewLogs')}</Link>
+            </Button>
+          }
+        >
+          <AlertTitle>{t('dash.autoRecoverFailTitle')}</AlertTitle>
+          <AlertDescription className="whitespace-pre-wrap break-words text-foreground/85">
+            {status.auto_recover_fail}
+          </AlertDescription>
+        </Alert>
+      ),
+    })
+  }
+  if (status?.ext_token_reject_active) {
+    banners.push({
+      id: 'ext-token-reject',
+      node: (
+        <Alert
+          variant="warning"
+          action={
+            <Button asChild size="xs" variant="outline" className="border-warning/40 bg-card/80">
+              <Link to="/settings?tab=extension">{t('extAuth.goSettings')}</Link>
+            </Button>
+          }
+        >
+          <AlertTitle>{t('extAuth.title')}</AlertTitle>
+          <AlertDescription className="text-foreground/85">{t('extAuth.bannerDesc')}</AlertDescription>
+        </Alert>
+      ),
+    })
+  }
+  if (status?.panel_token_env_rejected) {
+    banners.push({ id: 'panel-token', node: <Alert variant="warning">{t('dash.panelTokenRejected')}</Alert> })
+  }
+  if (hasWriterIssues) {
+    banners.push({
+      id: 'writer-issue',
+      node: (
+        <Alert variant="warning">
+          <AlertDescription className="text-foreground/90">
+            {t('dash.writerIssue')}
+            {ws.event_writer?.drops ? tf('dash.writerDropped', { n: ws.event_writer.drops }) : ''}
+            {ws.audit_writer?.drops ? ` / ${tf('dash.writerAuditDropped', { n: ws.audit_writer.drops })}` : ''}
+            {ws.event_writer?.dead_letters ? ` / ${tf('dash.writerDead', { n: ws.event_writer.dead_letters })}` : ''}
+            {ws.event_writer?.restarts ? ` / ${tf('dash.writerRestarts', { n: ws.event_writer.restarts })}` : ''}
+            {t('dash.writerLost')}
+          </AlertDescription>
+        </Alert>
+      ),
+    })
+  }
+  if (Boolean(status?.egress_proxy?.enabled) && (status?.egress_proxy_users ?? []).length === 0) {
+    banners.push({
+      id: 'egress-no-user',
+      node: (
+        <Alert
+          variant="warning"
+          action={
+            <Button asChild size="xs" variant="outline" className="border-warning/40 bg-card/80">
+              <Link to="/settings">{t('settings.clients.goToEgressSetting')}</Link>
+            </Button>
+          }
+        >
+          {t('dash.egressNoUserNotice')}
+        </Alert>
+      ),
+    })
+  }
+  if (!status?.egress_proxy?.enabled && (status?.egress_proxy_users ?? []).length > 0) {
+    banners.push({
+      id: 'egress-unconfigured',
+      node: (
+        <Alert
+          variant="warning"
+          action={
+            <Button asChild size="xs" variant="outline" className="border-warning/40 bg-card/80">
+              <Link to="/settings">{t('settings.clients.goToEgressSetting')}</Link>
+            </Button>
+          }
+        >
+          {tf('dash.egressNotConfiguredNotice', { list: status!.egress_proxy_users.join(lang === 'en' ? ', ' : '、') })}
+        </Alert>
+      ),
+    })
+  }
+  if (status?.auto_recovered_at && !status.auto_recover_fail) {
+    banners.push({
+      id: 'auto-recovered',
+      node: (
+        <Alert variant="success" onClose={() => void dismiss()} closeLabel={t('common.close')}>
+          {tf('dash.autoRecovered', { time: status.auto_recovered_at ? dayjs.unix(status.auto_recovered_at).format('HH:mm:ss') : '—' })}
+        </Alert>
+      ),
+    })
+  }
+  if (status?.wizard_recommended) {
+    banners.push({
+      id: 'wizard',
+      node: (
+        <Alert
+          variant="info"
+          icon={<span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span>}
+          onClose={dismissWizard}
+          closeLabel={t('common.close')}
+          action={
+            <Button asChild size="xs" variant="outline" className="border-primary/30 bg-card/80">
+              <Link to="/clients">{t('dash.goConfig')}</Link>
+            </Button>
+          }
+        >
+          <AlertTitle>{t('dash.wizardTitle')}</AlertTitle>
+          <AlertDescription className="text-foreground/80">{t('dash.wizardSteps')}</AlertDescription>
+        </Alert>
+      ),
+    })
+  }
 
-        {status?.wizard_recommended && (
-          <Alert
-            variant="info"
-            icon={<span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span>}
-            onClose={dismissWizard}
-            closeLabel={t('common.close')}
-            action={
-              <Button asChild size="xs" variant="outline" className="border-primary/30 bg-card/80">
-                <Link to="/clients">{t('dash.goConfig')}</Link>
-              </Button>
-            }
-          >
-            <AlertTitle>{t('dash.wizardTitle')}</AlertTitle>
-            <AlertDescription className="text-foreground/80">{t('dash.wizardSteps')}</AlertDescription>
-          </Alert>
-        )}
-
-        {hasWriterIssues && (
-          <Alert variant="warning">
-            <AlertDescription className="text-foreground/90">
-              {t('dash.writerIssue')}
-              {ws.event_writer?.drops ? tf('dash.writerDropped', { n: ws.event_writer.drops }) : ''}
-              {ws.audit_writer?.drops ? ` / ${tf('dash.writerAuditDropped', { n: ws.audit_writer.drops })}` : ''}
-              {ws.event_writer?.dead_letters ? ` / ${tf('dash.writerDead', { n: ws.event_writer.dead_letters })}` : ''}
-              {ws.event_writer?.restarts ? ` / ${tf('dash.writerRestarts', { n: ws.event_writer.restarts })}` : ''}
-              {t('dash.writerLost')}
-            </AlertDescription>
-          </Alert>
-        )}
-      </div>
-
-      {/* ===== 统计概览：去掉灰框套娃，标题 + 分段筛选直接作为通透工具栏 ===== */}
-      <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <Activity className="h-4 w-4 text-primary-ink" />
-          {statsRange === 'today' ? t('dash.statsToday') : statsRange === '7d' ? t('dash.stats7d') : t('dash.stats30d')}
-        </h2>
-        <div className="flex items-center gap-0.5 rounded-xl bg-muted/80 p-1 text-xs">
-          {([['today', t('dash.today')], ['7d', t('dash.7d')], ['30d', t('dash.30d')]] as const).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setStatsRange(k)}
-              className={cn('rounded-lg px-3 py-1 font-medium transition-all duration-150', statsRange === k ? 'bg-card text-foreground shadow-sm dark:bg-secondary' : 'text-muted-foreground hover:text-foreground')}
-            >
-              {label}
-            </button>
-          ))}
+  return (
+    <div className="space-y-5">
+      {/* ===== 聚合顶部提示：最多展示 1 条，其余折叠为 +N ===== */}
+      {banners.length > 0 && (
+        <div className="space-y-2">
+          {banners[0].node}
+          {banners.length > 1 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setAlertsExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/70 px-2.5 py-0.5 text-2xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <ChevronRight className={cn('h-3 w-3 transition-transform', alertsExpanded && 'rotate-90')} />
+                {alertsExpanded ? t('dash.collapseAlerts') : tf('dash.moreAlerts', { n: banners.length - 1 })}
+              </button>
+              {alertsExpanded && (
+                <div className="mt-2 space-y-2">
+                  {banners.slice(1).map((b) => (
+                    <div key={b.id}>{b.node}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
-      </div>
-      {/* 6 卡：窄屏 2 列、中屏 3 列，≥1536px 一行 6 列 */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+      )}
+
+      {/* ===== Hero 态势焦点卡（唯一 .hero-glass）：融合状态 + 统一时间切换 + 等比 Sparkline ===== */}
+      <Card className="hero-glass overflow-hidden border bg-card shadow-card">
+        <CardContent className="p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            {/* 左侧：状态与趋势主读数 */}
+            <div className="min-w-0 flex-1 space-y-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div
+                  className={cn(
+                    'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                    isStarting || isStopping
+                      ? 'bg-warning/12 text-warning-ink'
+                      : running && filterOn
+                        ? 'bg-primary/12 text-primary-ink'
+                        : running
+                          ? 'bg-warning/12 text-warning-ink'
+                          : 'bg-muted text-muted-foreground',
+                  )}
+                >
+                  {isStarting || isStopping ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : running && filterOn ? (
+                    <ShieldCheck className="h-4 w-4" />
+                  ) : (
+                    <ShieldOff className="h-4 w-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[14px] font-semibold tracking-tight text-foreground">
+                      {isStarting
+                        ? t('dash.startingTitle')
+                        : isStopping
+                          ? t('layout.stoppingProxy')
+                          : !running
+                            ? t('dash.proxyStoppedTitle')
+                            : filterOn
+                              ? t('dash.filterOn')
+                              : t('dash.filterOff')}
+                    </span>
+                    {running && !isStarting && (
+                      <span className="rounded-md border border-border/70 bg-inset px-1.5 py-px text-micro font-medium text-muted-foreground">
+                        {t(`dash.captureMode.${status?.capture_mode ?? 'reverse'}`)}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1 text-2xs tabular-nums text-muted-foreground">
+                      <Clock className="h-3 w-3" />
+                      {isStarting ? t('dash.starting') : running ? formatUptime(status?.uptime ?? 0) : '—'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-baseline gap-3">
+                  <div
+                    className="text-4xl font-bold leading-none tabular-nums tracking-tighter text-foreground sm:text-[42px]"
+                    title={String(trendTotals.requests)}
+                  >
+                    {formatCompactNumber(trendTotals.requests, unitSystem).compact}
+                  </div>
+                  {trendDelta !== null && (
+                    <span
+                      className={cn(
+                        'text-xs font-semibold tabular-nums',
+                        trendDelta > 0
+                          ? 'text-success-ink'
+                          : trendDelta < 0
+                            ? 'text-destructive-ink'
+                            : 'text-muted-foreground',
+                      )}
+                    >
+                      {trendDelta > 0 ? '↑' : trendDelta < 0 ? '↓' : '·'} {Math.abs(trendDelta)}%
+                    </span>
+                  )}
+                  <span className="text-2xs font-medium text-muted-foreground">
+                    {trendDays === 7 ? t('dash.stats7d') : t('dash.stats30d')}
+                  </span>
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Zap className="h-3 w-3 text-muted-foreground" />
+                    {t('dash.tokenToday')}{' '}
+                    <b className="font-semibold tabular-nums text-foreground" title={`${tokensTotal.toLocaleString()}`}>
+                      {tokenNum.compact}
+                    </b>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Coins className="h-3 w-3 text-muted-foreground" />
+                    {t('dash.costToday')}{' '}
+                    <b className="font-semibold tabular-nums text-foreground">
+                      {!todayCostReady || todayCostUnavailable ? '—' : `$${Number(todayCost || 0).toFixed(4)}`}
+                    </b>
+                  </span>
+                  {Boolean(status?.egress_proxy?.enabled) && (status?.egress_proxy_users ?? []).length > 0 && (
+                    <span className="inline-flex items-center gap-1.5 text-warning-ink">
+                      <Globe className="h-3 w-3" />
+                      {t('dash.egressOn')}{status!.egress_proxy_users.join(lang === 'en' ? ', ' : '、')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 右侧：全页唯一时间区间切换 */}
+            <SegmentedControl
+              size="sm"
+              ariaLabel={t('dash.statsToday')}
+              value={statsRange}
+              onChange={(v) => setStatsRange(v)}
+              options={[
+                { value: 'today', label: t('dash.today') },
+                { value: '7d', label: t('dash.7d') },
+                { value: '30d', label: t('dash.30d') },
+              ]}
+            />
+          </div>
+
+          <Sparkline points={trendPoints} />
+        </CardContent>
+      </Card>
+
+      {/* ===== 4 张等高核心 KPI 卡 ===== */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {statCards.map((c) => {
           const interactive = !!(c.to || c.onClick)
           const card = (
@@ -780,10 +834,8 @@ export default function Dashboard() {
             : <div key={c.label} className="h-full">{card}</div>
         })}
       </div>
-      </section>
 
-      {/* 赞助软文案：用户在这里看到的数字是「我自己被保护了多少」，是有付费感的时刻。
-          刻意不用弹窗、不抢视觉 —— 一行小字 + 一个文字按钮，看不到就看不到。 */}
+      {/* 赞助软文案 */}
       {(stats?.masked_items ?? 0) >= 100 && (
         <div className="flex flex-wrap items-center gap-2 px-1 text-2xs text-muted-foreground">
           <Heart className="h-3.5 w-3.5 shrink-0 text-rose-500" />
@@ -803,397 +855,218 @@ export default function Dashboard() {
         </div>
       )}
       <SponsorDialog open={sponsorOpen} onOpenChange={setSponsorOpen} />
-
-      {/* 前缀保真度：MASK 事件三个诊断字段（body_rewritten / first_diff_byte /
-          suffix_reused）的聚合，用来回答「上游缓存命中率掉了，是我们改了请求
-          字节还是上游自己 miss」。刻意**不塞进上面那个 6 卡网格**——它的列数
-          （2/3/6）是按 6 张卡调过的，第 7 张在 ≥1536px 宽屏上会单独落一行。
-          第一列分母是 masks（全部样本）；第二、三列分母是 rewritten（改写过的
-          请求）——`suffix_reused` 与 `first_diff_byte` 都只在回写分支才有意义，
-          零改写透传的请求没签发票据、也没有差异位，用 masks 当分母会把指标
-          稀释成「复用机制没生效」（实测 100 次请求 10 次命中、8 次复用，
-          用 masks 显示 8%，真实是 80%）。
-          `prefix` 为 null 时按 mask_events 区分两种「没有数据」：区间内压根没
-          请求 vs 有请求但都早于该统计上线（升级当天就是后者，不能说成「脱敏
-          没生效」）。 */}
-      {/* 前缀保真度：进阶诊断指标默认折叠，保留完整数据与提示但不占首屏视觉重心 */}
-      <Card className="overflow-hidden border bg-card shadow-card">
-        <details className="group">
-          <summary className="flex cursor-pointer flex-wrap items-center gap-3 p-4 transition-colors hover:bg-muted/30">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-              <Gauge className="h-[18px] w-[18px]" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-[13px] font-semibold leading-5 text-foreground">
-                <span>{t('dash.prefixToggleTitle')}</span>
-                <Hint text={t('dash.prefixFidelityTooltip')} />
-              </div>
-              <div className="text-2xs font-medium text-muted-foreground">{t('dash.prefixHint')}</div>
-            </div>
-            {prefix && (
-              <span className="shrink-0 rounded-full border border-border bg-muted px-2.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                {tf('dash.prefixSamples', { n: prefix.masks.toLocaleString() })}
-              </span>
-            )}
-            <ChevronRight className="chev h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200" />
-          </summary>
-          <div className="px-4 pb-4">
-            <div className="grid grid-cols-3 gap-3 border-t pt-4">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
-                <span className="truncate">{t('dash.prefixClean')}</span>
-                <Hint text={t('dash.prefixCleanTooltip')} />
-              </div>
-              <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
-                {prefix ? formatPercent(prefix.clean_rate, 1, { isNotFull: prefix.clean < prefix.masks }) : '—'}
-              </div>
-              <div className="truncate text-2xs text-muted-foreground">
-                {prefix
-                  ? `${prefix.clean.toLocaleString()} / ${prefix.masks.toLocaleString()}`
-                  : (stats?.mask_events ?? 0) > 0
-                    ? t('dash.prefixNoSamples')
-                    : t('dash.prefixNoData')}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
-                <span className="truncate">{t('dash.prefixReuse')}</span>
-                <Hint text={t('dash.prefixReuseTooltip')} />
-              </div>
-              <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
-                {prefix?.reuse_rate != null
-                  ? formatPercent(prefix.reuse_rate, 1, {
-                      isNotFull: prefix.rewritten > 0 && prefix.suffix_reused < prefix.rewritten,
-                    })
-                  : '—'}
-              </div>
-              <div className="truncate text-2xs text-muted-foreground">
-                {prefix
-                  ? prefix.rewritten > 0
-                    ? `${prefix.suffix_reused.toLocaleString()} / ${prefix.rewritten.toLocaleString()}`
-                    : t('dash.prefixNoPlaceholder')
-                  : '—'}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1 text-2xs font-medium text-muted-foreground">
-                <span className="truncate">{t('dash.prefixDiff')}</span>
-                <Hint
-                  text={t('dash.prefixDiffTooltip')}
-                  content={
-                    <>
-                      <div>{t('dash.prefixDiffTooltip')}</div>
-                      {prefix?.avg_first_diff != null && (
-                        <div className="mt-1 border-t border-border pt-1 text-2xs text-muted-foreground">
-                          {tf('dash.prefixDiffExact', { n: prefix.avg_first_diff.toLocaleString() })}
-                        </div>
-                      )}
-                    </>
-                  }
-                />
-              </div>
-              <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
-                {prefix?.avg_first_diff != null ? formatBytes(prefix.avg_first_diff) : '—'}
-              </div>
-              <div className="truncate text-2xs text-muted-foreground">
-                {prefix
-                  ? prefix.rewritten > 0
-                    ? `${prefix.diff_samples.toLocaleString()} / ${prefix.rewritten.toLocaleString()}`
-                    : t('dash.prefixNoRewrite')
-                  : '—'}
-              </div>
-            </div>
-            </div>
-          </div>
-        </details>
-      </Card>
-
       <RiskToggleConfirmDialog pending={pendingRisk} onClose={() => setPendingRisk(null)} />
 
-{/* 核心安全防护策略 */}
-<Card className="overflow-hidden border bg-card shadow-card">
-          <div className="flex items-center justify-between border-b p-4">
-            <h3 className="flex items-center gap-2 text-[15px] font-semibold">
-              <ShieldCheck className="h-[18px] w-[18px] text-muted-foreground" />
-              {t('dash.security')}
-            </h3>
-            <span className="flex items-center gap-1.5 rounded-md border border-border bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-              <span className="h-1.5 w-1.5 rounded-full bg-success" />
-              {t('dash.live')}
-            </span>
+      {/* ===== 8:4 非对称双栏：左最近事件 6 列 / 右快捷策略 + 活跃客户端 ===== */}
+      <div className="grid gap-4 lg:grid-cols-12">
+        <Card className="overflow-hidden border bg-card shadow-card lg:col-span-8">
+          <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-[14px] font-semibold text-foreground">{t('dash.recentLogs')}</h2>
+              <span className="rounded-full border border-border/60 bg-inset px-2 py-px font-mono text-micro text-muted-foreground">{t('dash.livePush')}</span>
+            </div>
+            <Link to="/logs" className="flex items-center gap-1 text-xs font-semibold text-primary-ink hover:underline">
+              {t('dash.viewAll')} <ArrowRight className="h-3 w-3" />
+            </Link>
           </div>
-          <CardContent className="space-y-3.5 p-4">
-            {([
-              ['fail_closed', t('dash.failClosed'), t('dash.failClosedDesc')],
-              ['response_scan', t('dash.respScan'), t('dash.respScanDesc')],
-            ] as [string, string, string][]).map(([k, title, desc]) => (
-              <label key={k} className="flex cursor-pointer select-none items-center justify-between border-t pt-3.5 first:border-t-0 first:pt-0 transition-colors hover:text-foreground">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-sm font-semibold">{title}</span>
-                  <Hint text={desc} />
-                </div>
-                <Switch
-                  checked={Boolean((status as Record<string, unknown> | undefined)?.[k])}
-                  onCheckedChange={(v) => toggle(k, v)}
-                  className="scale-90"
-                />
-              </label>
-            ))}
-            {/* 自启 */}
-            {([
-              ['autostart', t('dash.autostart'), t('dash.autostartDesc')],
-              ['auto_start_proxy', t('dash.autoStartProxy'), t('dash.autoStartProxyDesc')],
-            ] as [string, string, string][]).map(([k, title, desc]) => (
-              <label key={k} className="flex cursor-pointer select-none items-center justify-between border-t pt-3.5 transition-colors hover:text-foreground">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-sm font-semibold">{title}</span>
-                  <Hint text={desc} />
-                </div>
-                <Switch
-                  checked={Boolean((status as Record<string, unknown> | undefined)?.[k])}
-                  onCheckedChange={(v) => toggle(k, v)}
-                  className="scale-90"
-                />
-              </label>
-            ))}
-          </CardContent>
+          <div className="overflow-x-auto">
+            <Table className="w-full text-sm">
+              <TableHeader>
+                <TableRow className="border-b border-border/60 bg-inset">
+                  <TableHead className="w-[70px] px-3 py-2 text-left text-2xs font-medium text-muted-foreground">{t('logs.colTime')}</TableHead>
+                  <TableHead className="w-[88px] px-3 py-2 text-left text-2xs font-medium text-muted-foreground">{t('logs.colResult')}</TableHead>
+                  <TableHead className="w-[90px] px-3 py-2 text-left text-2xs font-medium text-muted-foreground">{t('logs.colUpstream')}</TableHead>
+                  <TableHead className="min-w-[140px] px-3 py-2 text-left text-2xs font-medium text-muted-foreground">{t('logs.colModel')}</TableHead>
+                  <TableHead className="w-[120px] px-3 py-2 text-left text-2xs font-medium text-muted-foreground">{t('logs.colSummary')}</TableHead>
+                  <TableHead className="w-[78px] px-3 py-2 text-right text-2xs font-medium text-muted-foreground">{t('logs.colDuration')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {recentMerged.map((e) => (
+                  <TableRow
+                    key={e.seq}
+                    className="cursor-pointer border-b border-border/40 text-[13px] transition-colors hover:bg-foreground/[0.04]"
+                    onClick={() => { setDetailSeq(e._detailSeq ?? e.seq); setDetailOpen(true) }}
+                  >
+                    <TableCell className="whitespace-nowrap px-3 py-2 tabular-nums text-2xs text-muted-foreground">
+                      <div className="flex flex-col leading-tight">
+                        <span>{e.ts ? dayjs(e.ts * 1000).format('HH:mm:ss') : '—'}</span>
+                        <span className="opacity-65">{e.ts ? dayjs(e.ts * 1000).format('MM-DD') : ''}</span>
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 py-2">
+                      <span className="flex items-center gap-1.5">
+                        <span className="shrink-0" title={t(EVENT_TYPE_META[e.type]?.labelKey ?? e.type)}>
+                          <EventTypeIcon type={e.type} className="h-3 w-3 opacity-60" />
+                        </span>
+                        <OutcomeBadge outcome={deriveOutcome(e, nowSec)} />
+                      </span>
+                    </TableCell>
+                    <TableCell className="max-w-[110px] truncate px-3 py-2 text-xs text-muted-foreground" title={String(e.upstream || e.client_app || '')}>
+                      <span className="flex items-center gap-1">
+                        {e.ingress === 'ext' && <Globe className="h-3 w-3 shrink-0 text-primary-ink" />}
+                        <span className="min-w-0 truncate">{String(e.upstream || e.client_app || '—')}</span>
+                      </span>
+                    </TableCell>
+                    <TableCell className="max-w-[180px] px-3 py-2 font-mono text-2xs" title={`${e.host ?? ''}${e.path ?? ''}${e.model ? `\n${tf('logs.modelIn', { m: e.model })}` : ''}`}>
+                      <div className="flex items-center gap-1.5 truncate">
+                        <span className="truncate">{e.model || (e.upstream ? '—' : e.host) || '—'}</span>
+                        {e.http_status && (
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              'shrink-0 px-1 py-0 font-mono text-micro',
+                              e.http_status >= 400
+                                ? 'border-destructive/30 bg-destructive/10 text-destructive-ink'
+                                : e.http_status >= 200 && e.http_status < 300
+                                  ? 'border-success/30 bg-success/10 text-success-ink'
+                                  : 'border-warning/30 bg-warning/10 text-warning-ink',
+                            )}
+                          >
+                            {e.http_status}
+                          </Badge>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 py-2 text-xs">
+                      {((e.count ?? 0) > 0 || (e.restored ?? 0) > 0 || (e.unresolved ?? 0) > 0 || (e.degraded ?? 0) > 0) ? (
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          {(e.count ?? 0) > 0 && <span className="text-primary-ink">{t('logs.colMasked')} {e.count}</span>}
+                          {(e.restored ?? 0) > 0 && <span className="text-success-ink">{t('logs.colRestored')} {e.restored}</span>}
+                          {(e.unresolved ?? 0) > 0 && <span className="text-warning-ink" title={t('logs.unresolvedHint')}>{t('logs.colUnresolved')} {e.unresolved}</span>}
+                          {(e.degraded ?? 0) > 0 && <span className="text-muted-foreground" title={t('logs.degradedHint')}>{t('logs.colDegraded')} {e.degraded}</span>}
+                        </span>
+                      ) : statusText(e) ? (
+                        <span className="truncate text-2xs text-muted-foreground" title={statusText(e) ?? ''}>{statusText(e)}</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-2xs text-muted-foreground">
+                      <div className="flex flex-col items-end leading-tight">
+                        <span>
+                          {(e.total_ms ?? e.upstream_ms) != null
+                            ? fmtMs(e.total_ms ?? e.upstream_ms)
+                            : e.mask_ms != null
+                              ? tf('logs.durMask', { v: fmtMs(e.mask_ms) })
+                              : '—'}
+                        </span>
+                        {e.cost_usd != null && e.cost_usd > 0 && (
+                          <span className="text-success-ink">${e.cost_usd.toFixed(4)}</span>
+                        )}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {recentMerged.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
+                      {t('dash.noEvents')}
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </div>
         </Card>
 
-      {/* ===== 最近事件表格（与 Logs 页列对齐）===== */}
-      <Card className="overflow-hidden border bg-card shadow-card">
-        <div className="flex items-center justify-between border-b bg-muted/20 p-5">
-          <div className="flex items-center gap-3">
-            <h3 className="text-base font-bold">{t('dash.recentLogs')}</h3>
-            <span className="rounded-full border bg-secondary px-2 py-0.5 font-mono text-2xs text-muted-foreground">{t('dash.livePush')}</span>
-          </div>
-          <Link to="/logs" className="flex items-center gap-1 text-sm font-semibold text-primary-ink hover:underline">
-            {t('dash.viewAll')} <ArrowRight className="h-3.5 w-3.5" />
-          </Link>
-        </div>
-        <div className="overflow-x-auto">
-          <Table className="w-full text-sm">
-            <TableHeader>
-              <TableRow className="border-b bg-muted/50">
-                <TableHead className="w-[68px] py-2.5 px-4 text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colTime')}</TableHead>
-                <TableHead className="w-[92px] py-2.5 px-4 text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colResult')}</TableHead>
-                <TableHead className="w-[88px] py-2.5 px-4 text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colUpstream')}</TableHead>
-                <TableHead className="min-w-[200px] py-2.5 px-4 text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colModel')}</TableHead>
-                <TableHead className="w-[140px] min-w-[120px] py-2.5 px-4 text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colSummary')}</TableHead>
-                <TableHead className="w-[56px] py-2.5 px-4 text-center text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colStatus')}</TableHead>
-                <TableHead className="w-[58px] py-2.5 px-4 text-right text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colDuration')}</TableHead>
-                <TableHead className="w-[64px] py-2.5 px-4 text-right text-xs font-medium uppercase tracking-wider text-muted-foreground">{t('logs.colCost')}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {recentMerged.map((e) => (
-                <TableRow key={e.seq} className="cursor-pointer border-b text-[13px] transition-colors hover:bg-muted/40" onClick={() => { setDetailSeq(e._detailSeq ?? e.seq); setDetailOpen(true) }}>
-                  <TableCell className="py-2.5 px-4 whitespace-nowrap tabular-nums text-xs text-muted-foreground">
-                    <div className="flex flex-col leading-tight">
-                      <span>{e.ts ? dayjs(e.ts * 1000).format('MM-DD') : '—'}</span>
-                      <span className="opacity-70">{e.ts ? dayjs(e.ts * 1000).format('HH:mm:ss') : ''}</span>
-                    </div>
-                  </TableCell>
-                  <TableCell className="py-2.5 px-4">
-                    {/* 结论（与 Logs 页同一列语义）：事件类型降为左侧小图标，悬停可看 */}
-                    <span className="flex items-center gap-1.5">
-                      <span className="shrink-0" title={t(EVENT_TYPE_META[e.type]?.labelKey ?? e.type)}>
-                        <EventTypeIcon type={e.type} className="h-3 w-3 opacity-60" />
-                      </span>
-                      <OutcomeBadge outcome={deriveOutcome(e, nowSec)} />
-                    </span>
-                  </TableCell>
-                  {/* 上游：优先配置名 upstream，client_app（进程探测）仅作缺失回退；扩展流量加小徽标 */}
-                  <TableCell className="py-2.5 px-4 truncate text-xs text-muted-foreground" title={String(e.upstream || e.client_app || '')}>
-                    <span className="flex items-center gap-1">
-                      {e.ingress === 'ext' && <Globe className="h-3 w-3 shrink-0 text-primary-ink" />}
-                      <span className="min-w-0 truncate">{String(e.upstream || e.client_app || '—')}</span>
-                    </span>
-                  </TableCell>
-                  {/* 模型：完整 host/path 放 title（悬停可见），列只展示模型名 */}
-                  <TableCell className="py-2.5 px-4 font-mono text-2xs" title={`${e.host ?? ''}${e.path ?? ''}${e.model ? `\n${tf('logs.modelIn', { m: e.model })}` : ''}`}>
-                    <div className="flex items-center gap-1.5 truncate">
-                      <span className="truncate">{e.model || (e.upstream ? '—' : e.host) || '—'}</span>
-                      {e.stream_actual && (
-                        <span className="shrink-0 rounded bg-muted/60 px-1 py-0.5 font-mono text-2xs text-muted-foreground">
-                          {e.stream_actual === 'stream' ? t('logs.streaming') : t('logs.whole')}
-                        </span>
-                      )}
-                    </div>
-                  </TableCell>
-                  {/* 脱敏/还原/未还原/兜底：与 Logs 页口径完全对齐（未还原用琥珀告警，兜底用中性） */}
-                  <TableCell className="py-2.5 px-4 text-xs">
-                    {((e.count ?? 0) > 0 || (e.restored ?? 0) > 0 || (e.unresolved ?? 0) > 0 || (e.degraded ?? 0) > 0) ? (
-                      <span className="flex items-center gap-1.5">
-                        {(e.count ?? 0) > 0 && <span className="text-primary-ink">{t('logs.colMasked')} {e.count}</span>}
-                        {(e.restored ?? 0) > 0 && <span className="text-success-ink">{t('logs.colRestored')} {e.restored}</span>}
-                        {(e.unresolved ?? 0) > 0 && <span className="text-warning-ink" title={t('logs.unresolvedHint')}>{t('logs.colUnresolved')} {e.unresolved}</span>}
-                        {(e.degraded ?? 0) > 0 && <span className="text-muted-foreground" title={t('logs.degradedHint')}>{t('logs.colDegraded')} {e.degraded}</span>}
-                      </span>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                  {/* 状态：http_status 状态码或终态归因/status 语义（与 Logs 页同口径） */}
-                  <TableCell className="py-2.5 px-4 text-center">
-                    {e.http_status ? (
-                      <Badge
-                        variant="outline"
+        <div className="space-y-4 lg:col-span-4">
+          {/* 快捷防护策略（原生 sm Switch，告别 scale-90） */}
+          <Card className="overflow-hidden border bg-card shadow-card">
+            <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
+              <h2 className="flex items-center gap-2 text-[14px] font-semibold">
+                <ShieldCheck className="h-4 w-4 text-primary-ink" />
+                {t('dash.security')}
+              </h2>
+              <span className="flex items-center gap-1.5 rounded-full border border-border/60 bg-inset px-2 py-px text-micro font-medium text-muted-foreground">
+                <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                {t('dash.live')}
+              </span>
+            </div>
+            <CardContent className="space-y-0 p-0">
+              {([
+                ['fail_closed', t('dash.failClosed'), t('dash.failClosedDesc')],
+                ['response_scan', t('dash.respScan'), t('dash.respScanDesc')],
+                ['autostart', t('dash.autostart'), t('dash.autostartDesc')],
+                ['auto_start_proxy', t('dash.autoStartProxy'), t('dash.autoStartProxyDesc')],
+              ] as [string, string, string][]).map(([k, title, desc]) => (
+                <label
+                  key={k}
+                  className="flex cursor-pointer select-none items-center justify-between border-t border-border/50 px-4 py-3 transition-colors first:border-t-0 hover:bg-foreground/[0.03]"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5 pr-2">
+                    <span className="truncate text-[13px] font-medium">{title}</span>
+                    <Hint text={desc} />
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={Boolean((status as Record<string, unknown> | undefined)?.[k])}
+                    onCheckedChange={(v) => toggle(k, v)}
+                  />
+                </label>
+              ))}
+            </CardContent>
+          </Card>
+
+          {/* 活跃客户端简表 */}
+          <Card className="overflow-hidden border bg-card shadow-card">
+            <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
+              <h2 className="text-[14px] font-semibold">{t('dash.clientsTitle')}</h2>
+              <Link to="/clients" className="text-xs font-medium text-primary-ink hover:underline">
+                {t('dash.viewAll')}
+              </Link>
+            </div>
+            <CardContent className="p-2">
+              {(status?.upstream_ports ?? []).length > 0 ? (
+                <div className="space-y-1">
+                  {(status?.upstream_ports ?? []).map((u) => (
+                    <div
+                      key={u.port}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-foreground">{u.name || `:${u.port}`}</div>
+                        <div className="truncate font-mono text-micro text-muted-foreground">:{u.port}</div>
+                      </div>
+                      <span
                         className={cn(
-                          'px-1 py-0 text-2xs font-mono',
-                          e.http_status >= 400
-                            ? 'border-destructive/30 bg-destructive/10 text-destructive-ink'
-                            : e.http_status >= 200 && e.http_status < 300
-                              ? 'border-success/30 bg-success/10 text-success-ink'
-                              : 'border-warning/30 bg-warning/10 text-warning-ink',
+                          'flex shrink-0 items-center gap-1 rounded-full border px-2 py-px text-micro font-medium',
+                          u.listening
+                            ? 'border-success/30 bg-success/10 text-success-ink'
+                            : 'border-border/60 text-muted-foreground',
                         )}
                       >
-                        {e.http_status}
-                      </Badge>
-                    ) : statusText(e) ? (
-                      <span className="truncate text-2xs text-muted-foreground" title={statusText(e) ?? ''}>
-                        {statusText(e)}
+                        <span className={cn('h-1.5 w-1.5 rounded-full', u.listening ? 'bg-success' : 'bg-muted-foreground')} />
+                        {u.listening ? t('common.running') : t('common.stopped')}
                       </span>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                  {/* 耗时：端到端优先；只有脱敏耗时时显式标注口径（与 Logs 页同口径） */}
-                  <TableCell className="py-2.5 px-4 text-right tabular-nums text-xs text-muted-foreground">
-                    {(e.total_ms ?? e.upstream_ms) != null ? (
-                      <span title={t('logs.durE2eHint')}>{fmtMs(e.total_ms ?? e.upstream_ms)}</span>
-                    ) : e.mask_ms != null ? (
-                      <span className="text-muted-foreground" title={t('logs.durMaskHint')}>
-                        {tf('logs.durMask', { v: fmtMs(e.mask_ms) })}
-                      </span>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                  {/* 费用：RESTORE 事件由后端按 model×usage 估算，与 Logs 页口径一致 */}
-                  <TableCell className="py-2.5 px-4 text-right tabular-nums text-2xs">
-                    {e.cost_usd != null && e.cost_usd > 0 ? (
-                      <span className="text-success-ink">${e.cost_usd.toFixed(4)}</span>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {recentMerged.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={8} className="py-10 text-center text-sm text-muted-foreground">
-                    {t('dash.noEvents')}
-                  </TableCell>
-                </TableRow>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="py-6 text-center text-xs text-muted-foreground">{t('dash.noClients')}</p>
               )}
-            </TableBody>
-          </Table>
+            </CardContent>
+          </Card>
         </div>
-      </Card>
+      </div>
 
       {/* logMode 必须传：最小记录模式下详情弹窗要说明「明细未落盘」，
           不传的话那一排只剩类别名的卡片看起来就是坏了 */}
       <EventDetailDialog open={detailOpen} onOpenChange={setDetailOpen} seq={detailSeq}
         logMode={(cfg?.log_mode as 'summary' | 'detailed' | undefined) ?? undefined} />
 
-      {/* ===== 客户端上游卡片 ===== */}
-      <div>
-        <h2 className="mb-3 text-[13px] font-semibold text-muted-foreground">{t('dash.clientsTitle')}</h2>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {(status?.upstream_ports ?? []).map((u) => (
-            <Card
-              key={u.port}
-              className="border bg-card shadow-card transition-all duration-200 hover:-translate-y-0.5 hover:shadow-card-hover"
-            >
-              <CardContent className="p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-[15px] font-semibold">{u.name || `:${u.port}`}</span>
-                  <span
-                    className={cn(
-                      'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium',
-                      u.listening
-                        ? 'border-success/30 bg-success/10 text-success-ink'
-                        : 'border-border text-muted-foreground',
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'h-1.5 w-1.5 rounded-full',
-                        u.listening
-                          ? 'bg-success'
-                          : 'bg-muted-foreground',
-                      )}
-                    />
-                    {u.listening ? t('common.running') : t('common.stopped')}
-                  </span>
-                </div>
-                <div className="mt-3 space-y-1.5 text-[13px]">
-                  <div className="flex items-center gap-2">
-                    <span className="w-9 shrink-0 text-muted-foreground">{t('dash.port')}</span>
-                    <code className="rounded-md bg-muted/80 px-1.5 py-0.5 font-mono text-xs">{u.port}</code>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-9 shrink-0 text-muted-foreground">{t('dash.target')}</span>
-                    <code className="truncate font-mono text-xs text-muted-foreground">{u.target}</code>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
-          {(status?.upstream_ports ?? []).length === 0 && (
-            <Card className="border bg-card shadow-card">
-              <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                {t('dash.noClients')}
-              </CardContent>
-            </Card>
-          )}
-        </div>
-      </div>
-
-      {/* 出口代理提示 */}
-      {Boolean(status?.egress_proxy?.enabled) && (status?.egress_proxy_users ?? []).length > 0 && (
-        <div className="flex items-center gap-2 rounded-xl border border-warning/20 bg-warning/5 px-4 py-2.5 text-xs text-warning-ink">
-          <Globe className="h-3.5 w-3.5 shrink-0" />
-          <span>{t('dash.egressOn')}{status!.egress_proxy_users.join(lang === 'en' ? ', ' : '、')}</span>
-        </div>
-      )}
-      {/* egress 开了但没有任何客户端勾选：状态型提示常驻展示（不再走保存 toast，
-          那样每存一次任意配置都会重复弹一遍，用户反馈被骚扰） */}
-      {Boolean(status?.egress_proxy?.enabled) && (status?.egress_proxy_users ?? []).length === 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/10 px-4 py-2.5 text-xs text-warning-ink">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0 text-warning-ink" />
-            <span>{t('dash.egressNoUserNotice')}</span>
-          </div>
-          <Link to="/settings" className="shrink-0 font-medium underline hover:text-foreground">
-            {t('settings.clients.goToEgressSetting')}
-          </Link>
-        </div>
-      )}
-      {!status?.egress_proxy?.enabled && (status?.egress_proxy_users ?? []).length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/10 px-4 py-2.5 text-xs text-warning-ink">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0 text-warning-ink" />
-            <span>{tf('dash.egressNotConfiguredNotice', { list: status!.egress_proxy_users.join(lang === 'en' ? ', ' : '、') })}</span>
-          </div>
-          <Link to="/settings" className="shrink-0 font-medium underline hover:text-foreground">
-            {t('settings.clients.goToEgressSetting')}
-          </Link>
-        </div>
-      )}
-
-      {/* 今日脱敏词明细弹窗（已脱敏请求卡）：明文开关，凭据类恒打码 */}
+      {/* 今日脱敏词明细弹窗（开关移出 DialogHeader 避开关闭按钮） */}
       <Dialog open={maskedOpen} onOpenChange={(v) => { setMaskedOpen(v); if (!v) setMaskedPlain(false) }}>
         <DialogContent className="max-h-[80vh] max-w-2xl">
           <DialogHeader>
-            <div className="flex items-center justify-between gap-2">
-              <DialogTitle>{t('dash.maskedDetail')}</DialogTitle>
-              <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                <Switch checked={maskedPlain} onCheckedChange={setMaskedPlain} className="shrink-0" />
-                <span className="select-none">{t('stats.showPlain')}</span>
-              </label>
-            </div>
+            <DialogTitle>{t('dash.maskedDetail')}</DialogTitle>
           </DialogHeader>
+          <div className="flex items-center justify-end">
+            <label className="flex cursor-pointer select-none items-center gap-2 rounded-full bg-inset px-3 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+              <Switch size="sm" checked={maskedPlain} onCheckedChange={setMaskedPlain} className="shrink-0" />
+              <span className="select-none">{t('stats.showPlain')}</span>
+            </label>
+          </div>
           <div className="space-y-2">
             {/* 按入口分组同屏（代理链路 / 浏览器扩展），各组各取 Top N。
                 组头计数让「×N 与日志条数一致」可核对，跳转恒带 &ingress=。 */}
@@ -1253,18 +1126,18 @@ export default function Dashboard() {
         </DialogContent>
       </Dialog>
 
-      {/* 今日还原明细弹窗（已还原回复卡）：明文开关，凭据类恒打码 */}
+      {/* 今日还原明细弹窗（开关移出 DialogHeader 避开关闭按钮） */}
       <Dialog open={restoredOpen} onOpenChange={(v) => { setRestoredOpen(v); if (!v) setRestoredPlain(false) }}>
         <DialogContent className="max-h-[80vh] max-w-2xl">
           <DialogHeader>
-            <div className="flex items-center justify-between gap-2">
-              <DialogTitle>{t('dash.restoredDetail')}</DialogTitle>
-              <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                <Switch checked={restoredPlain} onCheckedChange={setRestoredPlain} className="shrink-0" />
-                <span className="select-none">{t('stats.showPlain')}</span>
-              </label>
-            </div>
+            <DialogTitle>{t('dash.restoredDetail')}</DialogTitle>
           </DialogHeader>
+          <div className="flex items-center justify-end">
+            <label className="flex cursor-pointer select-none items-center gap-2 rounded-full bg-inset px-3 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+              <Switch size="sm" checked={restoredPlain} onCheckedChange={setRestoredPlain} className="shrink-0" />
+              <span className="select-none">{t('stats.showPlain')}</span>
+            </label>
+          </div>
           <div className="space-y-2">
             {(restoreItems?.items ?? []).map((it, i) => {
               const display = it.cred || !restoredPlain ? it.preview : (it.original ?? it.preview)

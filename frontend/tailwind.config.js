@@ -54,6 +54,8 @@ module.exports = {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        sidebar: 'hsl(var(--surface-sidebar))',
+        inset: 'hsl(var(--surface-inset))',
         field: 'hsl(var(--field))',
       },
       boxShadow: {
@@ -68,10 +70,14 @@ module.exports = {
         modal: 'var(--shadow-modal)',
       },
       fontSize: {
-        // 11px 是这套 UI 的「唯一小字号」（脚注/子项/徽章），此前散成 255 处
-        // `text-[11px]` 魔法数。值完全相同，只是给了它一个名字。
-        // 注意：只设字号不设行高，与 `text-[11px]` 的行为完全一致。
+        // 严格 6 级排版阶梯 Token，逐步消灭全站散落的任意像素字号。
         '2xs': '11px',
+        micro: ['11px', { lineHeight: '1.35' }],
+        caption: ['12px', { lineHeight: '1.45' }],
+        body: ['13px', { lineHeight: '1.5' }],
+        title: ['15px', { lineHeight: '1.35' }],
+        heading: ['20px', { lineHeight: '1.25' }],
+        metric: ['30px', { lineHeight: '1.1' }],
       },
       borderRadius: {
         // 圆角阶梯严格递增且不撞车（--radius = 12px）：

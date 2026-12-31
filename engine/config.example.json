@@ -63,7 +63,18 @@
     "xoxp-",
     "pypi-",
     "npm_",
-    "dify-"
+    "dify-",
+    "sk-proj-",
+    "sk-admin-",
+    "sk-ant-",
+    "sk-or-",
+    "hf_",
+    "gsk_",
+    "xai-",
+    "nvapi-",
+    "pplx-",
+    "dop_v1_",
+    "SG."
   ],
   "debug": false,
   "ner_enabled": false,
@@ -164,6 +175,18 @@
         "mitm_hosts": [
           "daily-cloudcode-pa.googleapis.com"
         ]
+      },
+      "claude": {
+        "enabled": false,
+        "mitm_hosts": [
+          "api.anthropic.com"
+        ]
+      },
+      "codex": {
+        "enabled": false,
+        "mitm_hosts": [
+          "chatgpt.com"
+        ]
       }
     }
   },
@@ -178,6 +201,11 @@
   "autostart": true,
   "start_minimized": false,
   "auto_start_proxy": true,
+  "ui_idle_release": true,
+  "ui_idle_release_minutes": 10,
+  "ocr_idle_release_s": 600,
+  "ner_idle_release_s": 300,
+  "ner_warmup_on_start": false,
   "wizard_done": false,
   "meta": {
     "poison_scan_default_on": true,

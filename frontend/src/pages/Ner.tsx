@@ -55,6 +55,7 @@ const NER_SKIP_ITEMS: { key: string; labelKey: string }[] = [
   { key: 'om_compose', labelKey: 'settings.sw.nerSkipCompose' },
   { key: 'runtime', labelKey: 'settings.sw.nerSkipRuntime' },
   { key: 'global_throttled', labelKey: 'settings.sw.nerSkipGlobalThrottled' },
+  { key: 'rpc_unavailable', labelKey: 'settings.sw.nerSkipRpcUnavailable' },
   { key: 'sem_timeout', labelKey: 'settings.sw.nerSkipSemTimeout' },
   { key: 'signed_blocks_skipped', labelKey: 'settings.sw.nerSkipSignedBlocks' },
   { key: 'known_scan', labelKey: 'settings.sw.nerSkipKnownScan' },

@@ -36,6 +36,8 @@
 """
 
 import concurrent.futures
+import contextlib
+import gc
 import io
 import os
 
@@ -219,6 +221,139 @@ _WARMED = [False]
 # 只取类型名与消息前 200 字，不携带路径之外的敏感信息。
 _LOAD_ERROR = ""
 
+# ---- 空闲模型自动释放（默认闲置 10 分钟卸载，再次调用自动懒重载激活）----
+# 设计要点：
+# 1) 绝不释放「正在被推理使用」的模型：所有模型使用入口都包在 `_borrow_active()`
+#    借用计数（`_INFLIGHT`）里，只有 `_INFLIGHT == 0` 且闲置超时才允许释放；
+# 2) 释放只是把模块级单例 `_ENGINE` 解引用并 `gc.collect()`，**不破坏任何对象内部属性**。
+#    即便外部代码直接持有旧的 engine 引用，CPython 引用计数也保证它能正常跑完；
+# 3) 释放后下一次任何 `available()/detect()/recognize()/recognize_line()` 调用都会经
+#    `_load_backend()` 自动重新加载并激活，功能零缺失。
+_DEFAULT_IDLE_RELEASE_S = 600.0
+_IDLE_TTL_ENV = "MASKIT_OCR_IDLE_RELEASE_S"
+_CFG_IDLE_TTL_S = _DEFAULT_IDLE_RELEASE_S
+_INFLIGHT = 0
+_LAST_USED_AT = 0.0
+_REAPER_STARTED = False
+_RELEASE_COUNT = 0
+
+
+def _effective_idle_ttl_s():
+    """当前生效的空闲释放阈值（秒）。0 = 永不自动释放。环境变量优先于配置。"""
+    raw = os.environ.get(_IDLE_TTL_ENV, "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v <= 0:
+                return 0.0
+            return max(5.0, min(86400.0, v))
+        except ValueError:
+            pass
+    return _CFG_IDLE_TTL_S
+
+
+def set_idle_release_ttl(value):
+    """配置热重载下发空闲释放秒数（默认 600s，0 表示禁用自动释放）。
+
+    只改一个浮点数配置，不加载模型、不阻塞；非法值忽略并保持原配置。
+    正数最小钳到 5s（供调试/测试），配置常规使用 ≥60s。
+    """
+    global _CFG_IDLE_TTL_S
+    if value is None or isinstance(value, bool):
+        return
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return
+    if v != v or v in (float("inf"), float("-inf")):  # NaN / inf 拒绝
+        return
+    if v <= 0:
+        _CFG_IDLE_TTL_S = 0.0
+    else:
+        _CFG_IDLE_TTL_S = max(5.0, min(86400.0, v))
+
+
+@contextlib.contextmanager
+def _borrow_active():
+    """借用保护：计数期间 `_INFLIGHT > 0`，空闲回收线程绝不会卸载模型。"""
+    global _INFLIGHT, _LAST_USED_AT
+    _ensure_reaper()
+    with _ENGINE_LOCK:
+        _INFLIGHT += 1
+        _LAST_USED_AT = time.monotonic()
+    try:
+        yield
+    finally:
+        with _ENGINE_LOCK:
+            _INFLIGHT = max(0, _INFLIGHT - 1)
+            _LAST_USED_AT = time.monotonic()
+
+
+def _release_idle_if_expired(now=None, *, force=False):
+    """满足空闲条件时卸载模型并归还内存。返回本次是否执行了卸载。
+
+    不变量：`_INFLIGHT > 0`（有线程正在推理/预热/加载）时**永不释放**（即使 force=True）。
+    """
+    global _ENGINE, _LAST_USED_AT, _RELEASE_COUNT
+    released = False
+    with _ENGINE_LOCK:
+        if _ENGINE is None or _INFLIGHT > 0:
+            return False
+        ttl = _effective_idle_ttl_s()
+        cur = time.monotonic() if now is None else float(now)
+        idle_for = max(0.0, cur - _LAST_USED_AT)
+        if not force and (ttl <= 0 or idle_for < ttl):
+            return False
+        _ENGINE = None
+        _WARMED[0] = False
+        _LAST_USED_AT = cur
+        _RELEASE_COUNT += 1
+        released = True
+    if released:
+        # 在锁外做 GC：避免回收期阻塞其他线程进入 `_borrow_active` 抢锁。
+        # 若恰好有外部裸引用还在使用旧模型，GC 只会等其引用归零后再回收，绝对安全。
+        gc.collect()
+    return released
+
+
+def _idle_reaper_loop():
+    while True:
+        ttl = _effective_idle_ttl_s()
+        interval = 20.0 if ttl <= 0 else max(1.0, min(30.0, ttl / 4.0))
+        time.sleep(interval)
+        try:
+            _release_idle_if_expired()
+        except Exception:
+            # 内存回收器任何异常都不允许影响 OCR 功能本身
+            pass
+
+
+def _ensure_reaper():
+    global _REAPER_STARTED
+    with _ENGINE_LOCK:
+        if _REAPER_STARTED:
+            return
+        _REAPER_STARTED = True
+    t = threading.Thread(target=_idle_reaper_loop, name="maskit-ocr-idle-reaper", daemon=True)
+    t.start()
+
+
+def idle_release_status():
+    """只读快照：供诊断与测试断言（不加载模型、不改变状态）。"""
+    with _ENGINE_LOCK:
+        ttl = _effective_idle_ttl_s()
+        idle_for = (time.monotonic() - _LAST_USED_AT) if _LAST_USED_AT else None
+        return {
+            "loaded": _ENGINE is not None,
+            "inflight": _INFLIGHT,
+            "idle_s": round(idle_for, 2) if idle_for is not None else None,
+            "ttl_s": ttl,
+            "released_count": _RELEASE_COUNT,
+        }
+
+
+_PATCH_LOCK = threading.Lock()
+
 
 def _apply_ort_threads(intra):
     """让 rapidocr 的 `OrtInferSession` **真正**用上指定线程数（上游 bug 的补丁）。
@@ -228,10 +363,9 @@ def _apply_ort_threads(intra):
     ORT 一律按物理核数开线程（本机 16）。小 batch 推理时线程同步开销远大于计算收益，
     实测 rec 慢 6 倍（53.2 vs 8.7 ms/行）。
 
-    做法：先跑原 `__init__`（保留 `meta_dict` / `_verify_model` 等全部属性），
-    再用同一模型文件、我们的 `SessionOptions` **重建一次 session** 覆盖回去。
-    比整段复制上游 `__init__` 稳：上游加字段/改路径逻辑都不会让这里失效；
-    失败就保留原 session（功能不受影响，只是慢）。
+    做法：拦截 `orig_init` 期间的 `ort.InferenceSession` 构造，一次性注入我们的
+    `SessionOptions`（避免先建 3 个全核 session 再重建 3 个的冷重载双倍开销）；
+    若上游未走该构造入口则安全回退到重建一次 session。
     """
     try:
         import onnxruntime as ort
@@ -243,22 +377,52 @@ def _apply_ort_threads(intra):
         return True
     orig_init = cls.__init__
 
+    def _build_opts():
+        so = ort.SessionOptions()
+        so.log_severity_level = 4
+        so.enable_cpu_mem_arena = False
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = int(intra)
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return so
+
     def __init__(self, config, *args, **kwargs):
-        orig_init(self, config, *args, **kwargs)
-        try:
-            so = ort.SessionOptions()
-            so.log_severity_level = 4
-            so.enable_cpu_mem_arena = False
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            so.intra_op_num_threads = int(intra)
-            so.inter_op_num_threads = 1
-            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            self.session = ort.InferenceSession(
-                config["model_path"], sess_options=so,
+        injected = {"done": False}
+        orig_sess_cls = getattr(ort, "InferenceSession", None)
+        orig_ru_sess = getattr(ru, "InferenceSession", None)
+
+        def _wrapped_sess(path, sess_options=None, providers=None, **kw):
+            injected["done"] = True
+            return orig_sess_cls(
+                path,
+                sess_options=_build_opts(),
                 providers=[("CPUExecutionProvider",
-                            {"arena_extend_strategy": "kSameAsRequested"})])
-        except Exception:
-            pass   # 保留原 session：宁可慢，不要因为补丁把 OCR 整个弄坏
+                            {"arena_extend_strategy": "kSameAsRequested"})],
+                **kw,
+            )
+
+        with _PATCH_LOCK:
+            if orig_sess_cls is not None:
+                ort.InferenceSession = _wrapped_sess
+                if orig_ru_sess is not None:
+                    ru.InferenceSession = _wrapped_sess
+            try:
+                orig_init(self, config, *args, **kwargs)
+            finally:
+                if orig_sess_cls is not None:
+                    ort.InferenceSession = orig_sess_cls
+                    if orig_ru_sess is not None:
+                        ru.InferenceSession = orig_ru_sess
+
+        if not injected["done"]:
+            try:
+                self.session = ort.InferenceSession(
+                    config["model_path"], sess_options=_build_opts(),
+                    providers=[("CPUExecutionProvider",
+                                {"arena_extend_strategy": "kSameAsRequested"})])
+            except Exception:
+                pass   # 保留原 session：宁可慢，不要因为补丁把 OCR 整个弄坏
 
     cls.__init__ = __init__
     cls._maskit_thread_patch = True
@@ -291,6 +455,14 @@ def _load_backend():
     with _ENGINE_LOCK:
         if _ENGINE is not None:
             return _ENGINE, ""
+        # 首次懒加载时同步 visual_redactor 已缓存的空闲释放秒数（面板/代理进程无需提前 import ocr_engine）。
+        try:
+            import sys as _sys
+            _vr = _sys.modules.get("visual_redactor")
+            if _vr is not None and hasattr(_vr, "configured_ocr_idle_release_s"):
+                set_idle_release_ttl(_vr.configured_ocr_idle_release_s())
+        except Exception:
+            pass
         # 组件可能装在数据目录（可选运行时包，见 ocr_runtime.py）：先把它的
         # site-packages 挂进 sys.path，再尝试导入。系统里预装（服务器/Docker）时
         # 这一步是 no-op。
@@ -324,34 +496,37 @@ def available():
     （如冻结引擎上组件 import 失败的 ModuleNotFoundError）在 `_LOAD_ERROR`，
     由 `ocr_runtime.status` 与 OcrError.detail 透出。
     """
-    engine, why = _load_backend()
+    with _borrow_active():
+        engine, why = _load_backend()
     return (engine is not None), why
 
 
 def warmup():
     """预热：把 0.6s 的模型加载与首帧开销挪出第一个用户请求。幂等、可重复调用。"""
-    engine, _why = _load_backend()
-    if engine is None:
-        return False
-    if _WARMED[0]:
+    with _borrow_active():
+        engine, _why = _load_backend()
+        if engine is None:
+            return False
+        if _WARMED[0]:
+            return True
+        try:
+            from PIL import Image
+            img = Image.new("RGB", (16, 16), (255, 255, 255))
+            buf = io.BytesIO()
+            img.save(buf, "PNG")
+            engine(buf.getvalue())
+            _WARMED[0] = True
+        except Exception:
+            return False
         return True
-    try:
-        from PIL import Image
-        img = Image.new("RGB", (16, 16), (255, 255, 255))
-        buf = io.BytesIO()
-        img.save(buf, "PNG")
-        engine(buf.getvalue())
-        _WARMED[0] = True
-    except Exception:
-        return False
-    return True
 
 
 def reset_for_tests():
     """测试用：清后端与预热标记（子进程里也会重新加载模型）。"""
-    global _ENGINE
+    global _ENGINE, _LAST_USED_AT
     with _ENGINE_LOCK:
         _ENGINE = None
+        _LAST_USED_AT = time.monotonic()
     _WARMED[0] = False
 
 
@@ -664,9 +839,9 @@ def _dedupe(boxes):
     return kept
 
 
-def detect(image_bytes, *, deadline=None, allow_rotation=True,
-           max_pixels=None, max_bytes=None, max_tiles=None,
-           partial=False, tile_timeout_s=None):
+def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
+                 max_pixels=None, max_bytes=None, max_tiles=None,
+                 partial=False, tile_timeout_s=None):
     """核心入口：`DetectResult`。
 
     - `deadline`：`time.monotonic()` 的绝对时刻；超了立刻 `ocr_timeout`；
@@ -826,6 +1001,17 @@ def detect(image_bytes, *, deadline=None, allow_rotation=True,
                         failed=tuple(failed), tiles=tiles)
 
 
+def detect(image_bytes, *, deadline=None, allow_rotation=True,
+           max_pixels=None, max_bytes=None, max_tiles=None,
+           partial=False, tile_timeout_s=None):
+    """核心入口：`DetectResult`（带借用计数保护，参数与 `_detect_impl` 完全一致）。"""
+    with _borrow_active():
+        return _detect_impl(
+            image_bytes, deadline=deadline, allow_rotation=allow_rotation,
+            max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
+            partial=partial, tile_timeout_s=tile_timeout_s)
+
+
 def recognize(image_bytes, *, deadline=None):
     """只做"重新识别一遍"，供实体定位的自校验用（裁出来的一小块图）。
 
@@ -841,7 +1027,7 @@ def recognize(image_bytes, *, deadline=None):
     return res.text
 
 
-def recognize_line(image_bytes, *, deadline=None):
+def _recognize_line_impl(image_bytes, *, deadline=None):
     """单行裁图的**只识别**通道（跳过 det），用于实体定位的自校验。
 
     为什么能跳过 det：复认的输入是我们**已经按 det 行框裁好的一行**（`locator._crop_png`
@@ -887,4 +1073,10 @@ def recognize_line(image_bytes, *, deadline=None):
         if text:
             parts.append(text)
     return "".join(parts)
+
+
+def recognize_line(image_bytes, *, deadline=None):
+    """单行裁图只识别入口（带借用计数保护，参数与 `_recognize_line_impl` 一致）。"""
+    with _borrow_active():
+        return _recognize_line_impl(image_bytes, deadline=deadline)
 

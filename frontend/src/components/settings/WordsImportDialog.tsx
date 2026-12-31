@@ -151,6 +151,23 @@ export function WordsImportDialog({
     e.target.value = ''
   }
 
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false)
+
+  const performOverwrite = () => {
+    if (!parsed) return
+    setConfirmOverwrite(false)
+    onImport(
+      {
+        sensitive: parsed.sensitive,
+        sensitive_disabled: parsed.sensitive_disabled,
+        sensitive_word_disabled: parsed.sensitive_word_disabled,
+        sensitive_word_whole: parsed.sensitive_word_whole,
+        _allow_shrink: true,
+      },
+      tf('settings.words.importSuccess', { cats: parsed.totalCats, words: parsed.totalWords }),
+    )
+  }
+
   const handleConfirm = () => {
     if (!parsed || parsed.totalWords === 0) {
       toast(t('settings.words.importEmpty'), 'error')
@@ -158,18 +175,11 @@ export function WordsImportDialog({
     }
 
     if (mode === 'overwrite') {
-      const ok = window.confirm(t('settings.words.importConfirmOverwrite'))
-      if (!ok) return
-      onImport(
-        {
-          sensitive: parsed.sensitive,
-          sensitive_disabled: parsed.sensitive_disabled,
-          sensitive_word_disabled: parsed.sensitive_word_disabled,
-          sensitive_word_whole: parsed.sensitive_word_whole,
-          _allow_shrink: true,
-        },
-        tf('settings.words.importSuccess', { cats: parsed.totalCats, words: parsed.totalWords }),
-      )
+      if (!confirmOverwrite) {
+        setConfirmOverwrite(true)
+        return
+      }
+      performOverwrite()
     } else {
       // 增量合并
       const nextSensitive: Record<string, string[]> = { ...currentSensitive }
@@ -302,17 +312,31 @@ export function WordsImportDialog({
           )}
         </div>
 
-        <DialogFooter className="mt-2">
-          <Button size="sm" variant="outline" onClick={() => onOpenChange(false)}>
+        {confirmOverwrite && (
+          <div className="rounded-lg border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning-ink">
+            {t('settings.words.importConfirmOverwrite')}
+          </div>
+        )}
+
+        <DialogFooter className="mt-2 gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              if (confirmOverwrite) setConfirmOverwrite(false)
+              else onOpenChange(false)
+            }}
+          >
             {t('common.cancel')}
           </Button>
           <Button
             size="sm"
+            variant={confirmOverwrite ? 'destructive' : 'default'}
             disabled={!parsed || parsed.totalWords === 0}
             onClick={handleConfirm}
           >
             <Upload className="mr-1 h-3.5 w-3.5" />
-            {t('settings.words.import')}
+            {confirmOverwrite ? t('common.confirmDelete') : t('settings.words.import')}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -8,22 +8,22 @@ export type AlertVariant = 'info' | 'success' | 'warning' | 'destructive'
 
 const VARIANT_STYLES: Record<AlertVariant, { box: string; icon: string; iconNode: React.ReactNode }> = {
   info: {
-    box: "border-primary/25 bg-primary/[0.07] text-foreground",
+    box: "border-primary/25 border-l-[3px] border-l-primary bg-primary/[0.06] text-foreground shadow-[inset_0_0.5px_0_rgb(255_255_255_/_0.08)]",
     icon: "text-primary-ink",
     iconNode: <Info className="h-4 w-4" aria-hidden="true" />,
   },
   success: {
-    box: "border-success/25 bg-success/[0.08] text-foreground",
+    box: "border-success/25 border-l-[3px] border-l-success bg-success/[0.07] text-foreground shadow-[inset_0_0.5px_0_rgb(255_255_255_/_0.08)]",
     icon: "text-success-ink",
     iconNode: <CheckCircle2 className="h-4 w-4" aria-hidden="true" />,
   },
   warning: {
-    box: "border-warning/30 bg-warning/[0.09] text-foreground",
+    box: "border-warning/30 border-l-[3px] border-l-warning bg-warning/[0.08] text-foreground shadow-[inset_0_0.5px_0_rgb(255_255_255_/_0.08)]",
     icon: "text-warning-ink",
     iconNode: <AlertTriangle className="h-4 w-4" aria-hidden="true" />,
   },
   destructive: {
-    box: "border-destructive/30 bg-destructive/[0.08] text-foreground",
+    box: "border-destructive/30 border-l-[3px] border-l-destructive bg-destructive/[0.07] text-foreground shadow-[inset_0_0.5px_0_rgb(255_255_255_/_0.08)]",
     icon: "text-destructive-ink",
     iconNode: <AlertCircle className="h-4 w-4" aria-hidden="true" />,
   },
