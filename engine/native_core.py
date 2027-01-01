@@ -473,16 +473,29 @@ def last_error():
     return _LAST_ERROR
 
 
-def is_env_disabled():
-    # 直接读 os.environ 底层 dict（_data），跳过 _Environ 的 encodekey/decodevalue 等 Python 层包装；
-    # 仍然是每次实时读取底层 dict，测试里改 os.environ 或 mock.patch.dict 立即生效，无 TTL 延迟。
+def _raw_env_value(name):
+    """直接读 `os.environ` 底层 dict，跳、`_Environ` 的 encodekey/decodevalue 包装。
+
+    ⚠ POSIX 下 `_data` 的**键是 fsencode 后的 bytes**（`posix._Environ.encodekey`），
+    Windows 下才是 str。只查 str 键会让 `MASKIT_NATIVE_CORE=0` 在 Linux/macOS 上
+    完全失效（CI 2027-01-01 实测：python 模式差分对拍红）—— 两种键都要查。
+    仍然是每次实时读取底层 dict，测试里改 os.environ 或 mock.patch.dict 立即生效。
+    """
     d = getattr(os.environ, "_data", None)
     if type(d) is dict:
-        v = d.get("MASKIT_NATIVE_CORE")
-    else:
-        v = os.environ.get("MASKIT_NATIVE_CORE")
+        v = d.get(name)
+        if v is None:
+            v = d.get(name.encode("utf-8", "surrogateescape"))
+        return v
+    return os.environ.get(name)
+
+
+def is_env_disabled():
+    v = _raw_env_value("MASKIT_NATIVE_CORE")
     if v is None:
         return False
+    if type(v) is bytes:
+        v = v.decode("utf-8", "surrogateescape")
     if type(v) is str:
         if v in _FALSE_ENV:
             return True
