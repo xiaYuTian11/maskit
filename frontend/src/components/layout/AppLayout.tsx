@@ -27,9 +27,9 @@ import {
   KeyRound,
   Heart,
   FileLock2,
-  CircleHelp,
-  Sparkles,
-  MoreHorizontal,
+  Languages,
+  Moon,
+  Sun,
 } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getStatus, startProxy, stopProxy } from '@/api/proxy'
@@ -166,30 +166,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
       return false
     }
   })
-  const { dark, setTheme } = useTheme()
-  const [moreOpen, setMoreOpen] = useState(false)
-  const [helpOpen, setHelpOpen] = useState(false)
-  const moreMenuRef = useRef<HTMLDivElement | null>(null)
-  useEffect(() => {
-    if (!moreOpen) return
-    const onPointerDown = (e: PointerEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreOpen(false)
-      }
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        setMoreOpen(false)
-      }
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [moreOpen])
+  const { dark, setTheme, toggle: toggleTheme } = useTheme()
   const [chromeMode, setChromeMode] = useState<WindowChromeMode>(() => getInitialWindowChromeMode())
   const [winState, setWinState] = useState<DesktopWindowState>({
     maximized: false,
@@ -331,7 +308,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   // 只有 IPC 或本轮 status 都确认可达时才启用，请求失败不会误启用。
   const statusReached = !!status && !statusError
   const engineAvailable = engineReady || statusReached
-  const { t, tf } = useI18n()
+  const { t, tf, lang, setLang } = useI18n()
   const navigate = useNavigate()
   const routeLocation = useLocation()
   // 记录桌面端当前页面（含子 Tab 参数），窗口被闲置释放后重建时可恢复
@@ -715,7 +692,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
       {/* ===== 主区 ===== */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* 顶栏（48px 精简 4 组）：唯一主标题 + 宽敞拖拽留白 + 状态/启停融合胶囊 + 外观/更多浮层 + 窗口三键 */}
+        {/* 顶栏（48px）：页面标题 + 宽敞拖拽留白 + 保护状态/启停融合胶囊 + 平铺快捷入口 + 窗口三键 */}
         <header
           className={cn(
             'vibrancy relative z-30 flex h-12 shrink-0 items-center border-b border-border/70',
@@ -764,7 +741,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
             className={cn('h-full min-w-6 flex-1', isCustomChrome && 'select-none')}
           />
 
-          {/* 3) 右侧精简控件组 */}
+          {/* 3) 右侧融合状态胶囊 + 平铺快捷入口 */}
           <div className={cn('flex shrink-0 items-center', isCustomChrome ? 'gap-1.5' : 'gap-2')}>
             {/* // @guard G201 融合状态与启停胶囊：直通未脱敏为琥珀警示可点击，运行态微绿/悬浮危险红停止，停止态主色启动 */}
             {unmaskedPassthrough ? (
@@ -840,150 +817,43 @@ export function AppLayout({ children }: { children: ReactNode }) {
               </Button>
             )}
 
-            {/* 外观与偏好合一浮层（主题 + 语言 + 6 套壁纸预设 + 统一滑块） */}
-            <AppearancePopover dark={dark} onToggleTheme={setTheme} />
+            {/* 右侧平铺快捷入口（一键直达，不收进二级菜单）：检查更新 / 帮助(含发现新功能) / 赞助心形 / 语言 / 主题 / 外观浮层 / GitHub */}
+            {/* 有新版时的入口：ghost 蓝字按钮，直接显示目标版本；无新版时为图标 + 文字（窄屏自动收起文字） */}
+            {updateVersion ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => navigate(isTauri() ? '/settings?tab=about&install=1' : '/settings?tab=about')}
+                title={tf('layout.newVersionHint', { v: updateVersion })}
+                className="h-8 gap-1.5 rounded-full px-2 text-xs font-medium text-primary-ink hover:text-primary-ink lg:px-3"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">{tf('layout.updateTo', { v: updateVersion })}</span>
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void checkForUpdate()}
+                title={t('common.checkUpdate')}
+                className="h-8 gap-1.5 rounded-full px-2 text-xs text-muted-foreground hover:text-foreground lg:px-3"
+                disabled={checkingUpdate}
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : upToDateNotice ? (
+                  <Check className="h-3.5 w-3.5 text-success-ink" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span className={cn('hidden lg:inline', upToDateNotice && 'font-medium text-success-ink')}>
+                  {upToDateNotice ? t('layout.upToDate') : t('common.checkUpdate')}
+                </span>
+              </Button>
+            )}
 
-            {/* 合并「更多与帮助」下拉菜单（帮助中心 / 新功能 / 检查更新 / GitHub / 赞助） */}
-            {(() => {
-              const unseenCount = countUnseenFeatures(seenFeatures, status?.version || shellVersion)
-              const hasBadge = Boolean(updateVersion) || unseenCount > 0
-              return (
-                <div ref={moreMenuRef} className="relative">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setMoreOpen((v) => !v)}
-                    title={t('layout.moreMenu')}
-                    aria-label={t('layout.moreMenu')}
-                    aria-expanded={moreOpen}
-                    className={cn(
-                      'relative h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground',
-                      moreOpen && 'bg-accent text-foreground',
-                    )}
-                  >
-                    <MoreHorizontal className="h-4 w-4" />
-                    {hasBadge && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary"
-                      />
-                    )}
-                  </Button>
-                  {moreOpen && (
-                    <div
-                      role="menu"
-                      aria-label={t('layout.moreMenu')}
-                      className="glass-overlay anim-popover-in absolute right-0 top-[calc(100%+8px)] z-[70] w-56 rounded-2xl border border-border/70 p-1.5 shadow-popover"
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreOpen(false)
-                          setHelpOpen(true)
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
-                      >
-                        <CircleHelp className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate">{t('help.open')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreOpen(false)
-                          setWhatsNewOpen(true)
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
-                      >
-                        <Sparkles className="h-4 w-4 shrink-0 text-primary-ink" />
-                        <span className="min-w-0 flex-1 truncate">{t('whatsNew.title')}</span>
-                        {unseenCount > 0 && (
-                          <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-px text-micro font-semibold text-primary-ink">
-                            {unseenCount}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={checkingUpdate}
-                        onClick={() => {
-                          if (updateVersion) {
-                            setMoreOpen(false)
-                            navigate(isTauri() ? '/settings?tab=about&install=1' : '/settings?tab=about')
-                          } else {
-                            void checkForUpdate()
-                          }
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06] disabled:opacity-60"
-                      >
-                        {updateVersion ? (
-                          <ArrowUpCircle className="h-4 w-4 shrink-0 text-primary-ink" />
-                        ) : checkingUpdate ? (
-                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
-                        ) : upToDateNotice ? (
-                          <Check className="h-4 w-4 shrink-0 text-success-ink" />
-                        ) : (
-                          <RefreshCw className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        )}
-                        <span className={cn('min-w-0 flex-1 truncate', updateVersion && 'text-primary-ink', upToDateNotice && 'text-success-ink')}>
-                          {updateVersion
-                            ? tf('layout.updateTo', { v: updateVersion })
-                            : upToDateNotice
-                              ? t('layout.upToDate')
-                              : t('common.checkUpdate')}
-                        </span>
-                        {updateVersion && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />}
-                      </button>
-                      <div className="my-1 border-t border-border/50" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={async () => {
-                          setMoreOpen(false)
-                          const url = 'https://github.com/xiaYuTian11/maskit'
-                          try {
-                            const r = await shieldFetch('/api/open-url', {
-                              method: 'POST',
-                              body: JSON.stringify({ url }),
-                            })
-                            if (!(r as { ok?: boolean })?.ok) {
-                              window.open(url, '_blank')
-                            }
-                          } catch {
-                            window.open(url, '_blank')
-                          }
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
-                      >
-                        <GithubIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        <span className="min-w-0 flex-1 truncate">GitHub</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreOpen(false)
-                          try { localStorage.setItem('maskit_sponsor_seen', '1') } catch {}
-                          setSponsorGlow(false)
-                          setSponsorOpen(true)
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-foreground/[0.06]"
-                      >
-                        <Heart className={cn('h-4 w-4 shrink-0 text-rose-500', sponsorGlow && 'sponsor-heart is-pulsing')} />
-                        <span className="min-w-0 flex-1 truncate">{t('sponsor.title')}</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )
-            })()}
-
+            {/* 帮助中心自带触发器（❓ + 未读蓝点），弹窗内含「发现新功能」与「重播新手引导」 */}
             <HelpCenter
-              hideTrigger
-              externalOpen={helpOpen}
-              onExternalOpenChange={setHelpOpen}
               onRestartTour={() => {
                 try { localStorage.removeItem(ONBOARDING_STORAGE_KEY) } catch {}
                 void saveUiHints({ onboarding_completed: false })
@@ -994,6 +864,74 @@ export function AppLayout({ children }: { children: ReactNode }) {
               onOpenWhatsNew={() => setWhatsNewOpen(true)}
               unseenWhatsNewCount={countUnseenFeatures(seenFeatures, status?.version || shellVersion)}
             />
+
+            {/* 赞助入口（顶栏独立心形图标位，一键直达）：纯自愿赞赏，不锁任何功能 */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                try { localStorage.setItem('maskit_sponsor_seen', '1') } catch {}
+                setSponsorGlow(false)
+                setSponsorOpen(true)
+              }}
+              title={t('sponsor.title')}
+              aria-label={t('sponsor.title')}
+              className={cn('sponsor-heart h-8 w-8 rounded-full px-0', sponsorGlow && 'is-pulsing')}
+            >
+              <Heart className="h-4 w-4" />
+            </Button>
+
+            {/* 一键中英切换 */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
+              title={lang === 'zh' ? t('layout.switchToEnglish') : t('layout.switchToChinese')}
+              className="h-8 gap-1 rounded-full px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+            >
+              <Languages className="h-3.5 w-3.5" />
+              <span>{lang === 'zh' ? 'EN' : '中'}</span>
+            </Button>
+
+            {/* 一键深浅主题切换（保留明暗配对壁纸联动） */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={toggleTheme}
+              title={t('layout.toggleTheme')}
+              aria-label={t('layout.toggleTheme')}
+              className="h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground"
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+
+            {/* 外观与壁纸浮层（壁纸预设 + 玻璃质感滑块，保留主题/语言分段控件同步状态） */}
+            <AppearancePopover dark={dark} onToggleTheme={setTheme} />
+
+            {/* GitHub 一键直达 */}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={async () => {
+                const url = 'https://github.com/xiaYuTian11/maskit'
+                try {
+                  const r = await shieldFetch('/api/open-url', {
+                    method: 'POST',
+                    body: JSON.stringify({ url }),
+                  })
+                  if (!(r as { ok?: boolean })?.ok) {
+                    window.open(url, '_blank')
+                  }
+                } catch {
+                  window.open(url, '_blank')
+                }
+              }}
+              title="GitHub"
+              aria-label="GitHub"
+              className="hidden h-8 w-8 rounded-full px-0 text-muted-foreground hover:text-foreground sm:inline-flex"
+            >
+              <GithubIcon className="h-4 w-4" />
+            </Button>
 
             {isCustomChrome && (
               <>
