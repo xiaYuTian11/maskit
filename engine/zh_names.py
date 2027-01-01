@@ -31,9 +31,15 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import unicodedata
+
+try:
+    import native_core as _native_core
+except Exception:  # pragma: no cover - 缺原生库时纯 Python 路径
+    _native_core = None
 
 # 常见单字姓（按使用频率粗排，不追求全量——漏掉的姓由 NER 自己兜）。
 ZH_SURNAMES = (
@@ -422,6 +428,39 @@ MAX_SCAN_CHARS = 32 * 1024
 # 随 MASK 事件取走清零。`find_names(..., return_truncated=True)` 返回该标志。
 
 
+# 原生 zh_names 计划缓存：词表全部是模块级常量，进程内只构建一次。
+_ZH_NATIVE_LOCK = threading.Lock()
+_ZH_NATIVE_CACHE = {"tried": False, "handle": None}
+
+
+def _get_native_zh():
+    if _native_core is None or _native_core.is_env_disabled():
+        return None
+    if _ZH_NATIVE_CACHE["tried"]:
+        return _ZH_NATIVE_CACHE["handle"]
+    with _ZH_NATIVE_LOCK:
+        if _ZH_NATIVE_CACHE["tried"]:
+            return _ZH_NATIVE_CACHE["handle"]
+        cfg = {
+            "surnames": sorted(set(ZH_SURNAMES)),
+            "compound_surnames": list(ZH_COMPOUND_SURNAMES),
+            "not_names": sorted(ZH_NOT_NAMES),
+            "roles": list(ZH_ROLES),
+            "after": list(ZH_AFTER),
+            "before_verbs": list(ZH_BEFORE_VERBS),
+            "not_given": sorted(ZH_NOT_GIVEN),
+            "separators": _SEPARATORS_STR,
+            "evidence_pre": int(_EVIDENCE_WINDOW_BEFORE),
+            "evidence_post": int(_EVIDENCE_WINDOW_AFTER),
+        }
+        try:
+            _ZH_NATIVE_CACHE["handle"] = _native_core.zh_names_new(cfg)
+        except Exception:
+            _ZH_NATIVE_CACHE["handle"] = None
+        _ZH_NATIVE_CACHE["tried"] = True
+    return _ZH_NATIVE_CACHE["handle"]
+
+
 def find_names(text, return_truncated=False):
     """找出**上下文可证实**的中文姓名，返回 [(start, end, "NAME")]。
 
@@ -448,6 +487,17 @@ def find_names(text, return_truncated=False):
         if not _HAN_RX.search(text):
             # 无汉字 → 不损失任何候选
             return _ret([])
+        try:
+            _nh = _get_native_zh()
+            if _nh is not None:
+                _fn = getattr(_nh, "find_named", None)
+                if _fn is not None:
+                    return _ret(_fn(text, "NAME"))
+                _pairs = _nh.find(text)
+                return _ret([(int(s), int(e), "NAME") for s, e in _pairs])
+        except Exception:
+            # 原生调用异常一律回退下方纯 Python 实现，绝不改变输出
+            pass
         out = []
         n = len(text)
         # 两阶段扫描（2026-11-02）：

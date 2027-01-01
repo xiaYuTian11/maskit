@@ -154,8 +154,18 @@ class G612EvictionSemanticsTests(_RecentLruBase):
         self.assertEqual(self.ERROR_CODE, "CACHE_6102")
 
     def test_g612_capacity_is_the_agreed_value(self):
-        self.assertEqual(self._saved_globals[2], 32768,
-                         "复用表容量应为 32768（长会话几十轮就会顶到 8000）")
+        """32768 是上限；低内存容器按资源画像收紧，但绝不允许被放宽。"""
+        cap = (tr._PROFILE_CAPS or {}).get("recent_max_cap")
+        if cap:
+            self.assertEqual(self._saved_globals[2], int(cap),
+                             "容量应等于画像上限（低内存容器缩表）")
+        else:
+            self.assertEqual(self._saved_globals[2], 32768,
+                             "复用表容量应为 32768（长会话几十轮就会顶到 8000）")
+        self.assertLessEqual(self._saved_globals[2], tr._RECENT_MAX_DEFAULT,
+                             "复用表容量上界被放宽了")
+        self.assertGreaterEqual(self._saved_globals[2], 256,
+                                "复用表容量被压到不可用")
 
     def test_g612_ttl_contract_unchanged(self):
         self.assertEqual(tr._recent_ttl(), max(tr.RECENT_TTL, tr.SESSION_TTL),

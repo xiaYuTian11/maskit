@@ -12,8 +12,8 @@
 - Refreshed the UI with Liquid Glass 2.0, a cleaner top bar and dashboard, 3 light presets, and a left-rail Settings layout.
 - 主代理与订阅通道改为共享同一份语义识别服务，平时零模型常驻、多路对话也只占一份内存；大幅削减空闲时的后台耗电与磁盘写入。
 - Shared semantic recognition now keeps just one model in memory and cuts idle CPU and disk usage.
-- 修复多处凭据预检、扩展会话校验与命令行包装脚本问题，精简桌面引擎包体，稳定性与安全性进一步提升。
-- Fixed credential precheck, extension session and CLI wrapper issues, and trimmed unused engine modules.
+- 修复多处凭据预检、扩展会话校验与命令行包装脚本问题，精简包体并加快本地脱敏扫描与长对话复核，进一步降低内存占用。
+- Fixed credential precheck, extension session and CLI wrapper issues, and made local masking and long-conversation checks faster and lighter on memory.
 
 ### 新增 / Added
 
@@ -33,6 +33,9 @@
 - Added What's New spotlight entries for glass appearance and advanced settings search, plus last-step shortcuts to logs, appearance, and file masking in the first-run guide.
 
 ### 修复 / Fixed
+
+- 修复已确认已知词按前缀重叠时部分词条漏补遮的问题，并治理长对话冻结历史定向复核在高度重复文本下的卡顿。
+- Fixed missed known-word re-masking when learned terms overlap by prefix, and eliminated multi-second stalls when rechecking frozen history on repetitive text.
 
 - 修复控制台顶部趋势图因全局图标尺寸兜底规则被压成中间一小段的问题，现随卡片宽度自然铺满且圆点不拉伸，同时清理同类图表隐患。
 - Fixed the dashboard trend chart collapsing into a tiny strip caused by the global icon-size fallback rule; it now fills the card width cleanly without stretching dots.
@@ -63,6 +66,11 @@
 
 ### 优化 / Improved
 
+- 内置本地加速内核（覆盖 Windows、macOS、Linux 与 Docker 的 x64/ARM64），加快特征预筛、已知词查找、冻结历史复核与中文人名识别；按内存限额自动收紧缓存，库不可用时自动回退原实现。
+- Added a bundled native acceleration core for Windows, macOS, Linux and Docker (x64 and ARM64) to speed up marker prefiltering, known-word lookup, history rechecks and Chinese name recognition, with cache budgets scaled to memory limits and automatic fallback when unavailable.
+- 扩展桥接的流式还原改为游标增量读取，避免大段返回内容被反复切片复制。
+- Switched extension stream restoration to cursor-based incremental scanning to avoid repeatedly slicing and copying large responses.
+
 - 优化短汉名自然语境识别并加固跨词碎片护栏：「请把张三和李四的资料交给王五」「把材料发给陈静」「会计刘敏」等自然表述中的人名首次出现也能脱敏，同时避免「商量一下」等普通动词短语被误遮。
 - Improved short Chinese name recognition in natural sentences and hardened cross-word fragment guards: first-time names in requests like "请把张三和李四的资料交给王五", "把材料发给陈静" or "会计刘敏" are now masked while ordinary verb phrases such as "商量一下" stay unmasked.
 - 消灭五大空闲 CPU 与磁盘写入风暴：桌面看门狗复用长连接并将稳态间隔调至 5 秒，Windows 端口与进程归因改用原生系统接口，SQLite 写线程真正攒批并复用常驻连接，代理心跳改为状态变更或 10 秒节流写盘。
@@ -81,6 +89,12 @@
 - Concentrated glass translucency on wallpaper-backed cards, dialogs, toasts and popovers while keeping the default solid background low-power and honoring reduced-transparency settings.
 - 窗口右上角关闭按钮提示明确为「隐藏到托盘」，避免误解为退出脱敏保护。
 - Clarified the window close button hint as hiding to the system tray while protection keeps running.
+- 低内存容器（内存限额 ≤2.25G）按资源画像自动收紧缓存与模型空闲驻留，减少几十 MB 占用，不再容易触发容器内存超限。
+- In low-memory containers (limit ≤ 2.25 GB), caches and idle model residency now shrink to the detected budget, freeing tens of megabytes and avoiding container memory-limit kills.
+- 每个页面统一成一个大标题，控制台、日志、统计页标题偏小与设置页缺少页头的不一致已消除；顶栏不再重复显示同名页面名。
+- Every page now shows one consistent page title, ending the smaller headings on Dashboard, Logs and Statistics and the missing header in Settings; the top bar no longer repeats the page name.
+- 控制台的快捷防护开关改用与设置页一致的分组卡片，行高、说明入口与悬停反馈不再各写一套；调整壁纸模糊时不再逐帧重做全屏模糊。
+- The quick protection toggles on the Dashboard now use the same grouped card as Settings instead of a separate hand-rolled row style, and adjusting wallpaper blur no longer redraws a full-screen blur every frame.
 
 ## [0.25.0-beta.3] - 2026-12-30
 

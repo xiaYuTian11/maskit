@@ -52,7 +52,7 @@ export function SponsorDialog({
               key={c.key}
               className="rounded-lg border border-border/60 bg-muted/20 p-3 text-center"
             >
-              <div className="text-[13px] font-medium">{t(`sponsor.${c.key}`)}</div>
+              <div className="text-body font-medium">{t(`sponsor.${c.key}`)}</div>
               <div className="mt-2 flex h-44 items-center justify-center rounded-md bg-background">
                 {failed[c.key] ? (
                   <div className="px-2 text-2xs leading-5 text-muted-foreground">

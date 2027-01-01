@@ -295,6 +295,21 @@ foreach ($buildDir in @("dist_engine", "build_engine")) {
         if (Test-Path $buildDir) { Restore-Version; Write-Error "无法清理 $buildDir（文件被占用？）"; exit 1 }
     }
 }
+# 原生 Rust 热路径内核（crates/maskit-core）：PyInstaller 前编译到固定 target 目录，
+# spec 的 _native_binaries() 会把它收进 _internal/（缺库时 PyInstaller 静默跳过，这里做硬断言）。
+$script:NativeCoreBuilt = $false
+if (Test-Path (Join-Path $Root "crates\maskit-core\Cargo.toml")) {
+    $nativeTargetDir = Join-Path $Root "crates\maskit-core\target"
+    $oldEAPN = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & cargo build --release --locked --manifest-path (Join-Path $Root "crates\maskit-core\Cargo.toml") --target-dir $nativeTargetDir 2>&1 | Write-Host
+    $nativeRc = $LASTEXITCODE
+    $ErrorActionPreference = $oldEAPN
+    if ($nativeRc -ne 0) { Restore-Version; Write-Error "maskit-core 原生内核编译失败（exit $nativeRc）"; exit 1 }
+    $nativeDll = Join-Path $nativeTargetDir "release\maskit_core.dll"
+    if (-not (Test-Path $nativeDll)) { Restore-Version; Write-Error "maskit-core 产物缺失: $nativeDll"; exit 1 }
+    $script:NativeCoreBuilt = $true
+}
 # PyInstaller 的进度与告警同样走 stderr（同上）
 $oldEAP4 = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -304,6 +319,9 @@ $ErrorActionPreference = $oldEAP4
 if ($pyiExit -ne 0) { Restore-Version; Write-Error "引擎打包失败（exit $pyiExit）"; exit 1 }
 if (-not (Test-Path "dist_engine\MaskitEngine\MaskitEngine.exe")) {
     Restore-Version; Write-Error "引擎产物缺失"; exit 1
+}
+if ($script:NativeCoreBuilt -and -not (Test-Path "dist_engine\MaskitEngine\_internal\maskit_core.dll")) {
+    Restore-Version; Write-Error "冻结引擎缺少 _internal/maskit_core.dll 原生加速内核"; exit 1
 }
 
 # 在独立数据目录与随机端口验证真正的 frozen 产物，不触碰已安装客户端。

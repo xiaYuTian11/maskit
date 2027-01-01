@@ -104,6 +104,9 @@ hiddenimports = (
         # mitmproxy 某些运行路径动态依赖 unittest（截图报错 No module named 'unittest'）
         # PyInstaller 分析遗漏时会在打包机正常、用户机启动代理失败。
         'unittest',
+        # 原生加速内核 ctypes 加载器与低配资源画像（transparent/zh_names 动态或回退导入）
+        'native_core',
+        'resource_profile',
         # 官方订阅通道 combined-ca.pem 合并标准 Mozilla 根证书束
         'certifi',
     ]
@@ -173,6 +176,8 @@ datas = (
        , (str(ENGINE_DIR / 'ocr_engine.py'), '.')
        # 可选 OCR 组件的下载/校验/自检（ocr_engine 懒加载它注入 sys.path）
        , (str(ENGINE_DIR / 'ocr_runtime.py'), '.')
+       , (str(ENGINE_DIR / 'native_core.py'), '.')
+       , (str(ENGINE_DIR / 'resource_profile.py'), '.')
        , (str(ENGINE_DIR / 'config.example.json'), '.')]
     # 本地 NER 模型（98MB）**不再随包分发**（0.25 起）：桌面安装包改为按需下载，
     # 用户首次开启语义识别时下载到 %APPDATA%/Maskit/ner-models/ner_mini_zh。
@@ -185,10 +190,30 @@ datas = (
     + _skill_bundle(ROOT_DIR)
 )
 
+def _native_binaries():
+    """原生加速内核 cdylib（crates/maskit-core，由构建脚本在 PyInstaller 前 cargo build --release）。
+
+    目标目录 `'.'`：PyInstaller 6 onedir 会落到 `_internal/<libname>`，
+    `native_core._candidate_paths()` 显式覆盖 `_internal` 与 `sys._MEIPASS`。
+    若构建前未编译（如开发者直接手动跑 PyInstaller），返回空列表不阻塞打包，
+    运行时自动回退纯 Python；正式构建入口（build.sh / build.ps1 / release.yml）
+    均在 PyInstaller 前构建并断言产物存在。
+    """
+    name = ('maskit_core.dll' if sys.platform == 'win32'
+            else 'libmaskit_core.dylib' if sys.platform == 'darwin'
+            else 'libmaskit_core.so')
+    tdir = ROOT_DIR / 'crates' / 'maskit-core' / 'target'
+    for profile in ('release', 'debug'):
+        p = tdir / profile / name
+        if p.is_file():
+            return [(str(p), '.')]
+    return []
+
+
 a = Analysis(
     [str(ENGINE_DIR / 'engine_entry.py')],
     pathex=[str(ENGINE_DIR), str(ROOT_DIR)],
-    binaries=[],
+    binaries=_native_binaries(),
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

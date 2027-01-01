@@ -633,7 +633,7 @@ function searchAdvSections(
 function SettingToggle({ label, desc, checked, onChange }: { label: string; desc: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border-b border-border px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
-      <span className="flex min-w-0 items-center gap-1.5 text-[13px]">
+      <span className="flex min-w-0 items-center gap-1.5 text-body">
         <span className="truncate">{label}</span>
         <Hint text={desc} />
       </span>
@@ -1324,37 +1324,31 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
 
   return (
     <div className="space-y-4">
-      {/* 独立页（clients/words/extension）保留副标题与保存态；settings 主视图由顶栏提供唯一主标题 */}
-      {embeddedTab ? (
-        <PageHeader
-          title={embeddedTab === 'words'
-            ? t('settings.pageTitle.words')
-            : embeddedTab === 'clients'
-              ? t('settings.pageTitle.clients')
-              : t('settings.pageTitle.extension')}
-          subtitle={embeddedTab === 'words'
-            ? t('settings.pageSubtitle.words')
-            : embeddedTab === 'clients'
-              ? t('settings.pageSubtitle.clients')
-              : t('settings.pageSubtitle.extension')}
-          actions={
-            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              {saving
-                ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{t('settings.saving')}</>
-                : <><Check className="h-3.5 w-3.5 text-success-ink" />{t('settings.autoSaved')}</>}
-            </span>
-          }
-        />
-      ) : (
-        <div className="flex items-center justify-between gap-2 px-0.5">
-          <p className="text-xs text-muted-foreground">{t('settings.pageSubtitle.advanced')}</p>
-          <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+      {/* 页面主标题：全站唯一的 24px <h1>。embedded 模式（/words、/clients、/extension）
+          用自己的页名，主视图用「设置」；右侧固定「保存中 / 已自动保存」状态。
+          旧版主视图只放一行 12px 副标题，把主标题留给顶欄 14px 标题 —— 字号比其它页
+          差一档，这里统一到同一种 PageHeader。 */}
+      <PageHeader
+        title={
+          embeddedTab === 'words' ? t('settings.pageTitle.words')
+            : embeddedTab === 'clients' ? t('settings.pageTitle.clients')
+              : embeddedTab === 'extension' ? t('settings.pageTitle.extension')
+                : t('nav.settings')
+        }
+        subtitle={
+          embeddedTab === 'words' ? t('settings.pageSubtitle.words')
+            : embeddedTab === 'clients' ? t('settings.pageSubtitle.clients')
+              : embeddedTab === 'extension' ? t('settings.pageSubtitle.extension')
+                : t('settings.pageSubtitle.advanced')
+        }
+        actions={
+          <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             {saving
               ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{t('settings.saving')}</>
               : <><Check className="h-3.5 w-3.5 text-success-ink" />{t('settings.autoSaved')}</>}
           </span>
-        </div>
-      )}
+        }
+      />
 
       {!!cfg?._meta?.warnings?.length && (
         <div role="alert" className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive-ink">
@@ -1392,7 +1386,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                 />
               </div>
               <TabsList className="flex h-auto w-full flex-row gap-0.5 overflow-x-auto bg-transparent p-0 lg:flex-col lg:items-stretch">
-                <TabsTrigger value="advanced" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
+                <TabsTrigger value="advanced" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-body data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
                   <span className="truncate">{t('settings.tab.advanced')}</span>
                   {hasUnseenSettingsTabFeature('advanced', seenFeatures) && (
                     <span className="ml-auto rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
@@ -1400,9 +1394,9 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     </span>
                   )}
                 </TabsTrigger>
-                <TabsTrigger value="security" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.security')}</TabsTrigger>
-                <TabsTrigger value="tools" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.tools')}</TabsTrigger>
-                <TabsTrigger value="appearance" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
+                <TabsTrigger value="security" className="justify-start rounded-lg px-2.5 py-2 text-body data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.security')}</TabsTrigger>
+                <TabsTrigger value="tools" className="justify-start rounded-lg px-2.5 py-2 text-body data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.tools')}</TabsTrigger>
+                <TabsTrigger value="appearance" className="justify-start gap-1.5 rounded-lg px-2.5 py-2 text-body data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">
                   <span className="truncate">{t('settings.tab.appearance')}</span>
                   {hasUnseenSettingsTabFeature('appearance', seenFeatures) && (
                     <span className="ml-auto rounded bg-primary/15 px-1 py-px text-[9px] font-semibold uppercase text-primary-ink">
@@ -1410,7 +1404,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     </span>
                   )}
                 </TabsTrigger>
-                <TabsTrigger value="about" className="justify-start rounded-lg px-2.5 py-2 text-[13px] data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.about')}</TabsTrigger>
+                <TabsTrigger value="about" className="justify-start rounded-lg px-2.5 py-2 text-body data-[state=active]:bg-primary/12 data-[state=active]:text-primary-ink data-[state=active]:shadow-none">{t('settings.tab.about')}</TabsTrigger>
               </TabsList>
               <div className="mt-2 hidden space-y-0.5 border-t border-border/50 pt-2 lg:block">
                 <Link to="/clients" className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground">
@@ -1442,7 +1436,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
         {embeddedTab === 'clients' && (
         <TabsContent value="clients" className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            <p className="text-[13px] text-muted-foreground">
+            <p className="text-body text-muted-foreground">
               {tf('settings.clients.count', { n: upstreams.length })}
             </p>
             <Input
@@ -1584,7 +1578,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   {/* Base URL 行：一键复制符合 SDK 规范的 Base URL（OpenAI 规范带 /v1） */}
                   <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-2.5 py-1.5">
                     <span className="shrink-0 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">{t('settings.clients.baseUrl')}</span>
-                    <code className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-foreground">{standardBaseUrl}</code>
+                    <code className="min-w-0 flex-1 truncate font-mono text-caption font-medium text-foreground">{standardBaseUrl}</code>
                     <Button
                       size="2xs" variant="ghost" className="shrink-0 gap-1 px-2"
                       onClick={() => triggerCopy(`url:${u.name}`, standardBaseUrl)}
@@ -1677,7 +1671,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
 
             <TabsContent value="custom" className="space-y-4">
           <div className="flex items-center justify-between">
-            <p className="text-[13px] text-muted-foreground">
+            <p className="text-body text-muted-foreground">
               {tf('settings.words.count', { a: Object.keys(words).length, b: Object.values(words).reduce((a, b) => a + b.length, 0) })}
             </p>
             <div className="flex gap-1.5">
@@ -1803,7 +1797,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                       className="shrink-0"
                       title={isCatDisabled ? t('settings.words.catEnableHint') : t('settings.words.catDisableHint')}
                     />
-                    <span className={cn('text-[13px] font-semibold', isCatDisabled && 'text-muted-foreground line-through')}>{cat}</span>
+                    <span className={cn('text-body font-semibold', isCatDisabled && 'text-muted-foreground line-through')}>{cat}</span>
                     <span className={cn('flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-2xs font-semibold', isCatDisabled ? 'bg-muted text-muted-foreground' : 'bg-primary/10 text-primary-ink')}>
                       {list.length}
                     </span>
@@ -2462,7 +2456,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                     设置页只保留入口，避免同一组控件两处维护。 */}
                 <Link
                   to="/ner"
-                  className="flex items-center justify-between gap-2 rounded-md border-b border-border px-1.5 py-2.5 text-[13px] transition-colors last:border-0 hover:bg-muted/60"
+                  className="flex items-center justify-between gap-2 rounded-md border-b border-border px-1.5 py-2.5 text-body transition-colors last:border-0 hover:bg-muted/60"
                 >
                   <span>{t('settings.sw.nerAi')}</span>
                   <span className="flex items-center gap-1 text-2xs text-muted-foreground">
@@ -2495,7 +2489,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
               <div>
                 {/* 界面语言切换（i18n） */}
                 <div className="flex items-center justify-between gap-2 border-b border-border px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
-                  <span className="text-[13px]">{t('settings.language')}</span>
+                  <span className="text-body">{t('settings.language')}</span>
                   <Select value={lang} onValueChange={(v) => setLang(v as 'zh' | 'en')}>
                     <SelectTrigger className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
                     <SelectContent>
@@ -2532,7 +2526,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                       />
                       {cfg?.ui_idle_release !== false && (
                         <div className="flex items-center justify-between gap-2 border-b border-border px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
-                          <span className="text-[13px]">{t('settings.advanced.uiIdleMinutes')}</span>
+                          <span className="text-body">{t('settings.advanced.uiIdleMinutes')}</span>
                           <Select
                             value={String(cfg?.ui_idle_release_minutes ?? 10)}
                             onValueChange={(v) => save({ ui_idle_release_minutes: Number(v) })}
@@ -2552,7 +2546,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   )}
                   <div className="flex items-center justify-between gap-2 px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
                     <div className="min-w-0 pr-2">
-                      <div className="text-[13px]">{t('settings.advanced.ocrIdleRelease')}</div>
+                      <div className="text-body">{t('settings.advanced.ocrIdleRelease')}</div>
                       <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">
                         {t('settings.advanced.ocrIdleReleaseDesc')}
                       </div>
@@ -2572,7 +2566,7 @@ export default function SettingsPage({ embeddedTab }: { embeddedTab?: string } =
                   </div>
                   <div className="flex items-center justify-between gap-2 px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
                     <div className="min-w-0 pr-2">
-                      <div className="text-[13px]">{t('settings.advanced.nerIdleRelease')}</div>
+                      <div className="text-body">{t('settings.advanced.nerIdleRelease')}</div>
                       <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">
                         {t('settings.advanced.nerIdleReleaseDesc')}
                       </div>

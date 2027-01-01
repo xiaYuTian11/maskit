@@ -8,6 +8,7 @@
 5. 配置链（default / normalize / example / transparent 下发）与前端开关完整接线。
 """
 import json
+import os
 import sys
 import threading
 import time
@@ -201,5 +202,41 @@ class NerIdleReleaseTests(unittest.TestCase):
         self.assertEqual(i18n.count("'settings.advanced.nerIdleRelease':"), 2)
 
 
+
+class NerIdleCapTests(unittest.TestCase):
+    """低内存画像的空闲卸载上限（resource_profile.idle_release_ttl_cap_s）。
+
+    红线：只收紧正数；0（用户显式要求常驻不释放）必须放行；环境变量同样受上限约束。
+    """
+
+    def setUp(self):
+        self._old_ttl = N._NER_IDLE_TTL_S
+        self._old_cap = N._IDLE_TTL_CAP_S
+        N._IDLE_TTL_CAP_S = 120  # 模拟 1G 容器画像
+        N.set_idle_release_ttl(300)
+
+    def tearDown(self):
+        N._IDLE_TTL_CAP_S = self._old_cap
+        N.set_idle_release_ttl(self._old_ttl)
+
+    def test_configured_ttl_is_capped(self):
+        self.assertEqual(N._effective_ner_idle_ttl_s(), 120)
+
+    def test_never_release_is_respected(self):
+        N.set_idle_release_ttl(0)
+        self.assertEqual(N._effective_ner_idle_ttl_s(), 0)
+
+    def test_smaller_ttl_is_not_raised(self):
+        N.set_idle_release_ttl(60)
+        self.assertEqual(N._effective_ner_idle_ttl_s(), 60)
+
+    def test_env_var_is_capped_too(self):
+        with mock.patch.dict(os.environ,
+                             {"MASKIT_NER_IDLE_RELEASE_S": "600"}):
+            self.assertEqual(N._effective_ner_idle_ttl_s(), 120)
+
+    def test_no_cap_keeps_configured_value(self):
+        N._IDLE_TTL_CAP_S = None
+        self.assertEqual(N._effective_ner_idle_ttl_s(), 300)
 if __name__ == "__main__":
     unittest.main()

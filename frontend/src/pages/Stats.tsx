@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { ShareCard } from '@/components/stats/ShareCard'
 import { StatCard } from '@/components/patterns/StatCard'
+import { PageHeader } from '@/components/patterns/PageHeader'
 
 type Granularity = 'day' | 'hour'
 
@@ -98,10 +99,7 @@ export default function StatsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-muted-foreground">{t('stats.subtitle')}</p>
-        <ShareCard />
-      </div>
+      <PageHeader title={t('nav.stats')} subtitle={t('stats.subtitle')} actions={<ShareCard />} />
 
       {isError && (
         <div className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">
@@ -206,7 +204,7 @@ export default function StatsPage() {
               <Gauge className="h-[18px] w-[18px]" />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-[13px] font-semibold leading-5 text-foreground">
+              <div className="flex items-center gap-1.5 text-body font-semibold leading-5 text-foreground">
                 <span>{t('dash.prefixToggleTitle')}</span>
                 <Hint text={t('dash.prefixFidelityTooltip')} />
               </div>
@@ -226,7 +224,7 @@ export default function StatsPage() {
                   <span className="truncate">{t('dash.prefixClean')}</span>
                   <Hint text={t('dash.prefixCleanTooltip')} />
                 </div>
-                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                <div className="text-heading font-semibold leading-tight tabular-nums text-foreground">
                   {prefix ? formatPercent(prefix.clean_rate, 1, { isNotFull: prefix.clean < prefix.masks }) : '—'}
                 </div>
                 <div className="truncate text-2xs text-muted-foreground">
@@ -242,7 +240,7 @@ export default function StatsPage() {
                   <span className="truncate">{t('dash.prefixReuse')}</span>
                   <Hint text={t('dash.prefixReuseTooltip')} />
                 </div>
-                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                <div className="text-heading font-semibold leading-tight tabular-nums text-foreground">
                   {prefix?.reuse_rate != null
                     ? formatPercent(prefix.reuse_rate, 1, {
                         isNotFull: prefix.rewritten > 0 && prefix.suffix_reused < prefix.rewritten,
@@ -274,7 +272,7 @@ export default function StatsPage() {
                     }
                   />
                 </div>
-                <div className="text-[20px] font-semibold leading-tight tabular-nums text-foreground">
+                <div className="text-heading font-semibold leading-tight tabular-nums text-foreground">
                   {prefix?.avg_first_diff != null ? formatBytes(prefix.avg_first_diff) : '—'}
                 </div>
                 <div className="truncate text-2xs text-muted-foreground">
@@ -529,7 +527,7 @@ function Leaderboards({ days, granularity, hidden }: { days: number; granularity
         hint={`${t('stats.wordRankingHint')} · ${dayWindow}d`}
         rows={groupedWordRows}
         max={wordMax}
-        color="#10b981"
+        color="hsl(var(--success))"
         showPlain={showPlain}
         onTogglePlain={() => setShowPlain((v) => !v)}
         onView={(r) => setViewWord(r)}
@@ -540,7 +538,7 @@ function Leaderboards({ days, granularity, hidden }: { days: number; granularity
         hint={`${t('stats.labelDistHint')} · ${dayWindow}d`}
         rows={labels.map((l) => ({ key: l.label, name: l.label, count: l.count }))}
         max={labelMax}
-        color="#8b5cf6"
+        color="hsl(var(--primary))"
       />
       {/* 词条详情弹窗：明文切换时超长词（key 串等）点开看全文 */}
       <Dialog open={viewWord !== null} onOpenChange={(v) => !v && setViewWord(null)}>
@@ -620,6 +618,7 @@ function RankCard({
 }) {
   const { t } = useI18n()
   // 前三名配色：金/银/铜。第 4 名起统一用卡片主色，避免整列花掉。
+  // 金/银/铜：排行榜前三的功能性配色，语义固定，不随主题令牌漂移，故保留显式色值。
   const medal = ['#f59e0b', '#94a3b8', '#b45309']
   return (
     <div className="flex flex-col rounded-xl border bg-card p-5 shadow-card">
@@ -679,13 +678,13 @@ function RankCard({
                   <span className="flex items-center gap-1.5">
                     {onView ? (
                       r.cred ? (
-                        <span className="truncate font-mono text-[12px] text-muted-foreground" title={maskWord(r.name, true)}>
+                        <span className="truncate font-mono text-caption text-muted-foreground" title={maskWord(r.name, true)}>
                           {maskWord(r.name, true)}
                         </span>
                       ) : (
                         <button
                           type="button"
-                          className="truncate font-mono text-[12px] hover:underline"
+                          className="truncate font-mono text-caption hover:underline"
                           title={r.name}
                           onClick={() => onView(r)}
                         >
@@ -693,7 +692,7 @@ function RankCard({
                         </button>
                       )
                     ) : (
-                      <span className="truncate font-mono text-[12px] font-medium text-foreground" title={r.name}>
+                      <span className="truncate font-mono text-caption font-medium text-foreground" title={r.name}>
                         {display}
                       </span>
                     )}
@@ -710,7 +709,7 @@ function RankCard({
                     />
                   </span>
                 </span>
-                <span className="shrink-0 font-mono text-[13px] font-semibold tabular-nums">{fmtNum(r.count, t)}</span>
+                <span className="shrink-0 font-mono text-body font-semibold tabular-nums">{fmtNum(r.count, t)}</span>
               </li>
             )
           })}

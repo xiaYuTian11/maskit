@@ -101,11 +101,11 @@ export function SponsorNudge({ onSponsor, suppressed = false }: { onSponsor: () 
   }
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-[300px] max-w-[calc(100vw-2rem)] rounded-xl border border-border/60 bg-card p-3 shadow-card-hover">
+    <div className="fixed bottom-4 left-4 z-40 w-[300px] max-w-[calc(100vw-2rem)] rounded-xl border border-border/60 bg-card p-3 shadow-card-hover">
       <div className="flex items-start gap-2">
         <Heart className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium">{tf('sponsor.nudgeTitle', { n: maskLabel })}</div>
+          <div className="text-body font-medium">{tf('sponsor.nudgeTitle', { n: maskLabel })}</div>
           <div className="mt-1 text-2xs leading-5 text-muted-foreground">
             {t('sponsor.nudgeDesc')}
           </div>

@@ -5,8 +5,8 @@ import { cn } from '@/lib/utils'
 /**
  * 页面标题区（每页唯一的 h1）。
  *
- * 为什么要有它：8 个页面的页头此前是 4 种写法——控制台用 `text-[24px]
- * font-semibold`、其余用 `text-2xl font-bold`，副标题一处 `text-[13px]`、
+ * 为什么要有它：8 个页面的页头此前是 4 种写法——控制台用 `text-2xl
+ * font-semibold`、其余用 `text-2xl font-bold`，副标题一处 `text-body`、
  * 一处 `text-sm font-medium`。肉眼几乎看不出差别，但正是这种「一次一个样」
  * 让整站少了统一的节奏：字号、字重、行距、与正文的间距全部漂移。
  *
@@ -31,7 +31,7 @@ export function PageHeader({
     <div className={cn('flex flex-wrap items-end justify-between gap-3', className)}>
       <div className="min-w-0">
         <h1 className="text-2xl font-semibold tracking-[-0.02em]">{title}</h1>
-        {subtitle ? <p className="mt-1 text-[13px] text-muted-foreground">{subtitle}</p> : null}
+        {subtitle ? <p className="mt-1 text-body text-muted-foreground">{subtitle}</p> : null}
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
     </div>

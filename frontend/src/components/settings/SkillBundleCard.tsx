@@ -83,7 +83,7 @@ export function SkillBundleCard({ version }: { version?: string }) {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        <p className="text-[13px] leading-relaxed text-muted-foreground">{t('settings.skill.desc')}</p>
+        <p className="text-body leading-relaxed text-muted-foreground">{t('settings.skill.desc')}</p>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" className="h-7" onClick={doDownload} disabled={downloading}>
             {downloading ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Download className="mr-1 h-3 w-3" />}

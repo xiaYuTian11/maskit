@@ -4003,6 +4003,13 @@ class PanelConfigTests(unittest.TestCase):
         old_db = event_store.DB_PATH
         old_panel_db = panel.DB_PATH
         old_token = panel.API_TOKEN
+        # 外部环境不能漏：源码态跑过一次面板后 `engine/config.json` 就存在，
+        # `load_config()` 会在 handler 里把 `log_mode=summary` 热重载进内存，
+        # summary 白名单不落 `msg` 字段，读回来就是 KeyError。
+        old_cfg_path = panel.CONFIG_PATH
+        old_log_mode = event_store.effective_log_mode()
+        panel.CONFIG_PATH = ROOT / f".test-type-filter-cfg-{os.getpid()}.json"
+        event_store.set_log_mode("detailed")
         try:
             event_store._reset_writer()
             event_store.DB_PATH = ROOT / f".test-type-filter-events-{os.getpid()}.sqlite3"
@@ -4041,6 +4048,8 @@ class PanelConfigTests(unittest.TestCase):
             event_store.DB_PATH = old_db
             panel.DB_PATH = old_panel_db
             panel.API_TOKEN = old_token
+            panel.CONFIG_PATH = old_cfg_path
+            event_store.set_log_mode(old_log_mode)
 
     def test_transparent_emit_writes_sqlite_event_store(self):
         old_db = event_store.DB_PATH

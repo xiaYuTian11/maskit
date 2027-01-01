@@ -1,0 +1,24 @@
+[package]
+name = "maskit-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Maskit local privacy gateway native hot-path kernels (pure C ABI, zero background threads)"
+license = "AGPL-3.0-or-later"
+
+[lib]
+name = "maskit_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aho-corasick = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# 严禁 panic = "abort"：所有导出函数依赖 catch_unwind 兜底，abort 会直接杀掉宿主引擎进程。
+# 严禁 target-cpu=native：保证低配/老 CPU 跨机器运行不会出现 SIGILL 非法指令。

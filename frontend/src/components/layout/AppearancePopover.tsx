@@ -129,7 +129,7 @@ export function AppearancePopover({ dark, onToggleTheme }: AppearancePopoverProp
               <Sparkles className="h-3.5 w-3.5" />
             </div>
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold leading-tight text-foreground">{t('appearance.title')}</div>
+              <div className="text-body font-semibold leading-tight text-foreground">{t('appearance.title')}</div>
             </div>
           </div>
 

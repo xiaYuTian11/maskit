@@ -225,5 +225,29 @@ class OcrIdleConfigParityTests(unittest.TestCase):
         self.assertIs(panel.default_config()["ui_idle_release"], True)
 
 
+
+class OcrIdleCapTests(unittest.TestCase):
+    """低内存画像的空闲卸载上限（与 NER 同一口径）。"""
+
+    def setUp(self):
+        self._old_cfg = E._CFG_IDLE_TTL_S
+        self._old_cap = E._IDLE_TTL_CAP_S
+        E._IDLE_TTL_CAP_S = 120
+        E.set_idle_release_ttl(600)
+
+    def tearDown(self):
+        E._IDLE_TTL_CAP_S = self._old_cap
+        E.set_idle_release_ttl(self._old_cfg)
+
+    def test_configured_ttl_is_capped(self):
+        self.assertEqual(E._effective_idle_ttl_s(), 120)
+
+    def test_never_release_is_respected(self):
+        E.set_idle_release_ttl(0)
+        self.assertEqual(E._effective_idle_ttl_s(), 0)
+
+    def test_no_cap_keeps_configured_value(self):
+        E._IDLE_TTL_CAP_S = None
+        self.assertEqual(E._effective_idle_ttl_s(), 600)
 if __name__ == "__main__":
     unittest.main()

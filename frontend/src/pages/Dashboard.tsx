@@ -53,6 +53,8 @@ import { isCredentialLabel, maskWord } from '@/lib/sensitive-word'
 import { groupWordsByIngress, ingressQuery } from '@/lib/ingress-groups'
 import { Hint } from '@/components/common/Hint'
 import { StatCard } from '@/components/patterns/StatCard'
+import { PageHeader } from '@/components/patterns/PageHeader'
+import { SettingGroup, SettingRow } from '@/components/ui/setting-group'
 import { toast } from '@/lib/toast'
 import { useI18n } from '@/lib/i18n'
 import { isTauri } from '@/lib/shield-fetch'
@@ -92,7 +94,7 @@ function renderStatValue(v?: string | null) {
   if (typeof v === 'string' && v.startsWith('$')) {
     return (
       <>
-        <span className="mr-0.5 text-[20px] font-normal text-muted-foreground">$</span>
+        <span className="mr-0.5 text-heading font-normal text-muted-foreground">$</span>
         <span>{v.slice(1)}</span>
       </>
     )
@@ -731,7 +733,9 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
+      <PageHeader title={t('nav.dashboard')} subtitle={t('dash.subtitle')} />
+
       {/* ===== 聚合顶部提示：最多展示 1 条，其余折叠为 +N ===== */}
       {banners.length > 0 && (
         <div className="space-y-2">
@@ -787,7 +791,7 @@ export default function Dashboard() {
                 </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-semibold tracking-tight text-foreground">
+                    <span className="text-title font-semibold tracking-tight text-foreground">
                       {isStarting
                         ? t('dash.startingTitle')
                         : isStopping
@@ -932,7 +936,7 @@ export default function Dashboard() {
         <Card className="overflow-hidden border bg-card shadow-card lg:col-span-8">
           <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
             <div className="flex items-center gap-2.5">
-              <h2 className="text-[14px] font-semibold text-foreground">{t('dash.recentLogs')}</h2>
+              <h2 className="text-title font-semibold text-foreground">{t('dash.recentLogs')}</h2>
               <span className="rounded-full border border-border/60 bg-inset px-2 py-px font-mono text-micro text-muted-foreground">{t('dash.livePush')}</span>
             </div>
             <Link to="/logs" className="flex items-center gap-1 text-xs font-semibold text-primary-ink hover:underline">
@@ -955,7 +959,7 @@ export default function Dashboard() {
                 {recentMerged.map((e) => (
                   <TableRow
                     key={e.seq}
-                    className="cursor-pointer border-b border-border/40 text-[13px] transition-colors hover:bg-foreground/[0.04]"
+                    className="cursor-pointer border-b border-border/40 text-body transition-colors hover:bg-foreground/[0.04]"
                     onClick={() => { setDetailSeq(e._detailSeq ?? e.seq); setDetailOpen(true) }}
                   >
                     <TableCell className="whitespace-nowrap px-3 py-2 tabular-nums text-2xs text-muted-foreground">
@@ -1041,47 +1045,59 @@ export default function Dashboard() {
         </Card>
 
         <div className="space-y-4 lg:col-span-4">
-          {/* 快捷防护策略（原生 sm Switch，告别 scale-90） */}
-          <Card className="overflow-hidden border bg-card shadow-card">
-            <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
-              <h2 className="flex items-center gap-2 text-[14px] font-semibold">
-                <ShieldCheck className="h-4 w-4 text-primary-ink" />
+          {/* 快捷防护策略：统一走 SettingGroup/SettingRow（与设置页同一种 inset 分组），
+              不再手写一套 border-t + hover 的行样式。行内文本用 <label htmlFor> 关联开关，
+              保留「点文字也能切」的习惯；Hint 是 button，点它不会误触开关（HTML 规范里
+              label 不会向交互式后代转发激活行为）。 */}
+          <SettingGroup
+            title={
+              <span className="flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-primary-ink" />
                 {t('dash.security')}
-              </h2>
+              </span>
+            }
+            action={
               <span className="flex items-center gap-1.5 rounded-full border border-border/60 bg-inset px-2 py-px text-micro font-medium text-muted-foreground">
                 <span className="h-1.5 w-1.5 rounded-full bg-success" />
                 {t('dash.live')}
               </span>
-            </div>
-            <CardContent className="space-y-0 p-0">
-              {([
-                ['fail_closed', t('dash.failClosed'), t('dash.failClosedDesc')],
-                ['response_scan', t('dash.respScan'), t('dash.respScanDesc')],
-                ['autostart', t('dash.autostart'), t('dash.autostartDesc')],
-                ['auto_start_proxy', t('dash.autoStartProxy'), t('dash.autoStartProxyDesc')],
-              ] as [string, string, string][]).map(([k, title, desc]) => (
-                <label
+            }
+          >
+            {([
+              ['fail_closed', t('dash.failClosed'), t('dash.failClosedDesc')],
+              ['response_scan', t('dash.respScan'), t('dash.respScanDesc')],
+              ['autostart', t('dash.autostart'), t('dash.autostartDesc')],
+              ['auto_start_proxy', t('dash.autoStartProxy'), t('dash.autoStartProxyDesc')],
+            ] as [string, string, string][]).map(([k, title, desc]) => {
+              const on = Boolean((status as Record<string, unknown> | undefined)?.[k])
+              const inputId = `dash-sec-${k}`
+              return (
+                <SettingRow
                   key={k}
-                  className="flex cursor-pointer select-none items-center justify-between border-t border-border/50 px-4 py-3 transition-colors first:border-t-0 hover:bg-foreground/[0.03]"
-                >
-                  <div className="flex min-w-0 items-center gap-1.5 pr-2">
-                    <span className="truncate text-[13px] font-medium">{title}</span>
-                    <Hint text={desc} />
-                  </div>
-                  <Switch
-                    size="sm"
-                    checked={Boolean((status as Record<string, unknown> | undefined)?.[k])}
-                    onCheckedChange={(v) => toggle(k, v)}
-                  />
-                </label>
-              ))}
-            </CardContent>
-          </Card>
+                  label={
+                    <label htmlFor={inputId} className="flex min-w-0 cursor-pointer items-center gap-1.5">
+                      <span className="truncate">{title}</span>
+                      <Hint text={desc} />
+                    </label>
+                  }
+                  control={
+                    <Switch
+                      id={inputId}
+                      size="sm"
+                      checked={on}
+                      onCheckedChange={(v) => toggle(k, v)}
+                      className="shrink-0"
+                    />
+                  }
+                />
+              )
+            })}
+          </SettingGroup>
 
           {/* 活跃客户端简表 */}
           <Card className="overflow-hidden border bg-card shadow-card">
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
-              <h2 className="text-[14px] font-semibold">{t('dash.clientsTitle')}</h2>
+              <h2 className="text-title font-semibold">{t('dash.clientsTitle')}</h2>
               <Link to="/clients" className="text-xs font-medium text-primary-ink hover:underline">
                 {t('dash.viewAll')}
               </Link>

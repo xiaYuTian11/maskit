@@ -293,7 +293,7 @@ export default function AuditPage() {
   })
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* 页头 */}
       <PageHeader
         title={t('nav.audit')}
@@ -430,7 +430,7 @@ export default function AuditPage() {
             ] as [string, string, string][]).map(([k, title, desc]) => (
               <label key={k} className="flex cursor-pointer select-none flex-col justify-between rounded-lg border bg-muted/30 p-3 transition-colors hover:border-primary/40">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[13px] font-medium">{title}</span>
+                  <span className="text-body font-medium">{title}</span>
                   <Switch checked={!!(auditCfg[k] as boolean)} onCheckedChange={(v) => saveAudit({ op: 'set', path: [k], value: v })} className="scale-90" />
                 </div>
                 <p className="mt-1 text-2xs text-muted-foreground">{desc}</p>
@@ -442,7 +442,7 @@ export default function AuditPage() {
           <div className="grid gap-3 md:grid-cols-2">
             <div className="rounded-lg border bg-muted/30 p-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-medium">{t('audit.preset')}</span>
+                <span className="text-body font-medium">{t('audit.preset')}</span>
                 <Select value={auditPreset} onValueChange={applyPreset}>
                   <SelectTrigger className="h-8 w-44 text-xs"><SelectValue /></SelectTrigger>
                   <SelectContent>
@@ -464,21 +464,21 @@ export default function AuditPage() {
             </div>
             <div className="rounded-lg border bg-muted/30 p-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-medium">{t('audit.blockSwitch')}</span>
+                <span className="text-body font-medium">{t('audit.blockSwitch')}</span>
                 <Switch checked={auditBlockOn} onCheckedChange={(v) => saveAudit({ op: 'set', path: ['fail_closed'], value: v })} className="scale-90" />
               </div>
               <p className="mt-1 text-2xs text-muted-foreground">{t('audit.blockSwitchDesc')}</p>
             </div>
             <label className="flex cursor-pointer select-none flex-col justify-between rounded-lg border bg-muted/30 p-3 transition-colors hover:border-primary/40">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-medium">{t('audit.autoReport')}</span>
+                <span className="text-body font-medium">{t('audit.autoReport')}</span>
                 <Switch checked={!!(auditCfg.auto_report as boolean)} onCheckedChange={(v) => saveAudit({ op: 'set', path: ['auto_report'], value: v })} className="scale-90" />
               </div>
               <p className="mt-1 text-2xs text-muted-foreground">{t('audit.reportHint')}</p>
             </label>
             <div className="rounded-lg border bg-muted/30 p-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px] font-medium">{t('audit.severityFloor')}</span>
+                <span className="text-body font-medium">{t('audit.severityFloor')}</span>
                 <Select value={auditFloor} onValueChange={(v) => saveAudit({ op: 'set', path: ['severity_floor'], value: v })}>
                   <SelectTrigger className="h-8 w-44 text-xs"><SelectValue /></SelectTrigger>
                   <SelectContent>
@@ -508,7 +508,7 @@ export default function AuditPage() {
                   <label key={sig} className="flex items-center justify-between border-b py-2">
                     <button
                       type="button"
-                      className="group flex min-w-0 items-center gap-1 text-[13px] text-muted-foreground hover:text-foreground"
+                      className="group flex min-w-0 items-center gap-1 text-body text-muted-foreground hover:text-foreground"
                       onClick={() => setDetailEvent({
                         seq: -1,
                         ts: 0,
@@ -546,7 +546,7 @@ export default function AuditPage() {
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="rounded-lg border bg-muted/30 p-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-medium">{t('audit.cmd.mode')}</span>
+                    <span className="text-body font-medium">{t('audit.cmd.mode')}</span>
                     <Select value={cmdMode} onValueChange={(v) => saveCmdBlock({ op: 'set', path: ['mode'], value: v })}>
                       <SelectTrigger className="h-8 w-40 text-xs"><SelectValue /></SelectTrigger>
                       <SelectContent>
@@ -563,7 +563,7 @@ export default function AuditPage() {
                   </p>
                 </div>
                 <div className="rounded-lg border bg-muted/30 p-3">
-                  <div className="text-[13px] font-medium">{t('audit.cmd.channels')}</div>
+                  <div className="text-body font-medium">{t('audit.cmd.channels')}</div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-4">
                     {([['tool', t('audit.cmd.channelTool')], ['text', t('audit.cmd.channelText')]] as [string, string][]).map(([ch, label]) => (
                       <label key={ch} className="flex cursor-pointer items-center gap-2 text-xs">
@@ -790,7 +790,7 @@ export default function AuditPage() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <Table className="w-full text-left text-[13px]">
+              <Table className="w-full text-left text-body">
                 <TableHeader>
                   <TableRow className="border-b text-xs text-muted-foreground">
                     <TableHead className="pb-2 pr-3 font-medium">{t('audit.colSeverity')}</TableHead>

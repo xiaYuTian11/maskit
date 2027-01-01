@@ -49,6 +49,9 @@ jobs:
       - name: Build PyInstaller sidecar
         run: |
           set -euo pipefail
+          cargo test --manifest-path crates/maskit-core/Cargo.toml --locked
+          cargo build --release --locked --manifest-path crates/maskit-core/Cargo.toml --target-dir crates/maskit-core/target
+          python3 scripts/check-native-core.py
           rm -rf dist_engine build_engine src-tauri/resources/engine
           python3 -m PyInstaller engine/maskit-engine.spec --noconfirm --distpath dist_engine --workpath build_engine
           mkdir -p src-tauri/resources/engine
@@ -57,6 +60,10 @@ jobs:
           chmod +x src-tauri/resources/engine/MaskitEngine
           test -x src-tauri/resources/engine/MaskitEngine
           test "$(find src-tauri/resources/engine/_internal -type f | wc -l)" -ge 100
+          engine_prefix="src-tauri/resources/engine"
+          native_dylib="${engine_prefix}/_internal/libmaskit_core.dylib"
+          test -s "$native_dylib"
+          python3 -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('macOS native core dylib load OK')" "$native_dylib"
 
       - name: Build Tauri DMG
         run: |

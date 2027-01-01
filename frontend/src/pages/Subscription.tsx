@@ -725,7 +725,7 @@ export default function SubscriptionPage() {
                               </Badge>
                             )}
                             {cliStatus?.target_dir && wrapperReady && (
-                              <code className="truncate font-mono text-[11px]">{cliStatus.target_dir}</code>
+                              <code className="truncate font-mono text-2xs">{cliStatus.target_dir}</code>
                             )}
                           </div>}
                         </div>
@@ -937,14 +937,14 @@ export default function SubscriptionPage() {
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
                       <div className="flex items-center gap-1.5">
                         <span className="text-muted-foreground">{t('subscription.endpointLabel')}</span>
-                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-2xs">
                           127.0.0.1:{portNum}
                         </code>
                         <span>{t(subscriptionListening ? 'subscription.listening' : 'subscription.notListening')}</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <span className="text-muted-foreground">{t('subscription.egressLabel')}</span>
-                        <span className="font-mono text-[11px]">
+                        <span className="font-mono text-2xs">
                           {effectiveEgress || t(egressSource === 'direct'
                             ? 'settings.subscription.egressSrcDirect' : 'subscription.noActiveEgress')}
                         </span>
@@ -1120,7 +1120,7 @@ export default function SubscriptionPage() {
 
                     {subData?.combined_ca_path && (
                       <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
-                        <code className="break-all font-mono text-[11px]">{subData.combined_ca_path}</code>
+                        <code className="break-all font-mono text-2xs">{subData.combined_ca_path}</code>
                         {subData.combined_ca_sha256 && (
                           <code className="font-mono text-[10px]">
                             sha256:{subData.combined_ca_sha256.slice(0, 12)}…
@@ -1162,7 +1162,7 @@ export default function SubscriptionPage() {
                       </Button>
                     </div>
 
-                    <pre className="max-h-48 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed select-all">
+                    <pre className="max-h-48 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-2xs leading-relaxed select-all">
                       {envBlockText}
                     </pre>
 
@@ -1189,7 +1189,7 @@ export default function SubscriptionPage() {
                           </Button>
                         </div>
                         <p className="text-2xs text-muted-foreground">{t('subscription.psFunctionHint')}</p>
-                        <pre className="max-h-32 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed select-all">
+                        <pre className="max-h-32 overflow-x-auto rounded-md border bg-muted/40 p-2.5 font-mono text-2xs leading-relaxed select-all">
                           {profile.snippets.powershell_function}
                         </pre>
                       </div>
@@ -1210,7 +1210,7 @@ export default function SubscriptionPage() {
             <DialogDescription>{t('subscription.overwriteEnableDesc')}</DialogDescription>
           </DialogHeader>
           {conflictModal?.files && conflictModal.files.length > 0 && (
-            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-2 font-mono text-[11px]">
+            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-2 font-mono text-2xs">
               {conflictModal.files.join('\n')}
             </pre>
           )}

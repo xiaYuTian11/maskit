@@ -369,9 +369,11 @@ details[open] > summary .chev {
    浅色下几乎全白，等于不生效。
    不用单独组件类，是因为全站卡片都用 bg-card —— 一处声明，整体统一。 */
 .bg-card {
+  /* color-mix() 需要 Chrome 111+/Firefox 113+/Safari 16.2+，超出 Chromium 79 基线；
+     改用等价 rgba，保证老内核（Chromium 79~110）也保留深色卡片顶光材质。 */
   background-image: linear-gradient(
     180deg,
-    color-mix(in srgb, #fff 4.5%, transparent) 0%,
+    rgb(255 255 255 / 0.045) 0%,
     transparent 55%
   );
 }
@@ -419,9 +421,8 @@ details[open] > summary .chev {
   background-image: linear-gradient(180deg, hsl(0 0% 100% / 0.03) 0%, transparent 120px);
 }
 .dialog-chrome {
-  background-color: hsl(var(--card) / 0.94);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  /* 默认无壁纸：实底，不跑 backdrop-filter（省 GPU）；壁纸态见 .has-custom-bg .dialog-chrome */
+  background-color: hsl(var(--card) / 0.98);
 }
 .has-custom-bg .dialog-surface {
   background-color: hsl(var(--card) / 0.88);
@@ -430,11 +431,37 @@ details[open] > summary .chev {
 }
 .has-custom-bg .dialog-chrome {
   background-color: hsl(var(--card) / 0.84);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
 }
 
+/* 兼容兜底（基线 Chromium 79+/Firefox 67+）：不支持 backdrop-filter 的内核
+   （如 Firefox 67~102）下，壁纸态 .vibrancy 的 72%/66% 半透明会让顶栏/侧栏文字
+   直接压在高对比壁纸上读不清。此处回退为不透明 --surface-sidebar，牺牲毛玻璃但保证可读。 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .has-custom-bg .vibrancy,
+  [data-theme='dark'] .has-custom-bg .vibrancy,
+  .has-custom-bg .dialog-surface,
+  .has-custom-bg .dialog-chrome,
+  .has-custom-bg .glass-overlay,
+  .has-custom-bg .hero-glass,
+  .has-custom-bg main .bg-card:not(button):not(.toolbar-surface .bg-card):not(.bg-card .bg-card) {
+    background-color: hsl(var(--card) / 0.97) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .has-custom-bg .vibrancy,
+  [data-theme='dark'] .has-custom-bg .vibrancy {
+    background-color: hsl(var(--surface-sidebar)) !important;
+  }
+}
 /* 玻璃浮层（Toast / 外观面板等）：不受 .has-custom-bg 实底覆盖影响的可读材质 */
 .glass-overlay {
-  background-color: hsl(var(--popover) / 0.94);
+  /* 默认无壁纸：高不透明度实底，不跑 backdrop-filter；壁纸态再启用实时毛玻璃 */
+  background-color: hsl(var(--popover));
+}
+.has-custom-bg .glass-overlay {
+  background-color: hsl(var(--popover) / 0.92);
   backdrop-filter: blur(20px) saturate(170%);
   -webkit-backdrop-filter: blur(20px) saturate(170%);
 }

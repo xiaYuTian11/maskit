@@ -426,7 +426,7 @@ export default function NerPage() {
           </div>
 
           <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border-b border-border px-1.5 py-2.5 transition-colors last:border-0 hover:bg-muted/60">
-            <span className="flex min-w-0 items-center gap-1.5 text-[13px]">
+            <span className="flex min-w-0 items-center gap-1.5 text-body">
               <span className="truncate">{t('settings.sw.nerRequireComplete')}</span>
               <Hint text={t('settings.sw.nerRequireCompleteDesc')} />
             </span>

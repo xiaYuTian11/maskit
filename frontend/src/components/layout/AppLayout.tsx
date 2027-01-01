@@ -468,6 +468,12 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const isLogsPage = routeLocation.pathname === '/logs'
   // 数据密集型页面：在大屏下放宽版心到 1536px，让表格和趋势图自然舒展；表单类页面保持 1200px
   const isWidePage = ['/', '/logs', '/stats', '/audit'].includes(routeLocation.pathname)
+  // 11 个路由**全部**在内容顶部自带 PageHeader（/words、/clients、/extension 由
+  // SettingsPage 的 embeddedTab 分支渲染同一个 PageHeader）。顶栏因此不再承担主标题：
+  // 若它继续输出同名 14px 标题，会出现「同名标题两次」且两个都是 <h1> —— 读屏会连续
+  // 念两遍、字号还差一档（24px vs 14px）。这里统一收成 `sr-only` 的 span：可读文本保留
+  // （读屏与 e2e 定位仍能找到页面名），DOM 里每页恰好一个 24px 的 <h1>。
+  const TopTitleTag = 'span'
 
   const toggleProxy = async () => {
     if (proxyBusy) return
@@ -505,12 +511,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
       className={cn('isolate flex h-screen overflow-hidden bg-background text-foreground', hasCustomBg && 'has-custom-bg')}
       style={hasCustomBg ? ({ '--card-opacity': (cardOpacity / 100).toString() } as React.CSSProperties) : undefined}
     >
-      {/* 个性化背景层：必须 -z-10 沉到内容之下。旧版写的是 z-0 —— 定位元素(z-index:0)
+      {/* 个性化壁纸层：必须 -z-10 沉到内容之下。旧版写的是 z-0 —— 定位元素(z-index:0)
               绘制在静态内容之上，于是这张图实际是「蒙在界面上面的一层彩色膜」，
-              标题、搜索框、筛选 chip 全被它盖住（实测白字压在浅蓝绿上几乎不可读）。 */}
+              标题、搜索框、筛选 chip 全被它盖住（实测白字压在浅蓝绿上几乎不可读）。
+              过渡只给 opacity：filter/transform 一起过渡意味着拖一下模糊滑块要让
+              全屏图层逐帧重做一遍 1080p 高斯模糊（GPU 抖动），而壁纸换强度本身
+              不需要补间。 */}
       {bgImage && bgOpacity > 0 && (
         <div
-          className="pointer-events-none fixed inset-0 -z-10 bg-cover bg-center bg-no-repeat transition-[filter,transform,opacity] duration-300"
+          className="pointer-events-none fixed inset-0 -z-10 bg-cover bg-center bg-no-repeat transition-opacity duration-300"
           style={{
             backgroundImage: `url("${bgImage}")`,
             opacity: bgOpacity / 100,
@@ -542,7 +551,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           {!collapsed && (
             <div className={cn('min-w-0', isCustomChrome && 'pointer-events-none')}>
               <div className="flex items-center gap-1.5">
-                <span className="truncate text-[13px] font-semibold leading-tight tracking-[-0.01em]">Data Maskit</span>
+                <span className="truncate text-body font-semibold leading-tight tracking-[-0.01em]">Data Maskit</span>
                 {(status?.version || shellVersion) && (
                   <span
                     data-tauri-drag-region={isCustomChrome || undefined}
@@ -590,7 +599,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
                         title={label}
                         className={({ isActive }) =>
                           cn(
-                            'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150',
+                            'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body font-medium transition-all duration-150',
                             isActive
                               ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.18)]'
                               : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
@@ -639,7 +648,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 title={label}
                 className={({ isActive }) =>
                   cn(
-                    'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all duration-150',
+                    'group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-body font-medium transition-all duration-150',
                     isActive
                       ? 'bg-primary/12 text-primary-ink shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.18)]'
                       : 'text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
@@ -708,9 +717,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
               isCustomChrome && !winState.focused && 'opacity-75',
             )}
           >
-            <h1 className={cn('truncate text-[14px] font-semibold tracking-tight text-foreground', isCustomChrome && 'pointer-events-none')}>
+            <TopTitleTag
+              className={cn(
+                'truncate text-title font-semibold tracking-tight text-foreground',
+                isCustomChrome && 'pointer-events-none',
+                'sr-only',
+              )}
+            >
               {pageTitle}
-            </h1>
+            </TopTitleTag>
             {status && !isRunning && status.fallback_mode && (
               <span
                 className={cn(

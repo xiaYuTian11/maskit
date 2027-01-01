@@ -54,6 +54,7 @@ import type { ShieldEvent, AuditEvent, AuditSeverity, LogMode, LogModeState } fr
 import dayjs from 'dayjs'
 import { cn } from '@/lib/utils'
 import { Hint } from '@/components/common/Hint'
+import { PageHeader } from '@/components/patterns/PageHeader'
 import { useI18n } from '@/lib/i18n'
 import { mergeMaskRestore, FILTER_ALL, type MergedEvent } from '@/lib/log-events'
 import {
@@ -1038,7 +1039,10 @@ export default function LogsPage() {
           : 'other'
 
   return (
-    <div className="flex h-full min-h-0 flex-col space-y-3">
+    <div className="flex h-full min-h-0 flex-col space-y-4">
+      {/* 页面主标题（全站唯一的 24px <h1>，顶栏同名标题已收为 sr-only）。
+          本页是满高表格布局：标题区只占一行，不额外插间距。 */}
+      <PageHeader title={t('nav.logs')} subtitle={t('logs.subtitle')} />
       {/* 单行 5 元素工具栏：搜索 + 快捷结论分段 + 筛选浮层(N) + 刷新 + 更多 */}
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-card/90 p-2 shadow-card">
         <div className="relative min-w-[180px] flex-1 max-w-sm">
@@ -1360,7 +1364,7 @@ export default function LogsPage() {
               <div
                 key={`${row._audit ? 'a' : 'e'}-${row.seq}-${vi.index}`}
                 className={cn(
-                  'absolute left-0 top-0 grid w-full items-center gap-2 overflow-hidden border-b border-border/40 bg-transparent px-3 text-[12px]',
+                  'absolute left-0 top-0 grid w-full items-center gap-2 overflow-hidden border-b border-border/40 bg-transparent px-3 text-caption',
                   LOG_GRID_COLS,
                   'transition-colors hover:bg-foreground/[0.04]',
                   row._audit && 'bg-warning/[0.06] hover:bg-warning/10',

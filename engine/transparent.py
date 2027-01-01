@@ -25,6 +25,7 @@ else:
     _early_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import asyncio
+import bisect
 import codecs
 import copy
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ import threading
 import contextlib
 import datetime
 import ipaddress
+import array
 import json
 import logging
 import math
@@ -52,6 +54,14 @@ import upstream_retry as _upstream_retry
 from body_buffer import decode_body
 import inspection
 import onboarding
+try:
+    import resource_profile as _resource_profile
+except Exception:
+    _resource_profile = None
+try:
+    import native_core as _native_core
+except Exception:
+    _native_core = None
 import protocol_contracts as _contracts
 import ws_protocol as _wsproto
 from urllib.parse import urlparse, unquote, parse_qs
@@ -1115,11 +1125,91 @@ _RULE_MARKERS = {
 # 只对已启用该规则的文本生效（_rule_enabled 在调用点先短路），开销可忽略。
 _RULE_MARKERS_CI = frozenset({"IPV6_PRIVATE", "ACCESS_KEY"})
 
+# 原生预筛计划缓存与线程局部单文本 memo（同一段 text 在规则循环里只跑一次 Aho）。
+_PREFILTER_PLAN_LOCK = threading.Lock()
+_PREFILTER_PLAN_CACHE = {"markers_obj": None, "ci_obj": None, "handle": None, "entries": {}}
+_PREFILTER_MEMO_TLS = threading.local()
+
+
+def _get_prefilter_native():
+    if _native_core is None or _native_core.is_env_disabled():
+        return None
+    markers_obj = _RULE_MARKERS
+    ci_obj = _RULE_MARKERS_CI
+    c = _PREFILTER_PLAN_CACHE
+    if c["markers_obj"] is markers_obj and c["ci_obj"] is ci_obj:
+        return c if c["handle"] is not None else None
+    with _PREFILTER_PLAN_LOCK:
+        if c["markers_obj"] is not markers_obj or c["ci_obj"] is not ci_obj:
+            entries = {}
+            labels_cfg = []
+            idx = 0
+            for label, markers in markers_obj.items():
+                if not markers:
+                    continue
+                ci = label in ci_obj
+                labels_cfg.append({"bit": idx, "markers": list(markers), "ci": bool(ci)})
+                entries[label] = (1 << idx, tuple(markers), bool(ci))
+                idx += 1
+            h = None
+            if labels_cfg:
+                payload = json.dumps({"labels": labels_cfg}, ensure_ascii=False).encode("utf-8")
+                try:
+                    h = _native_core.prefilter_new(payload)
+                except Exception:
+                    h = None
+            c["entries"] = entries
+            c["handle"] = h
+            c["markers_obj"] = markers_obj
+            c["ci_obj"] = ci_obj
+    return c if c["handle"] is not None else None
+
+
+def _prefilter_mask_for_text(text, st):
+    m = _PREFILTER_MEMO_TLS
+    # 只缓存不超过上限的文本：避免 worker 线程最后扫一条 32 MiB 大 body 后，
+    # thread-local 强引用把整段原文一直钉在内存里直到下一次大扫描（1G 容器尤其敏感）。
+    memo_max = int(globals().get("_PREFILTER_MEMO_MAX_CHARS", 1 << 20) or 0)
+    use_memo = 0 < len(text) <= memo_max
+    if use_memo and getattr(m, "text", None) is text and getattr(m, "plan", None) is st["handle"]:
+        return m.mask
+    try:
+        mask, ci_nonascii = st["handle"].bits(text)
+    except Exception:
+        return None
+    if ci_nonascii:
+        # 仅当文本含「lower() 后会产生 ASCII 字符」的特殊非 ASCII 字符（Kelvin K、土耳其 İ，
+        # 由 Rust 从 Unicode 表动态收集并经 Aho 一次扫描顺带检出）时才会返回非 0；
+        # 普通中文/emoji 不会走到这里，只有这两类字符才交给 Python 精确 text.lower() 复核。
+        low = text.lower()
+        for lbl, (bit, markers, is_ci) in st["entries"].items():
+            if (ci_nonascii & bit) and is_ci and any(mk in low for mk in markers):
+                mask |= bit
+    if use_memo:
+        m.text = text
+        m.plan = st["handle"]
+        m.mask = mask
+    return mask
+
+
 def _rule_may_hit(text, label):
     """特征预检：文本不含规则必含特征时跳过该规则扫描（性能）。"""
     markers = _RULE_MARKERS.get(label)
     if not markers:
         return True
+    try:
+        if _native_core is not None and not _native_core.is_env_disabled():
+            st = _get_prefilter_native()
+            if st is not None:
+                ent = st["entries"].get(label)
+                if ent is not None and (
+                        (ent[1] == markers) if type(markers) is tuple else (ent[1] == tuple(markers))
+                ) and ent[2] == (label in _RULE_MARKERS_CI):
+                    mask = _prefilter_mask_for_text(text, st)
+                    if mask is not None:
+                        return bool(mask & ent[0])
+    except Exception:
+        pass
     if label in _RULE_MARKERS_CI:
         # marker 只列了小写形态，比对前统一降一次大小写。不这么做的话，
         # `Fe80::1` / `fE80::1` 这类混合大小写在预检处就被判「不命中」，
@@ -2915,11 +3005,28 @@ def _recent_in_use_clear():
     _RECENT_IN_USE.tokens = set()
 
 
+# 资源画像（cgroup v1/v2 限额 / 物理内存）只缩**缓存容量**，绝不改扫描范围。
+# 它必须在任何「按画像封顶」的常量之前算好：下面的 `_RECENT_MAX` 与后面的 `_SENT_MAX`
+# 都读它，若定义在后面则会拿到空画像（容器里按宿主机容量开缓存）。
+try:
+    _PROFILE_CAPS = (
+        _resource_profile.suggest_cache_limits() if _resource_profile is not None else {}
+    )
+except Exception:
+    _PROFILE_CAPS = {}
+
 # @guard G612 容量与 TTL 是两道独立上界，只许按最近使用时间淘汰：`_prune_recent_locked`
 # 的超容量判据是 `len(evictable) - _RECENT_MAX > 0`、排序键是 ts；`_recent_ttl()`
 # 仍是 `max(RECENT_TTL, SESSION_TTL)`。为「不再失效」删 TTL 或改无穷 = 把原文驻留
 # 窗口变成事实无界，那是 SECURITY.md 写明的契约。
-_RECENT_MAX = 32768
+# 32768 是**上限**（不得再放宽）；低内存容器按画像收紧：表里每条约 700B~1KB 且存原文，
+# 1G 档用默认值时光这两张表就吃掉 25~32MB。缩小只让更早的映射被淘汰（重签新占位符），
+# 不改变脱敏/还原的任何一项正确性。
+_RECENT_MAX_DEFAULT = 32768
+_RECENT_MAX = max(256, min(
+    _RECENT_MAX_DEFAULT,
+    int(_PROFILE_CAPS.get("recent_max_cap") or _RECENT_MAX_DEFAULT),
+))
 
 # ===================== 已知值正向打码（known）=====================
 #
@@ -2943,14 +3050,20 @@ _RECENT_MAX = 32768
 _KNOWN_MIN = 8
 # 上界：无界增长 = 内存泄漏 + 扫描变慢。与 `_RECENT_MAX` 同量级。
 _KNOWN_MAX = 2000
-# orig -> (token, label)；只用 8 字节头做分组，避免长值比对的常数开销
+# orig -> (orig, token, label)；键用完整 orig。历史曾用前 8 字符作键，两个共享
+# 前 8 字符的不同值会互相覆盖（只剩后写的一条），造成已知值静默漏遮。
 _KNOWN_BY_HEAD = {}
 # 4-gram 位图（1<<14 位 = 2KB）：粗过滤，命中才做完整比对
 _KNOWN_BITS = bytearray(1 << 11)
 # 代数：任何增删都 +1。**它不进 `_sent_key`**（sent 的有效性判据是覆盖项指纹，
-# 见 `_sent_key` 的注释）；这里只用于观测与测试，别照着「sent 靠它判定」去推论。
+# 见 `_sent_key` 的注释）；这里只用于观测、native 索引缓存与测试。
 _KNOWN_GEN = 0
+# 单调递增的登记序号（永不回退，清空表也不重置），供 _KNOWN_NEW 水位精确比较。
+_KNOWN_SEQ = 0
 _KNOWN_LOCK = threading.Lock()
+# 记录本线程最近一次自然执行 _known_lookup_spans 时的序号快照；
+# 若函数被外部 mock 替换或未执行，保持 0（保守水位，绝不漏检新值）。
+_KNOWN_LOOKUP_TLS = threading.local()
 
 # 最近新增的已知值（orig -> ts），给 `_sent_recheck` 做**定向**复核用。
 #
@@ -2982,10 +3095,16 @@ _KNOWN_NEW_MAX = 32
 #
 # 双代淘汰（与 `_leaf_cache` / magpie `sentKnown` 同构）：cur 满了就整体换成 old，
 # 让「最近用过的」自然留下来。
-_SENT_MAX = 1 << 13          # 8192 条（长会话每轮重发同一批历史，够用）
+_PREFILTER_MEMO_MAX_CHARS = max(0, int(_PROFILE_CAPS.get("native_memo_max_chars") or (1 << 20)))
+_SENT_MAX_DEFAULT = 1 << 13  # 8192 条（长会话每轮重发同一批历史，够用）
+_SENT_MAX = max(256, int(_PROFILE_CAPS.get("sent_max_cap") or _SENT_MAX_DEFAULT))
 _SENT_CUR = {}
 _SENT_OLD = {}
+_SENT_WM = {}               # key -> 已定向复核通过的 _KNOWN_SEQ 水位（与 _SENT_CUR 同生命周期）
 _SENT_LOCK = threading.Lock()
+# 单次复核每条冻结记录最多做的「未覆盖位置」精确判定次数；超预算即重算一次并推进水位，
+# 防止病态文本（某已知值出现数万次）把复核本身变成新的热点。
+_SENT_RECHECK_POS_BUDGET = max(256, int(_PROFILE_CAPS.get("recheck_pos_budget") or 8192))
 # 定向复核触发重算的次数（外发到 `engine-runtime.json` 的 leaf_cache 段）。
 # 它常年 0 或个位数是正常的：只有「学到新值 + 该值真在旧文本里」才会非零。
 _SENT_STATS = {"recheck": 0}
@@ -2998,6 +3117,7 @@ def _known_reset_for_tests():
     所以用例之间必须显式重置，否则前一个用例登记的值会污染后一个。
     """
     global _KNOWN_GEN
+    _KNOWN_LOOKUP_TLS.last_seq = 0
     with _KNOWN_LOCK:
         _KNOWN_BY_HEAD.clear()
         for i in range(len(_KNOWN_BITS)):
@@ -3007,6 +3127,7 @@ def _known_reset_for_tests():
     with _SENT_LOCK:
         _SENT_CUR.clear()
         _SENT_OLD.clear()
+        _SENT_WM.clear()
 
 
 def _known_gram(s: str, i: int) -> int:
@@ -3035,7 +3156,7 @@ def _known_add(orig: str, token: str, label: str) -> bool:
     # @guard G745 文件隔离作用域不写全局 known（避免整份合同的值灌进 known 挤掉活跃会话）。
     if _is_isolated():
         return False
-    global _KNOWN_GEN
+    global _KNOWN_GEN, _KNOWN_SEQ
     try:
         if not orig or len(orig) < _KNOWN_MIN:
             return False
@@ -3047,24 +3168,25 @@ def _known_add(orig: str, token: str, label: str) -> bool:
             return False
         if _PLACEHOLDER_RX.match(orig):
             return False
-        head = orig[:_KNOWN_MIN]
         with _KNOWN_LOCK:
-            cur = _KNOWN_BY_HEAD.get(head)
-            if cur is not None and cur[0] == orig:
+            cur = _KNOWN_BY_HEAD.get(orig)
+            if cur is not None:
                 return False
-            if cur is not None and len(_KNOWN_BY_HEAD) >= _KNOWN_MAX:
+            if len(_KNOWN_BY_HEAD) >= _KNOWN_MAX:
                 # 满了：清掉最旧的一半（dict 保插入序）
                 for k in list(_KNOWN_BY_HEAD)[: max(1, _KNOWN_MAX // 2)]:
                     _KNOWN_BY_HEAD.pop(k, None)
-            _KNOWN_BY_HEAD[head] = (orig, token, label)
+            _KNOWN_BY_HEAD[orig] = (orig, token, label)
             g = _known_gram(orig, 0)
             idx = (g >> 3) & ((1 << 14) - 1)
             _KNOWN_BITS[idx >> 3] |= 1 << (idx & 7)
             _KNOWN_GEN += 1
+            _KNOWN_SEQ += 1
             # 定向复核的候选：此后若某段**已冻结**的文本里含这个值却没遮它，
-            # 就丢掉冻结重算一次（见 `_sent_recheck`）。有界：只留最近 N 个。
+            # 就丢掉冻结重算一次（见 `_sent_recheck`）。有界：只留最近 N 个，
+            # 值存单调序号而非时间戳，便于按水位只复核未核验过的新增项。
             _KNOWN_NEW.pop(orig, None)
-            _KNOWN_NEW[orig] = time.time()
+            _KNOWN_NEW[orig] = _KNOWN_SEQ
             while len(_KNOWN_NEW) > _KNOWN_NEW_MAX:
                 _KNOWN_NEW.pop(next(iter(_KNOWN_NEW)))
         return True
@@ -3259,6 +3381,35 @@ def _known_coverage():
         return (id(BUILTIN_RULES), bool(NER_ENABLED), time.time())
 
 
+_KNOWN_NATIVE_PLAN_LOCK = threading.Lock()
+_KNOWN_NATIVE_PLAN_CACHE = {"key": None, "handle": None}
+
+
+def _native_known_spans(text, entries, seq_now):
+    if _native_core is None or _native_core.is_env_disabled():
+        return None
+    cache_key = (_KNOWN_GEN, seq_now, len(entries))
+    h = None
+    with _KNOWN_NATIVE_PLAN_LOCK:
+        if _KNOWN_NATIVE_PLAN_CACHE["key"] == cache_key and _KNOWN_NATIVE_PLAN_CACHE["handle"] is not None:
+            h = _KNOWN_NATIVE_PLAN_CACHE["handle"]
+        else:
+            try:
+                origs = [e[0] for e in entries]
+                labels = [e[2] for e in entries]
+                nh = _native_core.known_new(origs, labels, entries)
+                if nh is not None:
+                    _KNOWN_NATIVE_PLAN_CACHE["key"] = cache_key
+                    _KNOWN_NATIVE_PLAN_CACHE["handle"] = nh
+                    h = nh
+            except Exception:
+                h = None
+    if h is None:
+        return None
+    disabled = [lbl for lbl, on in BUILTIN_RULES.items() if not on]
+    return h.scan(text, disabled)
+
+
 def _known_lookup_spans(text: str):
     """在 text 里找**已知值**，返回 [(start, end, token, label)]（已排序、互不重叠）。
 
@@ -3275,6 +3426,7 @@ def _known_lookup_spans(text: str):
     判据：`label` 是内置规则名时，看 `BUILTIN_RULES[label]`；自定义词标签
     （`TERM` / `NAME` 等不在规则表里的）一律放行——它们的开关由词表本身管。
     """
+    _KNOWN_LOOKUP_TLS.last_seq = 0
     if not text:
         return []
     # @guard G745 文件隔离作用域不读全局 known 做正向打码（任务内一致性由规则+NER 覆盖，
@@ -3285,8 +3437,16 @@ def _known_lookup_spans(text: str):
         with _KNOWN_LOCK:
             if not _KNOWN_BY_HEAD:
                 return []
+            seq_now = _KNOWN_SEQ
             entries = list(_KNOWN_BY_HEAD.values())
             bits = bytes(_KNOWN_BITS)
+        try:
+            _n_out = _native_known_spans(text, entries, seq_now)
+            if _n_out is not None:
+                _KNOWN_LOOKUP_TLS.last_seq = seq_now
+                return _n_out
+        except Exception:
+            pass
         # 位图快速排除：只对**长度 >= 4** 的 needle 有意义
         def _gram_in_bits(s):
             if len(s) < 4:
@@ -3328,6 +3488,7 @@ def _known_lookup_spans(text: str):
                     continue
                 spans.append((i, j, token, label))
         if not spans:
+            _KNOWN_LOOKUP_TLS.last_seq = seq_now
             return []
         # 长值优先、同起点先到先得：与 `_mask_by_spans` 的「重叠整段丢弃」契约配合
         spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
@@ -3338,6 +3499,7 @@ def _known_lookup_spans(text: str):
                 continue          # 与已接受区间重叠：整段跳过（不截断，防还原重复吐字）
             out.append((s, e, tok, lbl))
             cursor = e
+        _KNOWN_LOOKUP_TLS.last_seq = seq_now
         return out
     except Exception:
         return []
@@ -3381,6 +3543,7 @@ def _sent_lookup(key):
                 _SENT_OLD.clear()
                 _SENT_OLD.update(_SENT_CUR)
                 _SENT_CUR.clear()
+                _SENT_WM.clear()
             _SENT_CUR[key] = v
             return v
     return None
@@ -3390,44 +3553,156 @@ def _sent_store(key, spans):
     # @guard G745 文件隔离作用域不写全局 sent 缓存。
     if _is_isolated():
         return
+    seq_wm = int(getattr(_KNOWN_LOOKUP_TLS, "last_seq", 0) or 0)
     with _SENT_LOCK:
         if len(_SENT_CUR) >= _SENT_MAX:
             _SENT_OLD.clear()
             _SENT_OLD.update(_SENT_CUR)
             _SENT_CUR.clear()
+            _SENT_WM.clear()
         _SENT_CUR[key] = spans
+        if seq_wm > 0:
+            _SENT_WM[key] = seq_wm
+        else:
+            _SENT_WM.pop(key, None)
 
 
-def _sent_recheck(text, spans):
+def _known_boundary_ok(text, pos, end):
+    """与 `_known_lookup_spans` 完全一致的 ASCII 标识符边界判据。"""
+    n = len(text)
+    if pos > 0:
+        prev = text[pos - 1]
+        if prev.isascii() and (prev.isalnum() or prev == "_"):
+            return False
+    if end < n:
+        nxt = text[end]
+        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
+            return False
+    return True
+
+
+def _known_label_covered(lbl):
+    if lbl in BUILTIN_RULES:
+        return bool(BUILTIN_RULES.get(lbl))
+    return True
+
+
+_PENDING_NATIVE_LOCK = threading.Lock()
+_PENDING_NATIVE_CACHE = {"key": None, "handle": None}
+
+
+def _native_pending_uncovered(text, wm, covering, pending):
+    if _native_core is None or _native_core.is_env_disabled():
+        return None
+    try:
+        if len(text) >= (1 << 31):
+            return None
+        # 编码一次复用（此前先 encode 校验又在 has_uncovered 里 encode 第二次）；
+        # lone surrogate 抛异常走纯 Python，不传给 Rust。
+        raw_utf8 = text.encode("utf-8", "strict")
+        cov_arr = array.array("I")
+        for _cs, _ce in covering:
+            cov_arr.append(int(_cs))
+            cov_arr.append(int(_ce))
+        pkey = tuple((int(s), o) for s, o in pending)
+        h = None
+        with _PENDING_NATIVE_LOCK:
+            if _PENDING_NATIVE_CACHE["key"] == pkey and _PENDING_NATIVE_CACHE["handle"] is not None:
+                h = _PENDING_NATIVE_CACHE["handle"]
+            else:
+                nh = _native_core.pending_new(pending)
+                if nh is not None:
+                    _PENDING_NATIVE_CACHE["key"] = pkey
+                    _PENDING_NATIVE_CACHE["handle"] = nh
+                    h = nh
+        if h is None:
+            return None
+        return h.has_uncovered(raw_utf8, wm, cov_arr, _SENT_RECHECK_POS_BUDGET)
+    except Exception:
+        return None
+
+
+def _sent_recheck(text, spans, key=None):
     """冻结记录里有没有漏掉「其后才学会的」已知值？返回 spans 或 None（要重算）。
 
-    为什么需要（2026-11-05 实测）：`sent` 只按 (覆盖项, 文本) 冻结，而 known 集合
-    会随对话扩张。一段在「该值还不认识」时发出过的文本，其冻结记录里没有它的区间
-    ——于是明文会一轮一轮地重发下去（清掉 sent 后同一段文本立刻变占位符，可复现）。
-
-    为什么不直接把 `_KNOWN_GEN` 并进 `_sent_key`：那是**全局**失效，实测 2000 条
-    known × 500 叶子要重扫 1.6s；定向复核只碰「真含这个新值」的叶子（32 × 500
-    叶子实测 2ms）。重扫结果会由调用方重新 `_sent_store`，所以每个叶子对同一个
-    新值最多重算一次。
-
-    判据用**区间**而不是 `v in covered`：新值可能是某个已遮长值的子串，用子串判
-    会永远判不中，于是每个请求都重算这一条（性能坑，不是正确性坑）。
+    修复三处叠加的病态放大（原实现曾在 63 万字单值重复 6000 次时单轮 846ms）：
+      1. 原实现每条冻结记录每次都从头扫全部 `_KNOWN_NEW`，重算过的条目若后续
+         又被别的规则/值刷新，水位不回退则不再白扫；这里用单调 `_KNOWN_SEQ`
+         记录每条 sent 记录已核验到的序号，通过后推进水位；
+      2. 原实现不看 `_known` 自身的标识符边界：新值若只嵌在 `x<val>y` 这类
+         更长标识符里（`_known_lookup_spans` 故意不遮），每轮都误判「漏了」
+         并触发全量 `_known_lookup_spans`；这里复用完全相同的边界判据；
+      3. 原实现对每个出现位置线性扫全部 covering 区间且无预算上限；这里先
+         按起点排序后用 `bisect` 定位 O(log S) 判覆盖，并设单次位置预算闸。
     """
     try:
-        with _KNOWN_LOCK:
-            pending = list(_KNOWN_NEW)
-        if not pending:
+        if _is_isolated() or not text:
             return spans
-        covering = [(s, e) for s, e, _t, _l in spans]
-        for v in pending:
+        wm = 0
+        if key is not None:
+            with _SENT_LOCK:
+                wm = int(_SENT_WM.get(key, 0) or 0)
+        with _KNOWN_LOCK:
+            cur_seq = _KNOWN_SEQ
+            pending = []
+            for orig, seq in _KNOWN_NEW.items():
+                if seq > wm:
+                    ent = _KNOWN_BY_HEAD.get(orig)
+                    if ent is not None and _known_label_covered(ent[2]):
+                        pending.append((int(seq), orig))
+            pending.sort(key=lambda t: t[0])
+        if not pending:
+            if key is not None:
+                with _SENT_LOCK:
+                    if cur_seq > int(_SENT_WM.get(key, 0) or 0):
+                        _SENT_WM[key] = cur_seq
+            return spans
+        # 严格重叠（s0 < last_e）的区间才合并：相接区间不能合并（否则跨接点子区间会被误判已覆盖），
+        # 合并后区间两两不相交也不相接，bisect 定位唯一候选区间即与暴力遍历完全等价。
+        covering = []
+        for s0, e0 in sorted((int(sp[0]), int(sp[1])) for sp in spans):
+            if e0 <= s0:
+                continue
+            if covering and s0 < covering[-1][1]:
+                if e0 > covering[-1][1]:
+                    covering[-1] = (covering[-1][0], e0)
+            else:
+                covering.append((s0, e0))
+        _nu = _native_pending_uncovered(text, wm, covering, pending)
+        if _nu is True:
+            _SENT_STATS["recheck"] += 1
+            return None
+        if _nu is False:
+            if key is not None:
+                with _SENT_LOCK:
+                    if cur_seq > int(_SENT_WM.get(key, 0) or 0):
+                        _SENT_WM[key] = cur_seq
+            return spans
+        starts = [s for s, _e in covering]
+        budget = _SENT_RECHECK_POS_BUDGET
+        for _seq, v in pending:
             if not v:
                 continue
+            vl = len(v)
             pos = text.find(v)
             while pos >= 0:
-                if not any(s <= pos and pos + len(v) <= e for s, e in covering):
-                    _SENT_STATS["recheck"] += 1
-                    return None
-                pos = text.find(v, pos + 1)
+                end = pos + vl
+                if _known_boundary_ok(text, pos, end):
+                    idx = bisect.bisect_right(starts, pos) - 1
+                    if not (idx >= 0 and covering[idx][0] <= pos and end <= covering[idx][1]):
+                        _SENT_STATS["recheck"] += 1
+                        return None
+                    budget -= 1
+                    if budget <= 0:
+                        # 同一位置出现次数极多的病态文本：只重算一次并随 _sent_store 落水位
+                        _SENT_STATS["recheck"] += 1
+                        return None
+                # 与 _known_lookup_spans 一致的推进口径
+                pos = text.find(v, pos + vl)
+        if key is not None:
+            with _SENT_LOCK:
+                if cur_seq > int(_SENT_WM.get(key, 0) or 0):
+                    _SENT_WM[key] = cur_seq
         return spans
     except Exception:
         # 复核出错就沿用冻结结果：那是「改动前的形态」，宁可少补一次，
@@ -6967,7 +7242,13 @@ _PARTIAL_RX = re.compile(
 # 于是它总是不被扣留、还原后留下 `\\}` 残渣。
 # 反斜杠与空白都封顶后，转义分支的理论上限 = 47；URL 编码分支（12 字中文标签
 # 经 UTF-8 编码约 36 个 `%XX`，加上前后 `%7B%7B` / `%20` / `_后缀` / `%7D%7`）
-# 理论上限 = 6 + 12 + 56×3 + 5 = 191，故放到 192。
+# 理论上限 = 6 + 12 + 56×3 + 6 = 192，故放到 192。
+#
+# 注意：9265 行的扣留判据是 `len(m.group()) <= _PARTIAL_MAX`，所以**正则理论上限与
+# `_PARTIAL_MAX` 必须同步**：正则放庿而上限不动，那些片段会被判成“扣不下”、退化成
+# 就地处理半截占位符；反之上限大于正则则只是多留几十个字符（无损，但无意义）。
+# 当前典型用量：12 字中文标签只占 43 项（middle 上限 56），余量 13 项；
+# 能突破的那一条是长于 19 字的中文标签（每字 3 项），现有标签体系不会产生这种。
 # 保持小而具体：只是「一段疑似半截占位符」，不是缓冲任意文本。
 _PARTIAL_MAX = 192
 # URL 百分号编码形态：`%7B%7B%E7%BC%96%E5%8F%B7_vrsmgp%7D%7D`（Markdown `file:///` 链接等）。
@@ -7948,8 +8229,16 @@ def mask(text, sid):
 # ⚠️ 缓存里**不得出现原文**（§G1，与 ner_engine 的结果缓存同一口径）：键是进程密钥的
 # 摘要，值是「脱敏后的文本 + 占位符清单」，原文一律经复用表从会话表现取；
 # 零命中的叶子只存 `_LEAF_UNCHANGED` 哨兵（脱敏结果就是入参，没必要存副本）。
-_LEAF_CACHE_MAX = max(256, _env_int("MASKIT_LEAF_CACHE_MAX", 8192))
-_LEAF_CACHE_MAX_CHARS = max(1_000_000, _env_int("MASKIT_LEAF_CACHE_CHARS", 8_000_000))
+_LEAF_CACHE_MAX_CAP = int((_PROFILE_CAPS.get("leaf_max_cap") or 0) or 0)
+_LEAF_CACHE_CHARS_CAP = int((_PROFILE_CAPS.get("leaf_chars_cap") or 0) or 0)
+_LEAF_CACHE_MAX = max(256, min(
+    _env_int("MASKIT_LEAF_CACHE_MAX", 8192),
+    _LEAF_CACHE_MAX_CAP if _LEAF_CACHE_MAX_CAP > 0 else _env_int("MASKIT_LEAF_CACHE_MAX", 8192),
+))
+_LEAF_CACHE_MAX_CHARS = max(1_000_000, min(
+    _env_int("MASKIT_LEAF_CACHE_CHARS", 8_000_000),
+    _LEAF_CACHE_CHARS_CAP if _LEAF_CACHE_CHARS_CAP > 0 else _env_int("MASKIT_LEAF_CACHE_CHARS", 8_000_000),
+))
 _LEAF_CACHE_MAX_LEAF = max(4096, _env_int("MASKIT_LEAF_CACHE_MAX_LEAF", 262144))
 # 抽样自检周期：每 N 次调用中有一次**故意不走缓存**，重算一遍与缓存比对。
 # 命中路径不会重算，所以一个漏进代号的输入会永远静默地给出错误文本；
@@ -8403,7 +8692,7 @@ def _mask_text(text, sid):
         _spans = _sent_lookup(_k)
         if _spans is not None and _KNOWN_NEW:
             # 定向复核：这段文本当初冻结时还不认识某个值，但那个值后来被确认了。
-            _spans = _sent_recheck(text, _spans)
+            _spans = _sent_recheck(text, _spans, _k)
         if _spans is None:
             _spans = _known_lookup_spans(text)
             _sent_store(_k, list(_spans))
@@ -16836,15 +17125,22 @@ def restore_stream_chunk(text, sid, stream_id, content_type="", escape=False, fi
     out = []
     # 只处理**已完整到达**的帧，半帧留在缓冲里等下一次调用——
     # 这正是「占位符被切在两个事件之间」能拼回来的原因。
+    # 游标下标切片代替「每帧复制一次剩余 buf」，多帧大块到达时从 O(帧数×长度) 降为 O(长度)。
+    # 切出的 block 顺序/内容与余下 buf 完全不变。
+    pos = 0
+    sep_len = len(sep)
     while True:
-        idx = buf.find(sep)
+        idx = buf.find(sep, pos)
         if idx < 0:
             break
-        block, buf = buf[:idx], buf[idx + len(sep):]
+        block = buf[pos:idx]
+        pos = idx + sep_len
         if kind == "sse":
             out.append(_restore_ext_sse_event(block, sid, stream_id, final=False) + sep)
         else:
             out.append(_restore_ndjson_line(block, sid, final=False) + sep)
+    if pos:
+        buf = buf[pos:]
     # 异常上游防御：持续推送不含帧边界的数据会让缓冲无限增长（内存 + 首字延迟失控）。
     # 与代理链路同样优先在最后一个换行处切分，避免把合法 JSON 拦腰截断。
     if len(buf) > _SSE_BUF_MAX:

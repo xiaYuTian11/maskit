@@ -159,7 +159,7 @@ export function VisualMaskingCard({ cfg, toggle, onPatch, saving }: VisualMaskin
       <CardContent className="space-y-4">
         {/* 图片 / 文档 / PDF 内嵌文字脱敏（默认关，理由见引擎侧 default_config 的注释） */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-1.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+          <div className="flex min-w-0 items-center gap-1.5 text-body">
             <span className="truncate font-medium">{t('settings.visual.multimodal')}</span>
             <Hint text={t('settings.visual.multimodalDesc')} />
           </div>
@@ -174,7 +174,7 @@ export function VisualMaskingCard({ cfg, toggle, onPatch, saving }: VisualMaskin
 
         {/* OCR 组件（可选运行时）：没有组件时上面的开关即使打开也不会生效 */}
         <div className="space-y-2 rounded-lg border bg-muted/20 p-2.5">
-          <div className="flex items-center justify-between gap-2 text-[13px]">
+          <div className="flex items-center justify-between gap-2 text-body">
             <span className="font-medium">{t('settings.visual.ocrRuntime')}</span>
             <span className={ocrReady ? 'text-success-ink' : 'text-muted-foreground'}>
               {ocrReady
@@ -251,7 +251,7 @@ export function VisualMaskingCard({ cfg, toggle, onPatch, saving }: VisualMaskin
             把"一张图拖死整条请求"的代价压到最小。 */}
         {cfg?.multimodal_vision && (
           <div className="space-y-2 rounded-lg border bg-muted/20 p-2.5">
-            <div className="flex items-center gap-1.5 text-[13px]">
+            <div className="flex items-center gap-1.5 text-body">
               <span className="font-medium">{t('settings.visual.coverMode')}</span>
               <Hint text={t('settings.visual.coverModeDesc')} />
             </div>

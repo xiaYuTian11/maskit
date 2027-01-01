@@ -455,5 +455,87 @@ class KnownLeafCacheKeyTests(_IsolatedCase):
         )
 
 
+class KnownPrefixCollisionTests(_IsolatedCase):
+    """共享前 8 字符前缀的不同已知值不得互相覆盖。"""
+
+    def test_shared_prefix_values_both_retained(self):
+        v1 = "SharedHead" + "Alpha99"
+        v2 = "SharedHead" + "Beta771"
+        t1 = "{" * 2 + "TERM_" + "qwrtyu" + "}" * 2
+        t2 = "{" * 2 + "TERM_" + "zxcvbn" + "}" * 2
+        self.assertTrue(tr._known_add(v1, t1, "TERM"))
+        self.assertTrue(tr._known_add(v2, t2, "TERM"))
+        self.assertEqual(len(tr._KNOWN_BY_HEAD), 2, "同前缀已知值被后写覆盖")
+        text = "left [" + v1 + "] right [" + v2 + "]"
+        spans = tr._known_lookup_spans(text)
+        covered_text = "".join(text[s:e] for s, e, _t, _l in spans)
+        self.assertIn(v1, covered_text)
+        self.assertIn(v2, covered_text)
+
+    def test_known_hard_cap_enforced_on_new_entries(self):
+        with mock.patch.object(tr, "_KNOWN_MAX", 16):
+            for i in range(60):
+                tr._known_add("capvalue" + str(100000 + i), "{" * 2 + "TERM_"
+                              + "bcdfg" + chr(ord("h") + (i % 8)) + "}" * 2, "TERM")
+            self.assertLessEqual(len(tr._KNOWN_BY_HEAD), 16)
+
+
+class SentRecheckWatermarkTests(_IsolatedCase):
+    """_sent_recheck 的水位、边界一致性与故障安全。"""
+
+    LATER = "Silver" + "Falcon" + "Alpha"
+    TOK = "{" * 2 + "TERM_" + "mnbvcx" + "}" * 2
+
+    def test_identifier_embedded_value_does_not_recompute_every_round(self):
+        # 新值只嵌在更长 ASCII 标识符里（_known_lookup_spans 因边界刻意不遮）。
+        v = self.LATER
+        text = "def build_" + v + "Runner():\n    return 1\n"
+        first = self.mask(text, "emb-1")
+        self.assertTrue(tr._known_add(v, self.TOK, "TERM"))
+        with mock.patch.object(tr, "_known_lookup_spans",
+                               wraps=tr._known_lookup_spans) as spy:
+            r1 = self.mask(text, "emb-2")
+            r2 = self.mask(text, "emb-3")
+            r3 = self.mask(text, "emb-4")
+        self.assertEqual(spy.call_count, 0,
+                         "只出现在标识符内部的新值不应触发全量 known 重算")
+        self.assertEqual(first, r1)
+        self.assertEqual(r1, r2)
+        self.assertEqual(r2, r3)
+
+    def test_recomputed_entry_records_watermark_and_never_rechecks_same_batch(self):
+        v = self.LATER
+        text = "release note for " + v + " shipped today"
+        cold = self.mask(text, "wm-1")
+        self.assertIn(v, cold)
+        self.assertTrue(tr._known_add(v, self.TOK, "TERM"))
+        with mock.patch.object(tr, "_known_lookup_spans",
+                               wraps=tr._known_lookup_spans) as spy:
+            r1 = self.mask(text, "wm-2")
+            self.assertEqual(spy.call_count, 1, "首次发现漏遮应触发一次重算")
+            self.assertNotIn(v, r1)
+            r2 = self.mask(text, "wm-3")
+            r3 = self.mask(text, "wm-4")
+            self.assertEqual(spy.call_count, 1,
+                             "重算冻结后，同一批新值不得后续每轮重复全量重算")
+            self.assertEqual(r1, r2)
+            self.assertEqual(r2, r3)
+
+    def test_unverified_watermark_stays_zero_when_recheck_itself_missing(self):
+        # 当 _known_lookup_spans 被替换（未自然执行）时，_sent_store 不得写入高水位，
+        # 否则假区间会被当成「已核验到最新」而永远跳过后续复核。
+        _KNOWN_LOOKUP_TLS = tr._KNOWN_LOOKUP_TLS
+        _KNOWN_LOOKUP_TLS.last_seq = 0
+        tr._sent_store("wm-test-key", [(0, 1)])
+        with tr._SENT_LOCK:
+            self.assertNotIn("wm-test-key", tr._SENT_WM)
+        # 自然执行一次 _known_lookup_spans 后再写，水位应等于当时的序号快照
+        tr._known_add(self.LATER, self.TOK, "TERM")
+        spans = tr._known_lookup_spans("plain " + self.LATER + " end")
+        tr._sent_store("wm-test-key", list(spans))
+        with tr._SENT_LOCK:
+            self.assertEqual(tr._SENT_WM.get("wm-test-key"), tr._KNOWN_SEQ)
+
+
 if __name__ == "__main__":
     unittest.main()

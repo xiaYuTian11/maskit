@@ -26,7 +26,7 @@ export function SettingGroup({
         <div className="flex items-end justify-between gap-3 px-1">
           <div className="min-w-0">
             {title && (
-              <h3 className="text-[13px] font-semibold tracking-tight text-foreground">
+              <h3 className="text-body font-semibold tracking-tight text-foreground">
                 {title}
               </h3>
             )}
@@ -72,7 +72,7 @@ export function SettingRow({
       {...props}
     >
       <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="text-[13px] font-medium leading-snug text-foreground">{label}</div>
+        <div className="text-body font-medium leading-snug text-foreground">{label}</div>
         {description && (
           <div className="text-xs leading-relaxed text-muted-foreground">{description}</div>
         )}

@@ -205,12 +205,27 @@ if [ "$RELEASE_ONLY" = true ]; then
   export CARGO_TARGET_DIR="$BUILD_STAGE/tauri-target"
   info "独立打包目录: $BUILD_STAGE (cargo target: $CARGO_TARGET_DIR)"
 fi
+# 原生 Rust 热路径内核（crates/maskit-core）：PyInstaller 前编译到固定 target 目录，
+# 防止 --release-only 导出的 CARGO_TARGET_DIR 把 cdylib 写到 tauri-target 导致 spec 找不到。
+# 隔离副本只拷 build.sh（无 crates/）时跳过，运行时由引擎回退纯 Python。
+if [ -f "$ROOT_DIR/crates/maskit-core/Cargo.toml" ]; then
+  info "编译原生加速内核 maskit-core（release）..."
+  cargo build --release --locked --manifest-path "$ROOT_DIR/crates/maskit-core/Cargo.toml" --target-dir "$ROOT_DIR/crates/maskit-core/target"
+  if [ ! -s "$ROOT_DIR/crates/maskit-core/target/release/libmaskit_core.so" ]; then
+    error "maskit-core 原生内核产物缺失: $ROOT_DIR/crates/maskit-core/target/release/libmaskit_core.so"
+    exit 1
+  fi
+fi
 info "使用 PyInstaller 打包 Python 引擎 sidecar..."
 "$PYTHON_BIN" -m PyInstaller engine/maskit-engine.spec --noconfirm --distpath "$ENGINE_DIST" --workpath "$ENGINE_WORK"
 
 SRC_ENGINE="$ENGINE_DIST/MaskitEngine"
 if [ ! -x "$SRC_ENGINE/MaskitEngine" ]; then
   error "PyInstaller 引擎产物缺失: $SRC_ENGINE/MaskitEngine"
+  exit 1
+fi
+if [ -f "$ROOT_DIR/crates/maskit-core/Cargo.toml" ] && [ ! -s "$SRC_ENGINE/_internal/libmaskit_core.so" ]; then
+  error "冻结引擎缺少 _internal/libmaskit_core.so 原生加速内核"
   exit 1
 fi
 

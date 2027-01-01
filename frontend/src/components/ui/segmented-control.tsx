@@ -29,7 +29,7 @@ export function SegmentedControl<T extends string = string>({
   className,
   ariaLabel,
 }: SegmentedControlProps<T>) {
-  const pad = size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3 py-1.5 text-[13px]'
+  const pad = size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3 py-1.5 text-body'
   return (
     <div
       role="tablist"

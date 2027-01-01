@@ -95,6 +95,7 @@ frontend/.vite/
 # Tauri / Rust
 src-tauri/target/
 src-tauri/target-build/
+crates/maskit-core/target/
 src-tauri/gen/
 src-tauri/resources/engine/
 *.pdb

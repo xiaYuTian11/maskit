@@ -231,11 +231,27 @@ _LOAD_ERROR = ""
 #    `_load_backend()` 自动重新加载并激活，功能零缺失。
 _DEFAULT_IDLE_RELEASE_S = 600.0
 _IDLE_TTL_ENV = "MASKIT_OCR_IDLE_RELEASE_S"
+# 低内存容器（cgroup 限额 ≤2.25G）的空闲卸载上限：OCR 模型约 200MB，默认 600s
+# 驻留在 1G 容器里与 NER 叠加就逼近 OOMKilled。只收紧「多久卸载」，不改任何
+# 计算结果：卸载后下一次请求自动重载；显式配置的 0（常驻不释放）不被改写。
+try:
+    import resource_profile as _resource_profile
+    _IDLE_TTL_CAP_S = _resource_profile.idle_release_ttl_cap_s()
+except Exception:
+    _resource_profile = None
+    _IDLE_TTL_CAP_S = None
 _CFG_IDLE_TTL_S = _DEFAULT_IDLE_RELEASE_S
 _INFLIGHT = 0
 _LAST_USED_AT = 0.0
 _REAPER_STARTED = False
 _RELEASE_COUNT = 0
+
+
+def _apply_idle_cap(v):
+    """低内存画像的卸载上限（只收紧正数；0 = 显式常驻不释放，不改写）。"""
+    if v <= 0 or not _IDLE_TTL_CAP_S:
+        return v
+    return min(v, float(_IDLE_TTL_CAP_S))
 
 
 def _effective_idle_ttl_s():
@@ -246,10 +262,10 @@ def _effective_idle_ttl_s():
             v = float(raw)
             if v <= 0:
                 return 0.0
-            return max(5.0, min(86400.0, v))
+            return _apply_idle_cap(max(5.0, min(86400.0, v)))
         except ValueError:
             pass
-    return _CFG_IDLE_TTL_S
+    return _apply_idle_cap(_CFG_IDLE_TTL_S)
 
 
 def set_idle_release_ttl(value):

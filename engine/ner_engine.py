@@ -1905,6 +1905,17 @@ def status() -> Dict:
 # - 纯缓存命中/文本早退也刷新 `_LAST_NER_USED`：持续对话期间模型保持热常驻，
 #   只有停止对话满 TTL 秒后才自动释放。
 _NER_DEFAULT_IDLE_TTL_S = 300
+# 低内存容器（cgroup 限额 ≤2.25G）的空闲卸载上限：默认 300s 在 1G 档里等于「几乎不释放」，
+# 与 OCR 的 600s 叠在一起就可能把容器顶到 OOMKilled（两份模型各 ≈200MB）。
+# 只收紧「多久卸载」：卸载后下一次请求自动重载（实测约 0.2s，在后台脱敏线程池里跑，
+# 不卡 UI）；配置文件与设置页面的值不被改写，环境变量 MASKIT_NER_IDLE_RELEASE_S
+# 与显式配置的 0（常驻不释放）仍优先。
+try:
+    import resource_profile as _resource_profile
+    _IDLE_TTL_CAP_S = _resource_profile.idle_release_ttl_cap_s()
+except Exception:
+    _resource_profile = None
+    _IDLE_TTL_CAP_S = None
 _NER_IDLE_TTL_S = float(max(0, _env_int("MASKIT_NER_IDLE_RELEASE_S", _NER_DEFAULT_IDLE_TTL_S)))
 _LAST_NER_USED = time.monotonic()
 _NER_BORROW_LOCK = threading.Lock()
@@ -1920,15 +1931,22 @@ def set_idle_release_ttl(seconds):
         _NER_IDLE_TTL_S = float(max(0, min(86400, int(seconds))))
 
 
+def _apply_idle_cap(ttl: float) -> float:
+    """低内存画像的卸载上限（只收紧正数；0 = 显式常驻不释放，不改写）。"""
+    if ttl <= 0 or not _IDLE_TTL_CAP_S:
+        return ttl
+    return min(ttl, float(_IDLE_TTL_CAP_S))
+
+
 def _effective_ner_idle_ttl_s() -> float:
     with _NER_IDLE_CFG_LOCK:
         env_raw = (os.environ.get("MASKIT_NER_IDLE_RELEASE_S") or "").strip()
         if env_raw:
             try:
-                return float(max(0, min(86400, int(env_raw))))
+                return _apply_idle_cap(float(max(0, min(86400, int(env_raw)))))
             except ValueError:
                 pass
-        return float(_NER_IDLE_TTL_S)
+        return _apply_idle_cap(float(_NER_IDLE_TTL_S))
 
 
 def _touch_ner_activity() -> None:

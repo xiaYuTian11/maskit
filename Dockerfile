@@ -12,6 +12,17 @@ COPY frontend/ ./
 RUN npm run build
 
 # ==========================================
+# 阶段 1b: 原生热路径内核（maskit-core，C ABI cdylib）
+# 按目标架构原生编译（纯 Rust，无 C/C++ 外部依赖，零后台线程），
+# 只拷 Cargo.toml/Cargo.lock/src，避免把宿主 target/ 带进构建层。
+# ==========================================
+FROM --platform=$TARGETPLATFORM rust:1-slim-bookworm AS native-builder
+WORKDIR /build
+COPY crates/maskit-core/Cargo.toml crates/maskit-core/Cargo.lock ./
+COPY crates/maskit-core/src ./src
+RUN cargo build --release --locked && test -s target/release/libmaskit_core.so
+
+# ==========================================
 # 阶段 2: Python 核心脱敏代理引擎与 Web 控制台
 # ==========================================
 FROM python:3.13-slim AS runner
@@ -43,6 +54,9 @@ RUN pip install --no-cache-dir -r requirements.txt -r requirements-ocr.txt
 
 # 拷贝核心引擎文件（.dockerignore 已排除本机事件库 / token / 配置备份）
 COPY engine/ ./
+# 原生加速内核：放 /app/native/（native_core._candidate_paths 覆盖此目录）；
+# 万一某架构缺库或 ABI 不符，加载器自动回退纯 Python，绝不影响启动与脱敏。
+COPY --from=native-builder /build/target/release/libmaskit_core.so /app/native/libmaskit_core.so
 
 # 占位符 Skill 包：`GET /api/skill/bundle` 的数据源（源码态在 engine/ 的上一级，
 # 容器里 engine/ 已拷成 /app/*，所以包落在 /app/agent-bundle/maskit-placeholders）。

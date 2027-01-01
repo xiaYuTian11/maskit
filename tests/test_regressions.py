@@ -1258,9 +1258,20 @@ class ExportRedactionTests(unittest.TestCase):
         event_store.DB_PATH = self.tmpdir / "ev.sqlite3"
         event_store._reset_writer()
         event_store.init_db()
+        # 两个外部环境不能漏：它们是**开发机状态**而不是用例输入，漏了就是「本地红、CI 绿」。
+        #  ① CONFIG_PATH：源码态跑过一次面板后 `engine/config.json` 就存在了，`/api/logs`
+        #     的 handler 会 `load_config()` 把它热重载进内存；用户若选了「最小记录」
+        #     （`log_mode=summary`），items 的 digest / 原文按设计被剔除，本类断言全红。
+        #  ② LOG_MODE：同样会被前面跑过的用例残留成 summary，必须显式钉回 detailed。
+        self._cfg_patch = mock.patch.object(panel, "CONFIG_PATH", self.tmpdir / "config.json")
+        self._cfg_patch.start()
+        self._old_log_mode = event_store.effective_log_mode()
+        event_store.set_log_mode("detailed")
 
     def tearDown(self):
         event_store._reset_writer()
+        event_store.set_log_mode(self._old_log_mode)
+        self._cfg_patch.stop()
         event_store.DB_PATH = self.old_db
         for p in [self.tmpdir / "ev.sqlite3", self.tmpdir / "ev.sqlite3-wal", self.tmpdir / "ev.sqlite3-shm"]:
             try:
@@ -2207,6 +2218,15 @@ class PassthroughRestoreTests(unittest.TestCase):
         # 复位 PT 映射缓存，保证各用例从自己的库重新加载
         panel._PT_RESTORE["map"] = {}
         panel._PT_RESTORE["loaded_at"] = 0.0
+        # 不继承开发机的 `engine/config.json`：`/api/logs` 等路径会 `load_config()` 把它
+        # 热重载进内存，用户选了「最小记录」时 items 的原文按设计被剔除，用例就会红。
+        self._cfg_patch = mock.patch.object(panel, "CONFIG_PATH",
+                                            Path(self._dir.name) / "config.json")
+        self._cfg_patch.start()
+        self.addCleanup(self._cfg_patch.stop)
+        self._old_log_mode = event_store.effective_log_mode()
+        event_store.set_log_mode("detailed")
+        self.addCleanup(event_store.set_log_mode, self._old_log_mode)
 
     def _write_mask_items(self, items):
         event_store.append_event({

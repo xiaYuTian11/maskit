@@ -27,7 +27,7 @@ function MetaItem({ k, v, wide }: { k: string; v: React.ReactNode; wide?: boolea
     // 使用轻量卡片内胆包裹，建立清晰的数据网格层级，避免裸露文字散落
     <div className={cn('min-w-0 rounded-lg border border-border/60 bg-muted/30 p-2.5 transition-colors', wide && 'col-span-2')}>
       <div className="text-2xs font-medium text-muted-foreground">{k}</div>
-      <div className="mt-1 break-all text-[13px] font-medium leading-5">{v}</div>
+      <div className="mt-1 break-all text-body font-medium leading-5">{v}</div>
     </div>
   )
 }
@@ -810,7 +810,7 @@ export function EventDetailDialog({
             {/* 脱敏/还原项目对照（明文 → 占位符 / 占位符 → 明文） */}
             {event.items && event.items.length > 0 ? (
               <div>
-                <h3 className="mb-2 text-[13px] font-semibold">
+                <h3 className="mb-2 text-body font-semibold">
                   {event.type === 'RESTORE' && (event.restored ?? 0) > 0
                     ? tf('detail.restoreItemsWithTotal', { n: event.items.length, total: event.restored })
                     : tf(event.type === 'RESTORE' ? 'detail.restoreItems' : 'detail.maskItems', { n: event.items.length })}
@@ -931,7 +931,7 @@ export function EventDetailDialog({
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-[13px] font-semibold">{t('detail.reqOriginal')}</h3>
+                    <h3 className="text-body font-semibold">{t('detail.reqOriginal')}</h3>
                     <span className="text-2xs text-muted-foreground">
                       {event.dialog_req.length.toLocaleString()} {t('detail.chars')} · {tf('detail.approxTokens', { n: Math.ceil(event.dialog_req.length / 3.5).toLocaleString() })}
                     </span>
@@ -960,7 +960,7 @@ export function EventDetailDialog({
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-[13px] font-semibold">
+                    <h3 className="text-body font-semibold">
                       {event.type === 'MASK' ? t('detail.userMsg') : event.type === 'RESTORE' ? t('detail.assistantMsg') : t('detail.bodyText')}
                     </h3>
                     <span className="text-2xs text-muted-foreground">
@@ -992,7 +992,7 @@ export function EventDetailDialog({
               <div className="space-y-3">
                 {event.req_preview && (
                   <div>
-                    <h3 className="mb-2 text-[13px] font-semibold">{t('detail.reqOriginal')}</h3>
+                    <h3 className="mb-2 text-body font-semibold">{t('detail.reqOriginal')}</h3>
                     <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
                       {event.req_preview}
                     </pre>
@@ -1000,7 +1000,7 @@ export function EventDetailDialog({
                 )}
                 {(event as { resp_preview?: string }).resp_preview && (
                   <div>
-                    <h3 className="mb-2 text-[13px] font-semibold">{t('detail.assistantMsg')}</h3>
+                    <h3 className="mb-2 text-body font-semibold">{t('detail.assistantMsg')}</h3>
                     <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
                       {(event as { resp_preview?: string }).resp_preview}
                     </pre>

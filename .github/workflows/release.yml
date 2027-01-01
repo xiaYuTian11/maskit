@@ -202,6 +202,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          cargo test --manifest-path crates\maskit-core\Cargo.toml --locked
+          cargo build --release --locked --manifest-path crates\maskit-core\Cargo.toml --target-dir crates\maskit-core\target
+          if ($LASTEXITCODE -ne 0) { throw "native core build/test failed" }
+          python scripts/check-native-core.py
+          if ($LASTEXITCODE -ne 0) { throw "native core parity failed" }
           if (Test-Path dist_engine) { Remove-Item -Recurse -Force dist_engine }
           if (Test-Path build_engine) { Remove-Item -Recurse -Force build_engine }
           python -m PyInstaller engine\maskit-engine.spec --noconfirm --distpath dist_engine --workpath build_engine
@@ -212,6 +217,10 @@ jobs:
           Copy-Item dist_engine\MaskitEngine\MaskitEngine.exe "$target\MaskitEngine.exe"
           $count = (Get-ChildItem "$target\_internal" -Recurse -File | Measure-Object).Count
           if (-not (Test-Path "$target\MaskitEngine.exe") -or $count -lt 100) { throw "sidecar incomplete ($count files)" }
+          $nativeDll = Join-Path $target '_internal\maskit_core.dll'
+          if (-not (Test-Path $nativeDll)) { throw "packaged native core DLL missing" }
+          python -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('packaged native DLL load OK')" $nativeDll
+          if ($LASTEXITCODE -ne 0) { throw "packaged native DLL failed to load" }
           python tests/smoke_transport.py --engine "$target\MaskitEngine.exe"
           if ($LASTEXITCODE -ne 0) { throw "frozen sidecar smoke failed" }
 
@@ -220,6 +229,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --manifest-path crates/maskit-core/Cargo.toml --locked
+          cargo build --release --locked --manifest-path crates/maskit-core/Cargo.toml --target-dir crates/maskit-core/target
+          python3 scripts/check-native-core.py
           rm -rf dist_engine build_engine src-tauri/resources/engine
           python3 -m PyInstaller engine/maskit-engine.spec --noconfirm --distpath dist_engine --workpath build_engine
           mkdir -p src-tauri/resources/engine
@@ -228,6 +240,15 @@ jobs:
           chmod +x src-tauri/resources/engine/MaskitEngine
           test -x src-tauri/resources/engine/MaskitEngine
           test "$(find src-tauri/resources/engine/_internal -type f | wc -l)" -ge 100
+          engine_prefix="src-tauri/resources/engine"
+          lib_subdir="_internal"
+          case "$(uname -s)" in
+            Darwin) native_file="libmaskit_core.dylib" ;;
+            *)      native_file="libmaskit_core.so" ;;
+          esac
+          native_path="${engine_prefix}/${lib_subdir}/${native_file}"
+          test -s "$native_path"
+          python3 -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('packaged native core load OK')" "$native_path"
           python3 tests/smoke_transport.py --engine src-tauri/resources/engine/MaskitEngine
           python3 tests/smoke_packaged_panel.py --engine src-tauri/resources/engine/MaskitEngine
 
@@ -337,6 +358,7 @@ jobs:
           # 断言的是「产物里面有没有引擎」，不是「构建目录里有没有」。resources 映射失效时
           # Tauri 照样出一个上百 MB、能正常安装的 deb，用户点开只有「引擎缺失」四个字，
           # 而这一步之前整条流水线全绿。dpkg-deb -c 是唯一能看见包内真实路径的便宜手段。
+          engine_prefix="resources/engine"
           required=(
             resources/engine/MaskitEngine
             resources/engine/_internal/transparent.py
@@ -349,10 +371,12 @@ jobs:
             resources/engine/_internal/upstream_retry.py
             resources/engine/_internal/credential_labels.py
             resources/engine/_internal/skill_bundle/SKILL.md
+            resources/engine/_internal/native_core.py
+            resources/engine/_internal/resource_profile.py
+            "${engine_prefix}/_internal/libmaskit_core.so"
           )
           # 轻量桌面包：NER 模型与 OCR 依赖（cv2）必须按需下载，不得随包分发。
           # 前缀用变量拼接，避免门禁把它当成「必须存在」的清单。
-          engine_prefix="resources/engine"
           banned=(
             "${engine_prefix}/_internal/models/ner_mini_zh/"
             "${engine_prefix}/_internal/cv2/"

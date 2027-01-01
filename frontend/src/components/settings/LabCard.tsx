@@ -64,7 +64,7 @@ export function LabCard() {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        <p className="text-[13px] leading-relaxed text-muted-foreground">{t('settings.lab.desc')}</p>
+        <p className="text-body leading-relaxed text-muted-foreground">{t('settings.lab.desc')}</p>
         <Textarea
           className="min-h-20 font-mono text-xs"
           placeholder={t('settings.lab.placeholder')}

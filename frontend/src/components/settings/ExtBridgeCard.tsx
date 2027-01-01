@@ -146,7 +146,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
 
         {/* 总开关 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-1.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+          <div className="flex min-w-0 items-center gap-1.5 text-body">
             <span className="truncate font-medium">{t('settings.extBridge.enabled')}</span>
             <Hint text={t('settings.extBridge.enabledDesc')} />
           </div>
@@ -161,7 +161,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
 
         {/* 令牌 */}
         <div className="space-y-2">
-          <div className="text-[13px] font-medium">{t('settings.extBridge.token')}</div>
+          <div className="text-body font-medium">{t('settings.extBridge.token')}</div>
           <div className="flex items-center gap-2">
             <code className="min-w-0 flex-1 truncate rounded-md border bg-muted/30 px-2 py-1.5 font-mono text-xs">
               {token
@@ -208,7 +208,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
 
         {/* 引擎不可达时的行为 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-1.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+          <div className="flex min-w-0 items-center gap-1.5 text-body">
             <span className="truncate font-medium">{t('settings.extBridge.blockWhenDown')}</span>
             <Hint text={t('settings.extBridge.blockWhenDownDesc')} />
           </div>
@@ -223,7 +223,7 @@ export function ExtBridgeCard({ cfg, toggle, saving }: ExtBridgeCardProps) {
 
         {/* 老版 Office 文档自动转码脱敏 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-1.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+          <div className="flex min-w-0 items-center gap-1.5 text-body">
             <span className="truncate font-medium">{t('settings.extBridge.convertLegacyOffice')}</span>
             {/* 风险已在标题里写明（「有损重建，不推荐」），不再额外挂 badge 重复；
                 具体丢什么、乱码怎么来的放 ? 里。 */}

@@ -35,6 +35,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 GATES = [
     # ---- python（ci.yml: python job）----
     {"group": "python", "name": "Compile check", "cwd": ".", "argv": ["{python}", "-m", "py_compile", "@engine/*.py"]},
+    # Rust 热路径内核：先构建再跑单元测试，让 unittest discover 在 CI 直接走原生路径而非全部 skip。
+    {"group": "python", "name": "Native core cargo test", "cwd": ".",
+     "argv": ["{cargo}", "test", "--manifest-path", "crates/maskit-core/Cargo.toml", "--locked"]},
+    {"group": "python", "name": "Native core release build", "cwd": ".",
+     "argv": ["{cargo}", "build", "--release", "--locked", "--manifest-path", "crates/maskit-core/Cargo.toml",
+              "--target-dir", "crates/maskit-core/target"]},
+    {"group": "python", "name": "Native core differential parity", "cwd": ".",
+     "argv": ["{python}", "scripts/check-native-core.py"]},
     {"group": "python", "name": "Unit tests", "cwd": ".", "argv": ["{python}", "-m", "unittest", "discover", "-s", "tests", "-t", "."]},
     {"group": "python", "name": "Smoke tests (stream)", "cwd": ".", "argv": ["{python}", "tests/smoke_stream.py"]},
     {"group": "python", "name": "Smoke tests (websocket)", "cwd": ".", "argv": ["{python}", "tests/smoke_ws.py"]},

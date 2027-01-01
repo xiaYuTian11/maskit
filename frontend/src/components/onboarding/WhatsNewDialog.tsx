@@ -442,19 +442,19 @@ export function FeatureSpotlight({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[13px] font-semibold">{banner.title}</span>
+            <span className="text-body font-semibold">{banner.title}</span>
             {showSteps && (
               <span className="rounded-full bg-primary/15 px-2 py-px font-mono text-[10px] font-semibold text-primary-ink">
                 {tf('whatsNew.spotlightStep', { idx: stepIndex, total: tourIds.length })}
               </span>
             )}
             {remainingCount > 0 && (
-              <span className="text-[11px] font-medium text-primary-ink">
+              <span className="text-2xs font-medium text-primary-ink">
                 {tf('whatsNew.remainingHint', { n: remainingCount })}
               </span>
             )}
           </div>
-          <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">{banner.desc}</p>
+          <p className="mt-0.5 text-caption leading-5 text-muted-foreground">{banner.desc}</p>
         </div>
         <button
           type="button"

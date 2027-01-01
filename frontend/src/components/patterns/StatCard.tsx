@@ -114,7 +114,7 @@ export function StatCard({
       <div className="flex h-full flex-col p-4">
         <div className="flex items-center gap-1.5">
           {Icon && <Icon className={cn('h-3.5 w-3.5 shrink-0', iconCls)} />}
-          <span className="min-w-0 truncate text-[12px] font-medium leading-5 text-muted-foreground">
+          <span className="min-w-0 truncate text-caption font-medium leading-5 text-muted-foreground">
             {label}
           </span>
         </div>
