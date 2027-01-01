@@ -36,6 +36,8 @@
 
 - 修复控制台顶部趋势图因全局图标尺寸兜底规则被压成中间一小段的问题，现随卡片宽度自然铺满且圆点不拉伸，同时清理同类图表隐患。
 - Fixed the dashboard trend chart collapsing into a tiny strip caused by the global icon-size fallback rule; it now fills the card width cleanly without stretching dots.
+- 修复控制台切到「今日」仍显示近 7 天总请求与曲线的问题：今日改为按小时展示今日趋势并取消误导性日环比，今日 Token 固定按今日口径显示，请求卡片标题随所选区间同步更新。
+- Fixed the dashboard Today tab showing last-7-day totals and curves: Today now plots hourly trend since midnight without a misleading daily delta, Token usage stays on today's count, and the request card label follows the selected range.
 - 修复桌面打包瘦身误将 mitmproxy 默认组件（`onboardingapp`、`ldap3`）列入排除项，导致打包版 mitmdump 启动即报导入错误、代理无法启动并提示「引擎异常」的问题；新增启动导入闭包防误排除守卫测试。
 - Fixed an over-aggressive packaging exclusion that dropped mitmproxy default addon dependencies (`onboardingapp`, `ldap3`) from the desktop bundle (breaking mitmdump startup and showing "engine error"), and added a guard test against excluding startup imports.
 - 修复 AWS STS 临时凭据（`ASIA`）与混合大小写秘钥在预检中被跳过、PKCS#8 加密私钥漏检、OpenAI Responses 新增三类工具流式增量漏还原与 WebSocket 终态残段丢失问题。

@@ -106,6 +106,36 @@ function renderStatValue(v?: string | null) {
  * 保证 SVG 视口宽高比恒等于实际像素宽高比：曲线始终铺满全宽、圆点恒为正圆不拉伸。
  * 严禁只靠 aspect-* + max-h 而不写 h-*：max-h 截断高度后会被等比缩放挤成中间一小段。
  */
+/**
+ * 今日小时曲线：后端 hour 粒度是「最近 N 小时滚动窗口」（非自然日 0 点起）且空小时不出桶，
+ * 这里过滤到本地今日 0 点起，并补齐 0..当前小时的空桶（requests=0），
+ * 避免把昨天同时段的量算进今日，或把稀疏小时直接连成一条误导斜线。
+ */
+function buildTodayHourlyPoints(raw: StatsHistoryPoint[], now: Date = new Date()): StatsHistoryPoint[] {
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
+  const byHourStart = new Map<number, StatsHistoryPoint>()
+  for (const p of raw) {
+    const d = new Date(p.ts * 1000)
+    if (d.getTime() / 1000 < dayStart) continue
+    const hourStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime() / 1000
+    byHourStart.set(hourStart, p)
+  }
+  const curHour = now.getHours()
+  const out: StatsHistoryPoint[] = []
+  for (let h = 0; h <= curHour; h++) {
+    // 按本地日历小时构造，兼容存在夏令时的时区
+    const ts = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h).getTime() / 1000
+    const hit = byHourStart.get(ts)
+    const label = `${String(h).padStart(2, '0')}:00`
+    out.push(
+      hit
+        ? { ...hit, ts, label }
+        : { ts, label, requests: 0, mask_events: 0, restored: 0, alerts: 0 },
+    )
+  }
+  return out
+}
+
 function Sparkline({ points }: { points: StatsHistoryPoint[] }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -258,6 +288,15 @@ export default function Dashboard() {
     queryFn: () => getTodayStats(statsRange === 'today' ? undefined : statsRange),
     refetchInterval: hidden ? false : 10000,
   })
+  // 「今日 Token 用量」固定显示今日口径：stats 在 7d/30d 下是区间汇总，
+  // 不能直接当今日 Token；仅在非今日区间补拉今日值（复用同一缓存键，今日区间下不启用、不重复发请求）。
+  const { data: todayOnlyStats } = useQuery({
+    queryKey: ['todayStats', 'today'],
+    queryFn: () => getTodayStats(undefined),
+    enabled: statsRange !== 'today',
+    refetchInterval: hidden ? false : 10000,
+  })
+  const effectiveTodayStats = statsRange === 'today' ? stats : todayOnlyStats
   const { data: cfg } = useQuery({ queryKey: ['config'], queryFn: getConfig, refetchInterval: hidden ? false : 120000 })
   // 用户显式标记为「凭据类」的自定义分类：展示层必须与引擎同一口径打码，
   // 否则命中这类词的记录会在「显示明文」开关下被展开。
@@ -372,7 +411,7 @@ export default function Dashboard() {
     }
   }
 
-  const tokensTotal = (stats?.tokens.prompt ?? 0) + (stats?.tokens.completion ?? 0)
+  const tokensTotal = (effectiveTodayStats?.tokens.prompt ?? 0) + (effectiveTodayStats?.tokens.completion ?? 0)
 
   // 最近事件：合并 MASK/RESTORE 成「一次请求一行」并取最新 10 行（与 Logs 页同口径）。
   // nowSec 与行一起返回：结论里的「进行中 / 未完成」需要它，且必须与筛选用同一个值。
@@ -413,16 +452,22 @@ export default function Dashboard() {
   const maskNum = formatCompactNumber(stats?.mask_events ?? 0, unitSystem)
   const restoreNum = formatCompactNumber(stats?.restored ?? 0, unitSystem)
   const alertNum = formatCompactNumber(stats?.alerts ?? 0, unitSystem)
-  // 趋势卡与下面 6 张卡共用一个区间控件：原先两块各有一组胶囊，纵向相邻、长得一模一样、
-  // 作用域却不同（一块管曲线、一块管卡片），用户没有线索能分清。
-  // 今日没有「多日趋势」可画，退化成近 7 天，标题跟着改写。
+  // 趋势卡与下方 KPI 卡共用一个区间控件：「今日」画今日 0 点到当前小时的小时曲线，
+  // 不再退化成近 7 天（否则「今日」与「近7天」大数字、副标题、曲线完全一样）。
   const trendDays: 7 | 30 = statsRange === '30d' ? 30 : 7
+  const trendGranularity: 'day' | 'hour' = statsRange === 'today' ? 'hour' : 'day'
+  // hour 粒度下 days 参数表示小时数：24h 滚动窗口必然覆盖本地今日 0 点至今，过滤在下方 useMemo 完成
+  const trendWindow = trendGranularity === 'hour' ? 24 : trendDays
   const { data: trendData } = useQuery({
-    queryKey: ['statsHistory', 'day', trendDays],
-    queryFn: () => getStatsHistory(trendDays, 'day'),
+    queryKey: ['statsHistory', trendGranularity, trendWindow],
+    queryFn: () => getStatsHistory(trendWindow, trendGranularity),
     refetchInterval: hidden ? false : 60000,
   })
-  const trendPoints = useMemo(() => trendData?.data ?? [], [trendData])
+  const rawTrendPoints = useMemo(() => trendData?.data ?? [], [trendData])
+  const trendPoints = useMemo(
+    () => (trendGranularity === 'hour' ? buildTodayHourlyPoints(rawTrendPoints) : rawTrendPoints),
+    [trendGranularity, rawTrendPoints],
+  )
   // 副指标必须与曲线同口径：它们原先取自 stats（跟随下方 6 卡的区间），
   // 于是「近 7 天 7,990」下面挂着「已脱敏 1,284」，两个数说的不是同一件事。
   const trendTotals = useMemo(
@@ -438,15 +483,19 @@ export default function Dashboard() {
       ),
     [trendPoints],
   )
-  // 环比：最后一点 vs 前一点（日粒度）。没有前一日样本就不显示 —— 不拿 0 当分母，
-  // 也不在没有数据时编一个趋势出来。
+  // 「今日」大数字直接取 today_stats.requests，与下方「今日请求」卡严格一致。
+  const heroRequests = statsRange === 'today' ? (stats?.requests ?? 0) : trendTotals.requests
+  // 环比：日粒度下最后一点 vs 前一点。没有前一日样本就不显示 —— 不拿 0 当分母，
+  // 也不在没有数据时编一个趋势出来。「今日」是小时粒度且当前小时未走完，
+  // 不显示环比（避免凌晨拿刚过去几十秒比昨天全天、恒显 ↓100%）。
   const trendDelta = useMemo(() => {
+    if (statsRange === 'today') return null
     if (trendPoints.length < 2) return null
     const prev = trendPoints[trendPoints.length - 2]?.requests ?? 0
     const cur = trendPoints[trendPoints.length - 1]?.requests ?? 0
     if (prev <= 0) return null
     return Math.round(((cur - prev) / prev) * 100)
-  }, [trendPoints])
+  }, [statsRange, trendPoints])
 
   const tokenNum = formatCompactNumber(tokensTotal, unitSystem)
 
@@ -480,7 +529,7 @@ export default function Dashboard() {
 
   const statCards: DashStatCard[] = [
     {
-      label: t('dash.reqToday'),
+      label: statsRange === 'today' ? t('dash.reqToday') : statsRange === '7d' ? t('dash.req7d') : t('dash.req30d'),
       icon: Activity,
       value: reqNum.compact,
       fullValue: reqNum.full,
@@ -766,9 +815,9 @@ export default function Dashboard() {
                 <div className="flex flex-wrap items-baseline gap-3">
                   <div
                     className="text-4xl font-bold leading-none tabular-nums tracking-tighter text-foreground sm:text-[42px]"
-                    title={String(trendTotals.requests)}
+                    title={String(heroRequests)}
                   >
-                    {formatCompactNumber(trendTotals.requests, unitSystem).compact}
+                    {formatCompactNumber(heroRequests, unitSystem).compact}
                   </div>
                   {trendDelta !== null && (
                     <span
@@ -785,7 +834,7 @@ export default function Dashboard() {
                     </span>
                   )}
                   <span className="text-2xs font-medium text-muted-foreground">
-                    {trendDays === 7 ? t('dash.stats7d') : t('dash.stats30d')}
+                    {statsRange === 'today' ? t('dash.statsToday') : statsRange === '7d' ? t('dash.stats7d') : t('dash.stats30d')}
                   </span>
                 </div>
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-muted-foreground">
