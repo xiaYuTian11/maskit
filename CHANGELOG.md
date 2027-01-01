@@ -66,10 +66,18 @@
 
 ### 优化 / Improved
 
+- 语义识别在高核机器上按核数适当增加推理线程（同一段长文本实测快 15%~25%），并在空闲时补算被预算截断的历史片段，长对话越用越快、越少漏码；1~4 核机器保持原有表现。
+- Semantic recognition now scales inference threads on high-core machines (15-25% faster on long text) and backfills budget-truncated history while idle, so long chats get faster with fewer gaps; 1-4 core machines behave as before.
+- 图片打码的实体复核改为直传像素数组，省掉每处一次的图片编解码；低内存容器下语义识别缓存按内存档位封顶，减少长期占用。
+- Image masking now verifies entities from raw pixels instead of re-encoding every crop, and the semantic cache is capped by memory tier in low-memory containers.
+- 图片复核不再给每张裁图补白边（主检测路径的白边保留），带图请求耗时再降约 15%~20%。
+- Image verification no longer pads every crop before detection (the main detection path keeps its padding), cutting image request time by another 15-20%.
 - 内置本地加速内核（覆盖 Windows、macOS、Linux 与 Docker 的 x64/ARM64），加快特征预筛、已知词查找、冻结历史复核与中文人名识别；按内存限额自动收紧缓存，库不可用时自动回退原实现。
 - Added a bundled native acceleration core for Windows, macOS, Linux and Docker (x64 and ARM64) to speed up marker prefiltering, known-word lookup, history rechecks and Chinese name recognition, with cache budgets scaled to memory limits and automatic fallback when unavailable.
 - 扩展桥接的流式还原改为游标增量读取，避免大段返回内容被反复切片复制。
 - Switched extension stream restoration to cursor-based incremental scanning to avoid repeatedly slicing and copying large responses.
+- 原生预筛改为按文本一次算出全部规则放行映射并精简开关读取开销，避免逐标签重复查询在多标签请求上抵消加速收益。
+- Switched native marker prefiltering to compute one per-text rule pass/fail map with lighter toggle checks, avoiding repeated per-label lookups that offset the speedup on multi-rule requests.
 
 - 优化短汉名自然语境识别并加固跨词碎片护栏：「请把张三和李四的资料交给王五」「把材料发给陈静」「会计刘敏」等自然表述中的人名首次出现也能脱敏，同时避免「商量一下」等普通动词短语被误遮。
 - Improved short Chinese name recognition in natural sentences and hardened cross-word fragment guards: first-time names in requests like "请把张三和李四的资料交给王五", "把材料发给陈静" or "会计刘敏" are now masked while ordinary verb phrases such as "商量一下" stay unmasked.

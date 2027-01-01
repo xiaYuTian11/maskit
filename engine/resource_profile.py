@@ -242,6 +242,12 @@ def suggest_cache_limits(mem_limit_bytes=None):
     `recent_max_cap` 是唯一会改到「复用命中率」的一条：复用表存原文，1G 档默认的 32768 条
     实测峰值约 25~32MB，在 1G 容器里属于纯粹的浪费预算 —— 容器里长会话本来就少见，
     缩表只是让更早的映射被淘汰（表现为重签新占位符），不影响脱敏与还原正确性。
+
+    `ner_cache_entries_cap` / `ner_cache_chars_cap`（2027-01-01）：语义识别结果缓存。
+    它只存 `(start, end, type)` 三元组、不存原文，但**条数**才是内存的真正驱动 ——
+    一条 300 消息的长会话在满缓存下是几万条三元组（Python 对象开销约 30~60B/条 +
+    每个 int 对象），1G 档不设上限等于把 LRU 容量当成了「必须用完」的预算。
+    缩它只影响「哪一轮需要重算」，不影响任何一次判定的正确性。
     """
     if mem_limit_bytes is None:
         mem_limit_bytes = effective_memory_limit_bytes()
@@ -255,6 +261,8 @@ def suggest_cache_limits(mem_limit_bytes=None):
         "native_memo_max_chars": 1 << 20,
         "recheck_pos_budget": None,
         "recent_max_cap": None,
+        "ner_cache_entries_cap": None,
+        "ner_cache_chars_cap": None,
         "low_memory": False,
     }
     if mem_limit_bytes is not None and 0 < mem_limit_bytes <= (1152 * 1024 * 1024):
@@ -266,6 +274,8 @@ def suggest_cache_limits(mem_limit_bytes=None):
             "native_memo_max_chars": 32 * 1024,
             "recheck_pos_budget": 4096,
             "recent_max_cap": 1024,
+            "ner_cache_entries_cap": 4096,
+            "ner_cache_chars_cap": 2_000_000,
             "low_memory": True,
         })
     elif mem_limit_bytes is not None and 0 < mem_limit_bytes <= (2304 * 1024 * 1024):
@@ -276,6 +286,8 @@ def suggest_cache_limits(mem_limit_bytes=None):
             "native_scratch_keep_bytes": 1024 * 1024,
             "native_memo_max_chars": 128 * 1024,
             "recent_max_cap": 16384,
+            "ner_cache_entries_cap": 8192,
+            "ner_cache_chars_cap": 4_000_000,
             "low_memory": True,
         })
     return out

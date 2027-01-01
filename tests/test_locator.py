@@ -9,6 +9,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -373,6 +374,56 @@ class EdgeClippedVerifyTests(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(slow_calls, [])
+
+
+class ArrChannelTests(unittest.TestCase):
+    """ndarray 快通道（2027-01-01）：与字节通道同判据；PNG 只在慢通道需要时编码。"""
+
+    # 号码用分片拼接：仓库约定样例值不得写成完整号码字面量
+    NEEDLE = "13" + "8" + "0" * 8
+
+    def _img(self):
+        im, _truth = _render(["手机：" + self.NEEDLE + " 姓名：张三"])
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return Image.open(io.BytesIO(buf.getvalue())).convert("RGB")
+
+    def test_arr_channel_receives_rgb_ndarray(self):
+        seen = {}
+
+        def rec_arr(arr, deadline=None):
+            seen["shape"] = tuple(arr.shape)
+            return self.NEEDLE
+
+        ok = L.verify_rect(self._img(), (60.0, 30.0, 260.0, 60.0), self.NEEDLE,
+                           lambda payload, deadline=None: self.NEEDLE,
+                           recognize_arr=rec_arr)
+        self.assertTrue(ok)
+        self.assertEqual(seen["shape"][2], 3, "快通道必须拿到 RGB 三通道数组")
+
+
+    def test_png_only_encoded_when_slow_channel_needs_bytes(self):
+        calls = []
+        real = L._crop_png
+
+        def counting(*a, **kw):
+            calls.append(1)
+            return real(*a, **kw)
+
+        rect = (60.0, 30.0, 260.0, 60.0)
+        with mock.patch.object(L, "_crop_png", side_effect=counting):
+            ok = L.verify_rect(self._img(), rect, self.NEEDLE,
+                               lambda p, deadline=None: self.NEEDLE,
+                               recognize_arr=lambda a, deadline=None: self.NEEDLE)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [], "快通道命中时不得编码 PNG")
+        with mock.patch.object(L, "_crop_png", side_effect=counting):
+            ok = L.verify_rect(self._img(), rect, self.NEEDLE,
+                               lambda p, deadline=None: self.NEEDLE,
+                               recognize_arr=lambda a, deadline=None: "",
+                               recognize_slow=lambda p, deadline=None: self.NEEDLE)
+        self.assertTrue(ok)
+        self.assertTrue(calls, "慢通道必须拿到图片字节")
 
 
 class MergeTests(unittest.TestCase):

@@ -151,8 +151,8 @@ VERIFY_MIN_HEIGHT = 64
 VERIFY_MARGIN = 0   # 复认只测"要涂的那块"，不外扩
 
 
-def _crop_png(img, rect, margin=VERIFY_MARGIN):
-    """裁出矩形并贴到白底画布上（供复认）。
+def _crop_box(img, rect, margin=VERIFY_MARGIN):
+    """裁图矩形（向外取整 + 夹回图内）；退化矩形返回 None。
 
     ⚠️ 默认 margin=0：**复认必须只测"真正要涂的那块"**。曾经的 8px 外扩让
     "框偏窄 6px" 的实体也通过复认（裁剪多带了那 6px，号码自然读得全），
@@ -166,13 +166,35 @@ def _crop_png(img, rect, margin=VERIFY_MARGIN):
            min(w, math.ceil(x2) + margin), min(h, math.ceil(y2) + margin))
     if box[2] <= box[0] or box[3] <= box[1]:
         return None
+    return box
+
+
+def _crop_image(img, box):
+    """裁出矩形并贴到 ≥VERIFY_MIN_HEIGHT 的白底画布上（只为识别模型稳定，不改变内容区域）。"""
     crop = img.crop(box).convert("RGB")
     if crop.size[1] < VERIFY_MIN_HEIGHT:
         canvas = Image.new("RGB", (crop.size[0] + 24, VERIFY_MIN_HEIGHT + 24), (255, 255, 255))
         canvas.paste(crop, (12, 12))
         crop = canvas
+    return crop
+
+
+def _crop_arr(img, rect, margin=VERIFY_MARGIN):
+    """裁图 → RGB ndarray（复认快通道直传，省掉 PNG 编解码往返）。"""
+    box = _crop_box(img, rect, margin)
+    if box is None:
+        return None
+    import numpy as np
+    return np.ascontiguousarray(np.asarray(_crop_image(img, box)))
+
+
+def _crop_png(img, rect, margin=VERIFY_MARGIN):
+    """裁图 → PNG 字节（慢通道与远端 OCR 用；**按需惰性生成**）。"""
+    box = _crop_box(img, rect, margin)
+    if box is None:
+        return None
     buf = io.BytesIO()
-    crop.save(buf, "PNG")
+    _crop_image(img, box).save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -197,7 +219,7 @@ def _edge_clipped_match(want, got, rect, size):
 
 
 def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
-                recognize_slow=None):
+                recognize_slow=None, recognize_arr=None):
     """裁图复认：`needle`（实体原文）是否完整落在这个框里。
 
     收紧成"去空白后包含"：OCR 复认常丢空格（实测 `Tax ID` → `TaxID`），
@@ -213,38 +235,55 @@ def verify_rect(img, rect, needle, recognize, *, deadline=None, crop_cache=None,
     def _norm(s):
         return "".join(ch for ch in str(s or "") if not ch.isspace())
 
-    def _run(fn):
+    def _run_bytes(fn, data):
         try:
-            return _norm(fn(payload, deadline=deadline))
+            return _norm(fn(data, deadline=deadline))
         except Exception:
             return ""
 
     def _matches(got_text):
         return (want in got_text) or _edge_clipped_match(want, got_text, rect, img.size)
 
-    payload = _crop_png(img, rect)
-    if not payload:
+    box = _crop_box(img, rect)
+    if box is None:
         return False
     want = _norm(needle)
     if not want:
         return False
-    if crop_cache is not None and payload in crop_cache:
-        got = crop_cache[payload]
-        if _matches(got):
-            return True
-        return False
-    got = _run(recognize)
+    if crop_cache is not None and box in crop_cache:
+        return bool(_matches(crop_cache[box]))
+    payload = []
+
+    def _bytes():
+        """PNG 只在**真需要**（慢通道 / 远端 OCR）时才编码。"""
+        if not payload:
+            payload.append(_crop_png(img, rect))
+        return payload[0]
+
+    if recognize_arr is not None:
+        try:
+            got = _norm(recognize_arr(_crop_arr(img, rect), deadline=deadline))
+        except Exception:
+            got = ""
+    else:
+        data = _bytes()
+        if data is None:
+            return False
+        got = _run_bytes(recognize, data)
     if not _matches(got) and recognize_slow is not None:
-        got_slow = _run(recognize_slow)
-        if _matches(got_slow) or (got_slow and not got):
-            got = got_slow
+        data = _bytes()
+        if data is not None:
+            got_slow = _run_bytes(recognize_slow, data)
+            if _matches(got_slow) or (got_slow and not got):
+                got = got_slow
     if crop_cache is not None:
-        crop_cache[payload] = got
-    return _matches(got)
+        crop_cache[box] = got
+    return bool(_matches(got))
 
 
 def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
-           pad_em=DEFAULT_PAD_EM, deadline=None, recognize_slow=None):
+           pad_em=DEFAULT_PAD_EM, deadline=None, recognize_slow=None,
+           recognize_arr=None):
     """`blocks` + 脱敏器 → `(rects, stats)`。
 
     - `rects`: 去重/合并后的 `EntityRect` 列表（可直接拿去涂色）；`fallback`
@@ -294,12 +333,12 @@ def locate(blocks, mask_fn, *, img, recognize, min_score=0.5,
                 stats["verified"] += 1
                 rects.append(EntityRect(padded_line, (start, end), label, True, ""))
                 continue
-            if verify_rect(img, rect, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow):
+            if verify_rect(img, rect, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow, recognize_arr=recognize_arr):
                 stats["verified"] += 1
                 rects.append(EntityRect(rect, (start, end), label, True, ""))
                 continue
             # 退一：整行框
-            if verify_rect(img, padded_line, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow):
+            if verify_rect(img, padded_line, needle, recognize, deadline=deadline, crop_cache=crop_cache, recognize_slow=recognize_slow, recognize_arr=recognize_arr):
                 stats["line_fallback"] += 1
                 rects.append(EntityRect(padded_line, (start, end), label, False, "line"))
                 continue

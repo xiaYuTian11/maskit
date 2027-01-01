@@ -111,7 +111,9 @@ def _detect_boxes(image_bytes, img, sid, deadline=None):
             recognize=vr._recognize, deadline=eff_deadline,
             # 与图片链路同口径：快通道（只识别）不含实体时用完整 det+rec 复核一次，
             # 否则"快通道读错一位"会被误判成 locate_failed（整页失败）
-            recognize_slow=vr._recognize_full)
+            recognize_slow=vr._recognize_full,
+            # 快通道直传 ndarray（PDF 页动辄几十个实体，PNG 往返按实体数线性叠加）
+            recognize_arr=vr._recognize_arr)
     except Exception as e:
         raise PageOcrFailed(str(e))
     # 与代理图片链路（visual_redactor）对齐：定位失败但 locator 已产出失败块外扩兜底框时，

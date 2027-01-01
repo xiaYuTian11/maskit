@@ -214,6 +214,83 @@ class PrefilterParityTests(unittest.TestCase):
                     self.assertTrue(tr._rule_may_hit("unique_token_qq", "CUSTOM_PREFETCH"))
                     self.assertFalse(tr._rule_may_hit("absent", "CUSTOM_PREFETCH"))
 
+    def test_native_prefilter_label_map_matches_rule_may_hit_and_falls_back(self):
+        labels = list(dict.fromkeys(
+            [lbl for _, lbl, _ in tr.RULES] + list(tr._RULE_MARKERS.keys())
+        ))
+        sample_texts = [
+            "", "plain code without sensitive words def fn(x): return x",
+            "contact " + ("a" + "b" + "@" + "example.com") + " from https://example.test/a",
+            "Kelvin 温度与 İ 土耳其字符 mixed case FE80::1",
+            ("sk-" + "test-00000000") + " secret_key=value password: 123456",
+        ]
+        for text in sample_texts:
+            with _native_mode(False):
+                py = {lbl: tr._rule_may_hit(text, lbl) for lbl in labels}
+            with _native_mode(True):
+                lmap = tr._native_prefilter_label_map(text)
+                self.assertIsNotNone(lmap)
+                resolved = {}
+                for lbl in labels:
+                    v = lmap.get(lbl)
+                    resolved[lbl] = tr._rule_may_hit(text, lbl) if v is None else v
+                self.assertEqual(py, resolved)
+
+        label = next(iter(tr._RULE_MARKERS))
+        original = tr._RULE_MARKERS[label]
+        try:
+            with _native_mode(True):
+                tr._RULE_MARKERS[label] = ("zz_unmapped_marker_q9",)
+                lmap = tr._native_prefilter_label_map("zz_unmapped_marker_q9 present")
+                self.assertIsNone(lmap.get(label))
+                self.assertTrue(tr._rule_may_hit("zz_unmapped_marker_q9 present", label))
+        finally:
+            tr._RULE_MARKERS[label] = original
+
+        with _native_mode(True), mock.patch.object(tr, "_prefilter_mask_for_text", side_effect=RuntimeError("boom")):
+            self.assertIsNone(tr._native_prefilter_label_map_safe("some text"))
+        with _native_mode(False):
+            self.assertIsNone(tr._native_prefilter_label_map_safe("some text"))
+
+    def test_mask_text_loop_output_identical_with_and_without_native_prefilter_map(self):
+        email = "user" + "7" + "@" + "example.com"
+        mob = "13" + "9" + "0000" + "1234"
+        texts = [
+            "Contact " + email + " or call " + mob + ".\n" + ("def foo(a, b): return a + b\n" * 50),
+            ("普通中文段落，无敏感信息，含字母 abc def 123。\n" * 40) + "token = " + ("sk-test-000012345678"),
+        ]
+        outs = []
+        for on in (False, True):
+            res = []
+            with _native_mode(on):
+                for idx, t in enumerate(texts):
+                    sid = "pf_map_eq_sid_%d_%d" % (int(on), idx)
+                    tr.sessions.pop(sid, None)
+                    tr._new_session(sid)
+                    try:
+                        with mock.patch.object(tr, "NER_ENABLED", False), \
+                             mock.patch.object(tr, "_LEAF_CACHE_OK", [False]):
+                            res.append(tr._mask_text(t, sid))
+                    finally:
+                        tr.sessions.pop(sid, None)
+            outs.append(res)
+
+        def _skeleton(s):
+            rx = re.compile(re.escape("{" * 2) + r"[A-Z0-9_]{1,32}_[a-z]{6}" + re.escape("}" * 2))
+            mp = {}
+            counter = [0]
+
+            def _sub(mo):
+                tok = mo.group(0)
+                if tok not in mp:
+                    mp[tok] = "#%d#" % counter[0]
+                    counter[0] += 1
+                return mp[tok]
+
+            return rx.sub(_sub, s)
+
+        self.assertEqual([_skeleton(x) for x in outs[0]], [_skeleton(x) for x in outs[1]])
+
 
 @unittest.skipIf(_CORE is None and not REQUIRE, "native library not built")
 class PrefilterHandleTests(unittest.TestCase):

@@ -1159,6 +1159,23 @@ def _get_prefilter_native():
                 except Exception:
                     h = None
             c["entries"] = entries
+            rules_obj = globals().get("RULES") or ()
+            candidates = list(dict.fromkeys(
+                [lbl for _, lbl, _ in rules_obj] + list(entries.keys())
+            ))
+            true_base = {}
+            marker_rows = []
+            for lbl in candidates:
+                mk = markers_obj.get(lbl)
+                ent = entries.get(lbl)
+                if not mk:
+                    true_base[lbl] = True
+                elif ent is not None:
+                    marker_rows.append((lbl, ent[0], ent[1], ent[2]))
+            c["true_base"] = true_base
+            c["marker_rows"] = tuple(marker_rows)
+            c["mk_len"] = len(markers_obj)
+            c["label_candidates"] = tuple(candidates)
             c["handle"] = h
             c["markers_obj"] = markers_obj
             c["ci_obj"] = ci_obj
@@ -1190,6 +1207,44 @@ def _prefilter_mask_for_text(text, st):
         m.plan = st["handle"]
         m.mask = mask
     return mask
+
+
+def _native_prefilter_label_map(text):
+    """一次算出整段 text 的标签预筛映射（label -> True/False），供规则循环内 O(1) 查表。
+
+    返回 None 表示整体回退逐标签 `_rule_may_hit`。
+    未放进 map 的标签（原地改过 markers、非计划标签等）由调用方回退 `_rule_may_hit` 精确兜底，
+    保证与逐标签调用 `_rule_may_hit(text, label)` 语义 100% 一致，且保留故障注入 mock 拦截点。
+    """
+    if _native_core is None or _native_core.is_env_disabled():
+        return None
+    st = _get_prefilter_native()
+    if st is None:
+        return None
+    entries = st.get("entries")
+    if not entries:
+        return None
+    mask = _prefilter_mask_for_text(text, st)
+    if mask is None:
+        return None
+    mk_dict = _RULE_MARKERS
+    ci_set = _RULE_MARKERS_CI
+    out = dict(st["true_base"])
+    for lbl, bit, mkr_tup, mci in st["marker_rows"]:
+        mk = mk_dict.get(lbl)
+        if (mk is mkr_tup or mk == mkr_tup) and ((lbl in ci_set) == mci):
+            out[lbl] = bool(mask & bit)
+        elif not mk and lbl not in out:
+            out[lbl] = True
+    # 若原地新增/删除了 markers 键（dict 长度变化），多余的新键不放进 map 走逐标签兜底
+    return out
+
+
+def _native_prefilter_label_map_safe(text):
+    try:
+        return _native_prefilter_label_map(text)
+    except Exception:
+        return None
 
 
 def _rule_may_hit(text, label):
@@ -8804,10 +8859,23 @@ def _mask_text(text, sid):
     # 命中，否则「口令尾@host」会被当邮箱吃掉、留下口令半明文。
     exempt_conn = []
 
+    _pf_lmap = None
+    _pf_ltext = None
     for rx, label, group_idx in RULES:
         if not _rule_enabled(label):
             continue
-        if not _rule_may_hit(text, label):
+        # 预筛整段 text 一次出位掩码映射，text 被前序规则改写后（对象身份变化）自动重算；
+        # map 未覆盖的标签精确回退 _rule_may_hit，零语义变化。
+        if text is not _pf_ltext:
+            _pf_ltext = text
+            _pf_lmap = _native_prefilter_label_map_safe(text)
+        if _pf_lmap is not None:
+            _pf_ok = _pf_lmap.get(label)
+            if _pf_ok is False:
+                continue
+            if _pf_ok is None and not _rule_may_hit(text, label):
+                continue
+        elif not _rule_may_hit(text, label):
             continue  # 特征预检：不含必含特征，跳过整条规则扫描
         matched = []
         for m in rx.finditer(text):
@@ -8900,10 +8968,14 @@ def _mask_text(text, sid):
         _nview, _nmap = _normalize_view(text)
         if _nmap is not None:      # None = 视图与原文一致，无需补充扫描
             _norm_spans = []
+            _pf_nlmap = _native_prefilter_label_map_safe(_nview)
             for _rx, _lbl, _gi in RULES:
                 if not _rule_enabled(_lbl):
                     continue
-                if not _rule_may_hit(_nview, _lbl):
+                _pf_nok = _pf_nlmap.get(_lbl) if _pf_nlmap is not None else None
+                if _pf_nok is False:
+                    continue
+                if _pf_nok is None and not _rule_may_hit(_nview, _lbl):
                     continue
                 for _m in _rx.finditer(_nview):
                     _hit_v = _m.group(_gi)
@@ -15893,10 +15965,14 @@ def _scan_response(flow, sid, host, method, path, source, streamed_text=None):
         # 与 mask() 同款避让：被豁免的连接串区间不许 EMAIL 规则二次命中，
         # 否则模型复述的模板会被误报成「发现邮箱」（此处只影响告警，不改文本）。
         exempt_conn = []
+        _pf_bmap = _native_prefilter_label_map_safe(body)
         for rx, label, gidx in RULES:
             if not _rule_enabled(label):
                 continue
-            if not _rule_may_hit(body, label):
+            _pf_bok = _pf_bmap.get(label) if _pf_bmap is not None else None
+            if _pf_bok is False:
+                continue
+            if _pf_bok is None and not _rule_may_hit(body, label):
                 continue  # 特征预检：不含必含特征，跳过整条规则扫描（与脱敏路径同款）
             for m in rx.finditer(body):
                 orig = m.group(gidx)

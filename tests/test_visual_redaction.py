@@ -81,7 +81,17 @@ def _patch_blocks(test, blocks):
 def _patch_recognize(test, fn=None):
     fn = fn or (lambda payload, deadline=None: "")
     test.addCleanup(setattr, vr, "_recognize", vr._recognize)
+    test.addCleanup(setattr, vr, "_recognize_arr", vr._recognize_arr)
     vr._recognize = fn
+
+    def _arr(arr, deadline=None):
+        """把 ndarray 适配回假识别器的字节入参（测试只关心判定，不关心通道）。"""
+        from PIL import Image as _Image
+        buf = io.BytesIO()
+        _Image.fromarray(arr).save(buf, "PNG")
+        return fn(buf.getvalue(), deadline=deadline)
+
+    vr._recognize_arr = _arr
 
 
 def _ok_recognize(payload, deadline=None):

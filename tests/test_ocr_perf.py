@@ -238,5 +238,26 @@ class RecChunkTests(unittest.TestCase):
         self.assertNotIn(10, eng.calls, "超时后不得触发全量串行重跑：%r" % eng.calls)
 
 
+class RecognizeLineArrTests(unittest.TestCase):
+    """ndarray 直传通道必须与「PNG 编码再解码」逐字一致（只少一圈编解码，不改判定）。"""
+
+    def setUp(self):
+        ok, why = E.available()
+        if not ok:
+            self.skipTest("OCR 运行时不可用：%s" % why)
+        self.eng, _ = E._load_backend()
+
+    def test_arr_channel_reads_same_text_as_bytes(self):
+        import numpy as np
+        from PIL import Image
+
+        im = _text_image(2)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        png = buf.getvalue()
+        arr = np.ascontiguousarray(np.asarray(Image.open(io.BytesIO(png)).convert("RGB")))
+        self.assertEqual(E.recognize_line(png), E.recognize_line_arr(arr))
+
+
 if __name__ == "__main__":
     unittest.main()

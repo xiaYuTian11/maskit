@@ -593,13 +593,20 @@ def _det_pad(img):
     return max(DET_PAD_MIN, min(DET_PAD_MAX, min(img.size)))
 
 
-def _run_padded(engine, img, deadline):
-    """补白边后送检，框减回偏移并夹回原图范围（见 DET_PAD_MIN 的实测）。"""
+def _run_padded(engine, img, deadline, pad=None):
+    """补白边后送检，框减回偏移并夹回原图范围（见 DET_PAD_MIN 的实测）。
+
+    `pad=None` 沿用 `_det_pad(img)`（按短边取 32~96，**主检测路径的口径不变**）；
+    `pad=0` 明确不补白边 —— 只给「复认慢通道」用（见 `recognize`）。
+    """
     from PIL import ImageOps
-    pad = _det_pad(img)
+    if pad is None:
+        pad = _det_pad(img)
+    pad = max(0, int(pad))
     # 白边用白色：OCR 模型对白底训练最充分；深色背景图实测同样不受影响
     # （深色图的文字区域与白边之间多一条强边缘，但 det 只检文字形状）。
-    padded = ImageOps.expand(img.convert("RGB"), pad, (255, 255, 255))
+    padded = (ImageOps.expand(img.convert("RGB"), pad, (255, 255, 255))
+              if pad else img.convert("RGB"))
     w, h = img.size
     out = []
     for (x1, y1, x2, y2), text, score in _run_engine(engine, _to_rgb_array(padded), deadline):
@@ -857,7 +864,7 @@ def _dedupe(boxes):
 
 def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
                  max_pixels=None, max_bytes=None, max_tiles=None,
-                 partial=False, tile_timeout_s=None):
+                 partial=False, tile_timeout_s=None, pad=None):
     """核心入口：`DetectResult`。
 
     - `deadline`：`time.monotonic()` 的绝对时刻；超了立刻 `ocr_timeout`；
@@ -877,6 +884,10 @@ def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
     engine, why = _load_backend()
     if engine is None:
         raise OcrError(why or REASON_RUNTIME_MISSING, _LOAD_ERROR)
+
+    def _rp(img_, dl):
+        # pad=None（主检测路径）保持旧的 3 参调用：既有测试与外部替身都按 3 参 patch
+        return _run_padded(engine, img_, dl) if pad is None else _run_padded(engine, img_, dl, pad)
 
     t0 = time.perf_counter()
     img = _decode(image_bytes, max_pixels=limit_px)
@@ -929,7 +940,7 @@ def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
             twork = tile if tscale >= 1.0 else tile.resize(
                 (max(1, int(tw * tscale)), max(1, int(th * tscale))))
             try:
-                return _run_padded(engine, twork, tile_deadline), None, tscale
+                return _rp(twork, tile_deadline), None, tscale
             except OcrError as e:
                 return None, e, tscale
 
@@ -977,10 +988,10 @@ def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
                 (max(1, int(width * (MAX_SIDE_PX / float(max(width, height))))),
                  max(1, int(height * (MAX_SIDE_PX / float(max(width, height)))))))
             scale = 1.0 if work is img else work.size[0] / float(width)
-            raw = _run_padded(engine, work, deadline)
+            raw = _rp(work, deadline)
             ranges = [(0, height)]
     else:
-        raw = _run_padded(engine, work, deadline)
+        raw = _rp(work, deadline)
 
     def _score(boxes):
         return (sum(len(t) for _b, t, _s in boxes), sum(s for _b, _t, s in boxes))
@@ -996,7 +1007,7 @@ def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
         base = work
         for angle in ORIENTATIONS[1:]:
             rotated = base.rotate(angle, expand=True)
-            cand = _run_padded(engine, rotated, deadline)
+            cand = _rp(rotated, deadline)
             if _score(cand) > _score(best):
                 best, orientation = cand, angle
             if _score(best)[0] >= LOW_TEXT_CHARS and orientation != 0:
@@ -1019,16 +1030,16 @@ def _detect_impl(image_bytes, *, deadline=None, allow_rotation=True,
 
 def detect(image_bytes, *, deadline=None, allow_rotation=True,
            max_pixels=None, max_bytes=None, max_tiles=None,
-           partial=False, tile_timeout_s=None):
+           partial=False, tile_timeout_s=None, pad=None):
     """核心入口：`DetectResult`（带借用计数保护，参数与 `_detect_impl` 完全一致）。"""
     with _borrow_active():
         return _detect_impl(
             image_bytes, deadline=deadline, allow_rotation=allow_rotation,
             max_pixels=max_pixels, max_bytes=max_bytes, max_tiles=max_tiles,
-            partial=partial, tile_timeout_s=tile_timeout_s)
+            partial=partial, tile_timeout_s=tile_timeout_s, pad=pad)
 
 
-def recognize(image_bytes, *, deadline=None):
+def recognize(image_bytes, *, deadline=None, pad=None):
     """只做"重新识别一遍"，供实体定位的自校验用（裁出来的一小块图）。
 
     实现上仍走完整 det+rec：小图的 det 只要 30~60ms，比另开一个"只 rec"通道简单可靠
@@ -1038,8 +1049,13 @@ def recognize(image_bytes, *, deadline=None):
     真实耗时是 325~1000ms/次——det 会把 772×29 的裁图按"短边补到 736"放大到 6620×736，
     一张聊天截图里有 10 个实体就要多花 3~10s。保留本函数是为了兼容旧调用与
     "rec 读不出东西"时的兜底。
+    `pad=0`（2027-01-01）：复认慢通道的裁图本身就是从 det 行框上裁下来的，再补
+    32~96px 白边只会把 det 输入面积放大 4~6 倍（主检测通道的白边不能去，见
+    DET_PAD_MIN 的扫描）；实测 16 组合（深浅底 × 14~26 号字 × 是否贴边）中
+    `pad=0` 的 verified 数量**均不低于**默认，3 组合反而更多（深底白字图上白边
+    会造出一条强边缘），整条管线总耗时 -15%。默认仍为 `None`（走 `_det_pad`）。
     """
-    res = detect(image_bytes, deadline=deadline, allow_rotation=False)
+    res = detect(image_bytes, deadline=deadline, allow_rotation=False, pad=pad)
     return res.text
 
 
@@ -1058,8 +1074,21 @@ def _recognize_line_impl(image_bytes, *, deadline=None):
     engine, why = _load_backend()
     if engine is None:
         raise OcrError(why or REASON_RUNTIME_MISSING, _LOAD_ERROR)
-    img = _decode(image_bytes)
-    arr = _to_rgb_array(img)
+    return _recognize_line_arr_impl(_to_rgb_array(_decode(image_bytes)), deadline=deadline)
+
+
+def _recognize_line_arr_impl(arr, *, deadline=None):
+    """只识别通道的 ndarray 版（`locator` 直接传裁好的 RGB 数组）。
+
+    判定与 `_recognize_line_impl` 完全一致，差别只在不再走「PIL 裁图 → PNG 编码 →
+    PNG 解码 → ndarray」这一圈。实体复认一张图要跑几十次（每实体 1~2 次
+    `verify_rect`），PNG 往返实测约 0.6~1.0ms/次，33 个实体的截图就是几十毫秒。
+    """
+    if arr is None or getattr(arr, "size", 0) == 0:
+        return ""
+    engine, why = _load_backend()
+    if engine is None:
+        raise OcrError(why or REASON_RUNTIME_MISSING, _LOAD_ERROR)
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1089,6 +1118,12 @@ def _recognize_line_impl(image_bytes, *, deadline=None):
         if text:
             parts.append(text)
     return "".join(parts)
+
+
+def recognize_line_arr(arr, *, deadline=None):
+    """单行裁图只识别入口（ndarray 版，参数与 `recognize_line` 一致）。"""
+    with _borrow_active():
+        return _recognize_line_arr_impl(arr, deadline=deadline)
 
 
 def recognize_line(image_bytes, *, deadline=None):

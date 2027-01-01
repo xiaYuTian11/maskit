@@ -474,7 +474,22 @@ def last_error():
 
 
 def is_env_disabled():
-    return (os.environ.get("MASKIT_NATIVE_CORE") or "").strip().lower() in _FALSE_ENV
+    # 直接读 os.environ 底层 dict（_data），跳过 _Environ 的 encodekey/decodevalue 等 Python 层包装；
+    # 仍然是每次实时读取底层 dict，测试里改 os.environ 或 mock.patch.dict 立即生效，无 TTL 延迟。
+    d = getattr(os.environ, "_data", None)
+    if type(d) is dict:
+        v = d.get("MASKIT_NATIVE_CORE")
+    else:
+        v = os.environ.get("MASKIT_NATIVE_CORE")
+    if v is None:
+        return False
+    if type(v) is str:
+        if v in _FALSE_ENV:
+            return True
+        if not v:
+            return False
+        return v.strip().lower() in _FALSE_ENV
+    return bool(v)
 
 
 def prefilter_new(labels_cfg_bytes):

@@ -111,19 +111,26 @@ class InitAtomicityTests(unittest.TestCase):
         self.assertEqual(ner.status()["governor"]["intra_threads"], 2)
 
     def test_intra_threads_default_is_bounded_by_cpu(self):
-        """默认线程数按**实际可用**核数取，上限 4。
+        """默认线程数按**实际可用**核数取，上限 6（2027-01-01 上档）。
 
         判据从 os.cpu_count() 换成 effective_cpu_count() 是 2026-10-04 批次 8 的
         有意改动：容器 `--cpus=2` 跑在 16 核宿主上时前者报 16（于是开 4 个 ONNX
         线程把 CFS 配额吃满），后者报 2。测试跟着钉住新判据。
+
+        上限从 4 抬到 6：16 核实测 4→6 线程把 480 字窗口从 85ms 压到 66.5ms
+        （1.28x），6→8 只再多 4%，所以 6 是拐点；4 核及以下**逐项不变**
+        （1/2/4 核仍是 1/2/4），弱机口径不受本轮影响。
         """
         with mock.patch.object(ner, "effective_cpu_count", lambda: 2):
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("MASKIT_NER_THREADS", None)
                 self.assertEqual(ner._intra_threads(), 2)
+        with mock.patch.object(ner, "effective_cpu_count", lambda: 4):
+            os.environ.pop("MASKIT_NER_THREADS", None)
+            self.assertEqual(ner._intra_threads(), 4, "4 核正好一路吃满，不该再涨")
         with mock.patch.object(ner, "effective_cpu_count", lambda: 64):
             os.environ.pop("MASKIT_NER_THREADS", None)
-            self.assertEqual(ner._intra_threads(), 4, "不该超过 4 线程（再多只会互相抢核）")
+            self.assertEqual(ner._intra_threads(), 6, "不该超过 6 线程（8→16 只再多 4%）")
         with mock.patch.object(ner, "effective_cpu_count", lambda: 0):
             os.environ.pop("MASKIT_NER_THREADS", None)
             self.assertGreaterEqual(ner._intra_threads(), 1)

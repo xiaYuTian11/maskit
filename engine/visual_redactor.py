@@ -1251,7 +1251,9 @@ def _redact_image_bytes_uncached(image_bytes, sid, tr, *, deadline=None, hint_na
     img = img.convert("RGB") if img.mode not in ("RGB", "L") else img
     rects, locator_stats = _locator.locate(blocks, lambda t: _mask_text(tr, t, sid),
                                           img=img, recognize=_recognize, deadline=deadline,
-                                          recognize_slow=_recognize_full)
+                                          recognize_slow=_recognize_full,
+                                          # 快通道直传 ndarray：省掉每实体一次的 PNG 往返
+                                          recognize_arr=_recognize_arr)
     # 先铺后端信息（backend/orientation/ms/…），再叠加定位统计：
     # 两者都有 low_conf 这类同名键，**定位统计必须赢**（它才是"本次没被采纳的块"）。
     stats = dict(info)
@@ -1448,6 +1450,29 @@ def _recognize(payload, deadline=None):
     return _plain_text(text)
 
 
+def _recognize_arr(arr, deadline=None):
+    """裁图复认快通道的 **ndarray 版**（`locator._crop_arr` 直传，跳过 PNG 往返）。
+
+    与 `_recognize` 的差别只有两处：
+    1. 直接吃 RGB ndarray，省掉「PIL 裁图 → PNG 编码 → PNG 解码」一圈（实测
+       0.6~1.0ms/次；一张 33 实体的图要跑几十次）。
+    2. 读空时**不再内联退回完整 det+rec** —— `verify_rect` 的慢通道本来就会对
+       同一个裁图再问一次，内联退回等于同一张图跑两遍完整识别（实测 30~60ms/次）。
+    远端 OCR（`query_local_ocr`）只收图片字节，那条路径退回 `_recognize`。
+    """
+    import ocr_engine
+    ok, _why = ocr_engine.available()
+    if ok and engine_pref() in ("auto", "local"):
+        try:
+            return ocr_engine.recognize_line_arr(arr, deadline=deadline)
+        except Exception:
+            return ""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "PNG")
+    return _recognize(buf.getvalue(), deadline=deadline)
+
+
 def _recognize_full(payload, deadline=None):
     """完整 det+rec 复认（慢通道，85ms/次）。
 
@@ -1457,7 +1482,10 @@ def _recognize_full(payload, deadline=None):
     import ocr_engine
     ok, _why = ocr_engine.available()
     if ok and engine_pref() in ("auto", "local"):
-        return ocr_engine.recognize(payload, deadline=deadline)
+        # pad=0：慢通道的裁图已经是 det 行框的近邻，再补白边只会把 det 输入面积
+        # 放大 4~6 倍；16 组合实测 verified 数量不降、深底图反而多 3 组过验（见
+        # ocr_engine.recognize 的说明）。主检测通道（detect）仍用默认白边。
+        return ocr_engine.recognize(payload, deadline=deadline, pad=0)
     text, info = query_local_ocr(payload, timeout=None)
     if text is None:
         raise _Blocked(info.get("reason") or BLOCK_UNAVAILABLE)

@@ -35,7 +35,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -461,8 +461,34 @@ CALL_BUDGET_S = 10.0
 # - 字数默认 2000 万（旧值 400 万）：值是位置三元组、**不保留原文**（§G1），
 #   所以「字数」只是记账口径（缓存覆盖了多少原文长度的识别结果），内存成本远低于
 #   字数本身。含中文的长会话总量超过旧上限时，每轮顺序扫描会把上一轮结果全部挤掉。
-_CACHE_MAX = max(256, _env_int("MASKIT_NER_CACHE_MAX", 32768))
-_CACHE_MAX_CHARS = max(1_000_000, _env_int("MASKIT_NER_CACHE_CHARS", 20_000_000))
+#
+# **低内存画像封顶（2027-01-01）**：条数才是内存的真实驱动（几何级三元组 + int 对象的
+# 固定开销），1G 容器默认 32768 条/2000 万字依旧偏大。只缩容量、不动判定：
+# `resource_profile.suggest_cache_limits` 给出上限，这里取 min（未给出则沿用默认）。
+try:
+    import resource_profile as _resource_profile
+    _CACHE_CAPS = _resource_profile.suggest_cache_limits() or {}
+except Exception:                                   # 纯 stdlib 模块，失败也不影响推理
+    _resource_profile = None
+    _CACHE_CAPS = {}
+
+
+def _cache_cap(name, default, floor=0):
+    """低内存画像给出的容量上限；没有就用默认值（再兜一个下限）。"""
+    try:
+        cap = int((_CACHE_CAPS or {}).get(name) or 0)
+    except Exception:
+        cap = 0
+    if cap <= 0:
+        return max(floor, int(default))
+    return max(floor, min(int(default), cap))
+
+
+_CACHE_MAX = max(256, _cache_cap("ner_cache_entries_cap",
+                                 _env_int("MASKIT_NER_CACHE_MAX", 32768)))
+_CACHE_MAX_CHARS = _cache_cap("ner_cache_chars_cap",
+                              _env_int("MASKIT_NER_CACHE_CHARS", 20_000_000),
+                              floor=1_000_000)
 _CACHE = OrderedDict()
 _CACHE_CHARS = 0
 # 缓存会被多个线程同时碰：代理链路的 `_MASK_POOL` 专职线程 + panel 扩展桥接的
@@ -1089,10 +1115,34 @@ def _intra_threads():
 
     硬编码 4 在弱机 / 小容器上是灾难：4 个线程抢 1~2 个核，比单线程还慢，
     而"看起来开了 NER"的用户完全无从归因。默认按核数自适应，可覆盖。
+
+    **上档（2027-01-01）**：16 核机器上旧默认恒为 4，一半 CPU 白放着。同一份
+    `model_quantized.onnx` 单窗口墙钟实测（本机 16 线程、ONNX intra-op）：
+        线程数   180 字   480 字
+          1     85.0ms  267.9ms
+          2     49.4ms  148.0ms
+          4     32.4ms   85.0ms
+          6     26.6ms   66.5ms
+          8     26.5ms   64.0ms
+         16     27.6ms   61.0ms
+    → 6 线程已拿到 8 线程的 78% 收益，8→16 只再多 4%。所以取
+    「每路并发可分的核数」= 核数 / 在途许可（`_SEM_PERMITS`），再钳到 6：
+    16 核（许可 2）→ 6 线程 × 2 路 = 12 线程，给脱敏池 / OCR / 面板留 4 核。
+
+    弱机口径**逐项不变**（1 核→1、2 核→2、4 核→4、6 核→4）：那里每路并发本来就
+    分不到 4 个核，多开线程只会互相抢核 —— 这正是本函数当初按核数自适应的理由。
     """
-    # 用 effective_cpu_count()：容器里 `--cpus=1.5` 时按宿主核数开 4 个 ONNX 线程
+    # 用 effective_cpu_count()：容器里 `--cpus=1.5` 时按宿主核数开线程
     # 只会互相抢核（比单线程还慢），还会把 CFS 配额吃满。
-    default = min(4, max(1, effective_cpu_count()))
+    cores = max(1, int(effective_cpu_count()))
+    # `_SEM_PERMITS` 定义在本函数之后（首个调用点在 `_NER_BUDGET_MS_PER_S`，那时已就绪），
+    # 用 globals 取是为了让「测试提前 patch 并调用」不会 NameError；取不到就按同一
+    # 公式现算一份（与本文件 `_NER_CONCURRENCY`/`_SEM_PERMITS` 同口径）。
+    permits = globals().get("_SEM_PERMITS")
+    if not permits:
+        conc = max(1, min(4, (cores + 3) // 4))
+        permits = min(2, conc)
+    default = min(6, max(min(4, cores), cores // max(1, int(permits))))
     return max(1, min(16, _env_int("MASKIT_NER_THREADS", default)))
 
 
@@ -1110,9 +1160,11 @@ def _intra_threads():
 _NER_CONCURRENCY = max(1, _env_int(
     "MASKIT_NER_CONCURRENCY", max(1, min(4, (effective_cpu_count() + 3) // 4))))
 # 瞬时并发闸与每秒预算解耦（2026-12-31 CPU 尖峰治理）：
-# 预算额度（_NER_CONCURRENCY × 线程数 × 750）保持不变（16 核仍 12000 CPU-ms/s，绝不因压峰值
-# 而砍长上下文/严格模式通过率）；但 _SEM 实际发放的在途许可默认最多 2 路，使同时在跑的
-# ONNX 线程从 4×4=16 降到 2×4=8，多请求并发时的 CPU 瞬时尖峰减半，洪峰由令牌桶平滑限流。
+# 预算额度（_NER_CONCURRENCY × 线程数 × 750）随线程数同步伸缩（16 核：4×6×750 = 18000
+# CPU-ms/s），绝不因压峰值而砍长上下文/严格模式通过率；但 _SEM 实际发放的在途许可默认最多
+# 2 路，使同时在跑的 ONNX 线程是 2×6=12（16 核上留 4 核给脱敏池/OCR/面板），多请求并发时
+# 的 CPU 瞬时尖峰减半，洪峰由令牌桶平滑限流。预算/实际在跑线程的比值恒为 1.5（4/2×0.75），
+# 抬线程数不会改变限流口径，只是让同样的额度对应更快的墙钟。
 # 显式设置 MASKIT_NER_CONCURRENCY 或 MASKIT_NER_SLOTS 时以用户指定为准。
 _SEM_PERMITS = max(1, min(_NER_CONCURRENCY, _env_int(
     "MASKIT_NER_SLOTS",
@@ -1260,6 +1312,206 @@ def _empty_metrics():
             "sem_wait_ms": 0.0, "global_throttled": 0, "sem_timeout": 0,
             "calls": 0, "windows": 0, "cache_hit": 0, "cache_miss": 0,
             "batch_fallback": 0}
+
+
+# ── 后台补全：被预算截断的叶子在空闲时补算（2027-01-01）────────────────────
+# 现象（本机事件库 4000 条 MASK 实测）：`ner_windows` ≥50 的请求占 11%，其中
+# 41%~98% 的叶子被 `budget_exhausted` / `deadline` 截断；而**残缺结果不进缓存**
+# （审计 M6），于是下一轮客户端重发整段历史时，同一批叶子又从零开始吃预算 ——
+# 「对话越多越慢、越用越漏」的自我维持机制。前台预算不能抬（单条请求至多 10s，
+# 否则撞客户端解包超时），所以把它挪到**空闲时间**：截断时把文本排进有界队列，
+# 后台只在「没有前台请求在跑、令牌桶余额过半、并发槽位空闲」时用**同一条推理路径**
+# （`_extract_uncached`）补算并写 L1 缓存。下一轮到达时直接命中，预算自然够往后推。
+#
+# 低配机隔离（用户要求 2027-01-01）：**只有第二路并发许可时才开**（`_SEM_PERMITS>=2`）。
+# 1~4 核机器上后台一旦占住唯一槽位，前台就要等 2s 后按 `sem_timeout` 降级 ——
+# 后台补全反而制造漏码，所以那里恒关。`MASKIT_NER_BACKFILL=0/1` 可强制关闭/开启。
+_BACKFILL_MODE = (os.environ.get("MASKIT_NER_BACKFILL") or "auto").strip().lower()
+_BACKFILL_ITEM_BUDGET_S = 8.0
+_BACKFILL_MIN_BUCKET = 0.5          # 桶里至少剩一半额度才动手（另一半留给前台突发）
+_BACKFILL_MAX_ITEMS = max(8, _env_int("MASKIT_NER_BACKFILL_ITEMS", 128))
+_BACKFILL_MAX_CHARS = max(200_000, _env_int(
+    "MASKIT_NER_BACKFILL_CHARS",
+    1_000_000 if (_CACHE_CAPS or {}).get("low_memory") else 4_000_000))
+_BACKFILL_MIN_CHARS = 8             # 更短的叶子调度成本抵不上收益
+_BACKFILL_LOCK = threading.Lock()
+_BACKFILL_COND = threading.Condition(_BACKFILL_LOCK)
+_BACKFILL_Q = deque()               # [(缓存键, 文本)]；键只在本进程内用于去重
+_BACKFILL_SEEN = set()
+_BACKFILL_CHARS = 0
+_BACKFILL_STATS = {"queued": 0, "done": 0, "filled": 0, "dropped": 0,
+                   "deduped": 0, "preempted": 0, "throttled": 0}
+_BACKFILL_STARTED = [False]
+# 前台一开工就置位，后台在**下一个窗口边界**收手。只对后台线程生效（thread-local 判据），
+# 前台自己的 deadline 语义不变（见 `_stopped`）。
+_BG_PREEMPT = threading.Event()
+
+
+def _backfill_allowed():
+    """后台补全是否可用（低配机恒关，理由见本节头注释）。"""
+    if _BACKFILL_MODE in ("0", "off", "false", "no", "disable", "disabled"):
+        return False
+    if _BACKFILL_MODE in ("1", "on", "true", "yes", "enable", "enabled"):
+        return True
+    return _SEM_PERMITS >= 2
+
+
+def _backfill_bump(key):
+    with _BACKFILL_LOCK:
+        _BACKFILL_STATS[key] = _BACKFILL_STATS.get(key, 0) + 1
+
+
+def _backfill_stats():
+    """后台补全快照（`status()` 可见：它不是降级，但必须能观测）。"""
+    with _BACKFILL_LOCK:
+        out = dict(_BACKFILL_STATS)
+        out.update({"enabled": bool(_backfill_allowed()),
+                    "queued_now": len(_BACKFILL_Q),
+                    "queued_chars": int(_BACKFILL_CHARS),
+                    "max_items": int(_BACKFILL_MAX_ITEMS),
+                    "max_chars": int(_BACKFILL_MAX_CHARS)})
+        return out
+
+
+def _enqueue_backfill(text, fp=None):
+    """把一段「没跑完语义识别」的文本排进后台补全队列（幂等、有界、不抛异常）。
+
+    队列满时**丢新的**而不是挤掉旧的：老的那批正是每轮都被截断、每轮都排在最前面的
+    历史叶子，丢了它们等于原地踏步。老的那批一算完，下一轮就能往后推一格。
+    """
+    global _BACKFILL_CHARS
+    try:
+        if not text or getattr(_local, "is_bg", False):
+            return False
+        if len(text) < _BACKFILL_MIN_CHARS or not _backfill_allowed():
+            return False
+        key = fp or _cache_fingerprint(text)
+        with _BACKFILL_COND:
+            if key in _BACKFILL_SEEN:
+                _BACKFILL_STATS["deduped"] += 1
+                return False
+            if (len(_BACKFILL_Q) >= _BACKFILL_MAX_ITEMS
+                    or _BACKFILL_CHARS + len(text) > _BACKFILL_MAX_CHARS):
+                _BACKFILL_STATS["dropped"] += 1
+                return False
+            _BACKFILL_Q.append((key, text))
+            _BACKFILL_SEEN.add(key)
+            _BACKFILL_CHARS += len(text)
+            _BACKFILL_STATS["queued"] += 1
+            _BACKFILL_COND.notify()
+    except Exception:
+        return False
+    _ensure_backfill_worker()
+    return True
+
+
+def _run_backfill_item(text, fp):
+    """后台线程里跑一次完整补算（与前台同一条路径，只是 `is_bg` + 自己的预算）。
+
+    不写请求级降级账：`_note_skip` 对 `is_bg` 线程只计数到后台统计，不进
+    `_SKIP_STATS`（否则后台的预算不足会把设置页的「降级原因」泼脏，用户会以为
+    前台漏码变多了）。
+    """
+    with _borrow_ner_model():
+        prev = getattr(_local, "is_bg", False)
+        _local.is_bg = True
+        try:
+            begin_budget(_BACKFILL_ITEM_BUDGET_S,
+                         deadline=time.monotonic() + _BACKFILL_ITEM_BUDGET_S)
+            try:
+                _extract_uncached(text, _ACTIVE_BACKEND, fp)
+            finally:
+                end_budget()
+        finally:
+            _local.is_bg = prev
+
+
+def _backfill_drain_once(timeout=1.0):
+    """尝试处理一条队列项，返回状态字符串（worker 与单测共用这一个入口）。
+
+    只要前台可能在用 CPU（`_BG_PREEMPT` 置位 / 有在途推理 / 桶余额不足一半），
+    就**不 pop**，留给下一个周期 —— 不抢、不排队、不产生前台可见的延迟。
+    """
+    global _BACKFILL_CHARS
+    with _BACKFILL_COND:
+        if not _BACKFILL_Q and timeout > 0:
+            _BACKFILL_COND.wait(timeout=timeout)
+        if not _BACKFILL_Q:
+            return "idle"
+        if not _backfill_allowed():
+            key, text = _BACKFILL_Q.popleft()
+            _BACKFILL_SEEN.discard(key)
+            _BACKFILL_CHARS -= len(text)
+            return "disabled"
+        fp, text = _BACKFILL_Q[0]
+    if _BG_PREEMPT.is_set():
+        _backfill_bump("preempted")
+        return "preempted"
+    with _SEM_STATS_LOCK:
+        inflight = int(_SEM_STATS["inflight"])
+    if inflight > 0:
+        _backfill_bump("preempted")
+        return "busy"
+    with _BUCKET_LOCK:
+        tokens = float(_BUCKET["tokens"])
+    if tokens < float(_NER_BUCKET_CAP_MS) * _BACKFILL_MIN_BUCKET:
+        _backfill_bump("throttled")
+        return "throttled"
+    with _BACKFILL_COND:
+        if not _BACKFILL_Q:
+            return "idle"
+        fp, text = _BACKFILL_Q.popleft()
+    filled = False
+    try:
+        _run_backfill_item(text, fp)
+        with _CACHE_LOCK:
+            filled = fp in _CACHE
+    except Exception:
+        pass
+    finally:
+        with _BACKFILL_COND:
+            _BACKFILL_SEEN.discard(fp)
+            _BACKFILL_CHARS -= len(text)
+            _BACKFILL_STATS["done"] += 1
+            if filled:
+                _BACKFILL_STATS["filled"] += 1
+    return "done"
+
+
+def _backfill_worker_loop():
+    while True:
+        try:
+            status = _backfill_drain_once(timeout=2.0)
+        except Exception:
+            status = "idle"
+        if status in ("preempted", "busy", "throttled"):
+            time.sleep(0.5)
+
+
+def _ensure_backfill_worker():
+    """惰性启动后台线程（只在真的要补时才建；不预创建空转线程）。"""
+    if _BACKFILL_STARTED[0]:
+        return
+    with _BACKFILL_LOCK:
+        if _BACKFILL_STARTED[0]:
+            return
+        _BACKFILL_STARTED[0] = True
+    try:
+        threading.Thread(target=_backfill_worker_loop,
+                         name="maskit-ner-backfill", daemon=True).start()
+    except Exception:
+        _BACKFILL_STARTED[0] = False
+
+
+def _backfill_reset():
+    """清空队列与统计（单测用；线上只会随进程启动处于空态）。"""
+    global _BACKFILL_CHARS
+    with _BACKFILL_LOCK:
+        _BACKFILL_Q.clear()
+        _BACKFILL_SEEN.clear()
+        _BACKFILL_CHARS = 0
+        for _k in _BACKFILL_STATS:
+            _BACKFILL_STATS[_k] = 0
 
 
 def request_metrics(reset=False):
@@ -1462,6 +1714,10 @@ def _note_skip(key: str, msg: str = "") -> None:
     其实没脱」。进程级那份供设置页展示。
     """
     global _SKIP_EPOCH
+    if getattr(_local, "is_bg", False):
+        # 后台补全自身的降级不进前台口径（见 `_run_backfill_item`）：它的跳过是
+        # 「闲着才算」的应有结果，计进 `_SKIP_STATS` 会让设置页看起来像漏码变多。
+        return
     if key in _CACHE_POISON_SKIPS:
         _SKIP_EPOCH += 1
     try:
@@ -1561,6 +1817,10 @@ def _current_deadline():
 
 
 def _stopped(deadline, reason="deadline"):
+    if getattr(_local, "is_bg", False) and _BG_PREEMPT.is_set():
+        # 前台一开工，后台补全在**下一个窗口边界**收手（不计降级：它本来就不是
+        # 本次请求的一部分）。只对后台线程生效，前台 deadline 语义不变。
+        return True
     if _cancelled():
         _note_skip("cancelled")
         return True
@@ -1887,6 +2147,8 @@ def status() -> Dict:
         "skips": skips,
         # B-2/A-4：并发与限流可见性（面板与自检都读这里）
         "governor": governor_status(),
+        # 后台补全（空闲补算被预算截断的叶子）：不可见就无法判断「为何慢 / 为何漏」
+        "backfill": _backfill_stats(),
         "idle_release": ner_idle_release_status(),
         "shared_rpc": bool(_rpc_config()[0]),
     }
@@ -2906,8 +3168,27 @@ def _extract_via_rpc(text: str, backend: str, _fp: str, rpc_url: str, rpc_token:
 
 
 def _extract_uncached(text: str, backend: str, _fp: str) -> List[Dict]:
+    """前台推理入口：包一层「前台在跑」标记，让后台补全在窗口边界让路。
+
+    `_BG_PREEMPT` 必须覆盖**整次**前台调用（含桶等待与槽位等待）：后台只看这一个
+    信号就知道现在轮到谁。后台线程自己走 `_extract_uncached_inner`（见
+    `_run_backfill_item`），不会给自己置位。
+    """
+    if getattr(_local, "is_bg", False):
+        return _extract_uncached_inner(text, backend, _fp)
+    _BG_PREEMPT.set()
+    try:
+        return _extract_uncached_inner(text, backend, _fp)
+    finally:
+        _BG_PREEMPT.clear()
+
+
+def _extract_uncached_inner(text: str, backend: str, _fp: str) -> List[Dict]:
     deadline = _current_deadline()
     if _stopped(deadline, "budget_exhausted"):
+        # 请求级预算已经用完（长会话的常态）：这段文本本轮一定不会被识别，
+        # 而下一轮还会原样重发 —— 交给后台在空闲时补算并写缓存。
+        _enqueue_backfill(text, _fp)
         return []
 
     t_init = time.monotonic()
@@ -2965,6 +3246,7 @@ def _extract_uncached(text: str, backend: str, _fp: str) -> List[Dict]:
             _note_skip("global_throttled",
                        f"语义识别的全局 CPU 预算已用尽（{_NER_BUDGET_MS_PER_S} CPU 毫秒/秒，"
                        f"已等 {budget_wait_ms / 1000:.1f}s），本条未做实体识别")
+            _enqueue_backfill(text, _fp)
             return []
     if _stopped(deadline):
         _bucket_refund(est_ms)
@@ -2987,6 +3269,7 @@ def _extract_uncached(text: str, backend: str, _fp: str) -> List[Dict]:
         _metric_add("sem_timeout", 1)
         _note_skip("sem_timeout",
                    f"语义识别并发槽位等待超过 {remaining:.1f}s，本条未做实体识别")
+        _enqueue_backfill(text, _fp)
         return []
     with _SEM_STATS_LOCK:
         _SEM_STATS["waits"] += 1
@@ -3014,6 +3297,11 @@ def _extract_uncached(text: str, backend: str, _fp: str) -> List[Dict]:
     # that attempt as a complete cache entry; running calls release their own slot.
     if complete and _stopped(deadline):
         complete = False
+    if not complete:
+        # 残缺结果**不入缓存**（审计 M6），但这不代表这段文本从此消失：客户端每轮
+        # 都会把整段历史逐字节重发，同一个叶子会被反复截断。交给后台空闲补算，
+        # 下一轮到达时缓存里已有完整结果，预算就能继续往后推。
+        _enqueue_backfill(text, _fp)
     if not raw_entities:
         # 负缓存（审计 M6 同源问题）：无实体的长文本此前**每次请求都重跑推理**
         # （≤2000 字约 500ms/次，实测成本模型 0.25ms/字）。
