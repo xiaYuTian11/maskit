@@ -200,5 +200,19 @@ class NsisHookTests(unittest.TestCase):
         self.assertIn("^(Maskit|MaskitEngine)", macro)
 
 
+class ReleaseChecksumFormatTests(unittest.TestCase):
+    """校验和文件必须用真实换行分隔（Windows 分支曾写成字面反斜杠加 n）。"""
+
+    def test_checksum_steps_write_real_newlines(self):
+        # 0.25.0-beta.3 实测：Windows 版的校验和整份 0 个真实换行，sha256sum -c 无法解析；
+        # 根因是 pwsh 里的 python -c 把换行转义写成了字面反斜杠加 n（Unix 分支写对了）。
+        yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        steps = [ln for ln in yml.splitlines() if "write_text" in ln and "SHA256SUMS-" in ln]
+        self.assertEqual(len(steps), 2, "应同时保留 Windows 与 Unix 两条校验和生成步骤")
+        for ln in steps:
+            self.assertNotIn(r"'\\n'", ln, "字面反斜杠加 n 会把所有行挤成一行，校验工具无法解析")
+            self.assertIn(r"'\n'", ln)
+
+
 if __name__ == "__main__":
     unittest.main()

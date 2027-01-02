@@ -4,19 +4,37 @@
 
 每个版本章节的**开头**必须有 `### 更新摘要 / Summary`（中英各一至三条）—— 它会被原样用作用户能看到的「版本介绍」（GitHub Release 首屏与更新弹窗），所以只写用户能感知到的变化，不写实现细节。技术条目写在摘要下面的分节里。
 
-## [Unreleased]
+## [0.25.0] - 2027-01-02
 
 ### 更新摘要 / Summary
 
-- 界面焕新为液态玻璃 2.0 质感，精简顶栏与控制台布局，新增 3 套浅色专属预设并自动随明暗主题配对，设置页改为左侧分类导航。
-- Refreshed the UI with Liquid Glass 2.0, a cleaner top bar and dashboard, 3 light presets, and a left-rail Settings layout.
-- 主代理与订阅通道改为共享同一份语义识别服务，平时零模型常驻、多路对话也只占一份内存；大幅削减空闲时的后台耗电与磁盘写入。
-- Shared semantic recognition now keeps just one model in memory and cuts idle CPU and disk usage.
-- 修复多处凭据预检、扩展会话校验与命令行包装脚本问题，精简包体并加快本地脱敏扫描与长对话复核，进一步降低内存占用。
-- Fixed credential precheck, extension session and CLI wrapper issues, and made local masking and long-conversation checks faster and lighter on memory.
+- 界面焕新为液态玻璃 2.0 质感（3 套浅色预设、左侧分类设置页）；桌面安装包体积减少一半到三分之二，本地语义模型改为首次使用时按需下载。
+- Liquid Glass 2.0 UI with 3 light presets and a left-rail Settings page; installers shrink by half to two-thirds as the local model moves to first-use download.
+- 内存占用大幅下降：两路代理共用一份语义识别服务、闲置自动释放模型与界面内存；内置加速内核让长对话与带图请求更快。
+- Memory drops sharply with one shared engine, idle release, and a bundled native core that speeds up long chats and images.
+- 代理接入新增 Claude Code 与 Codex 一键脱敏，启用前必须确认账号风险；还原、凭据预检与打包启动的多处硬伤一并修复。
+- Proxy Access adds Claude Code and Codex behind a mandatory risk check, plus restoration and packaging fixes.
 
 ### 新增 / Added
 
+- 原「官方订阅」页升级为「代理接入」：新增 Claude Code 与 Codex 配置档及一键封装，原 agy 保留；三者默认全部关闭，启用其中一个不会顺带激活其它客户端白名单。
+- The former Subscriptions page is now Proxy Access, adding Claude Code and Codex profiles with one-click wrappers while keeping agy; all stay off by default and enabling one never activates another client's allowlist.
+- 启用任何客户端前必须勾选封号风险确认（不提供「不再提示」），后端五个写入口统一校验风险版本；恢复旧配置只剥离启用态并保留其余字段。
+- Every enable requires an account-risk confirmation with no "don't ask again" option, with risk-version checks on five backend write paths; restoring an old config strips only the enabled state.
+- Windows 托管封装同时生成 `.ps1`，PowerShell 调用时保留带双引号与多行的提示词，旧 `.cmd` 封装继续兼容。
+- Managed Windows wrappers now also generate a `.ps1` script so quoted and multi-line prompts survive PowerShell invocation, while legacy `.cmd` wrappers keep working.
+- 封装新增 NO_PROXY 保留追加、Codex CODEX_CA_CERTIFICATE 支持与封装漂移检测，非 Windows 默认写入用户目录下的独立 bin，并提供 PowerShell 函数片段。
+- Added append-preserving NO_PROXY, Codex CODEX_CA_CERTIFICATE support, wrapper drift detection, an isolated bin directory off Windows, and a PowerShell function snippet.
+- 容器/远程部署新增默认关闭的本机命令行代理开关（只监听 5803 端口、不写宿主机封装），并提供合并证书下载入口。
+- Added an opt-in local command-line proxy switch for container or remote deployments (off by default, binds only port 5803, never writes host wrappers) plus a combined certificate download.
+- README 默认改为英文并支持一键切换中文；首次启动引导新增「选择界面语言」步骤，其余步骤与界面实时跟随语言变化。
+- README now defaults to English with a one-click Chinese switch, and the first-run guide adds an interface-language step that updates the rest of the wizard live.
+- 语义识别模型改为首次使用时下载（约 77 MB），界面显示进度、失败可重试，并支持镜像与自定义地址；未装模型时开启开关会先引导下载，完成后自动开启。
+- Semantic models now download on first use (about 77 MB) with progress, retry, mirror and custom-address support; enabling the switch without a model guides the download first and turns on when done.
+- 升级安装时自动把旧版内置模型迁移到用户数据目录，无需重新下载；下载会校验体积与哈希，坏包不会覆盖已有模型。
+- Upgrades migrate the previously bundled model into the user data directory instead of re-downloading; downloads verify size and hash, and a bad package never overwrites an existing model.
+- 新增本机一键自动升级脚本：全量构建后整目录备份切换，升级后核对文件哈希、进程、健康接口与版本，任一步失败自动回滚旧版本。
+- Added a one-click local upgrade script that builds, switches the install directory with a backup, then verifies hashes, process health and version, rolling back on any failure.
 - 跨进程共享语义识别服务：由面板进程按需托管唯一的回环共享推理端点，主代理与订阅通道共用同一份模型会话、全局并发治理与二级缓存，代理子进程不再加载重型推理库。
 - Added a loopback-only shared semantic recognition service hosted lazily by the panel process so main and subscription proxies share one model session, global concurrency governor and L2 cache without loading ML libraries in proxy children.
 - 桌面端与 OCR 闲置内存自动释放：界面隐藏到托盘超时后自动释放界面内存，再次打开自动恢复上次页面与未提交输入，OCR 模型空闲超时自动卸载且下次识别自动加载（均可在高级设置关闭或调整）。
@@ -34,6 +52,16 @@
 
 ### 修复 / Fixed
 
+- 图片脱敏在个别文本块无法定位时会把整张截图涂成纯灰，模型只看到白板；现在只遮盖失败的那一块并容忍边缘残字，文件工作台复用同一兜底。
+- Fixed image masking turning a whole screenshot solid grey when one block could not be located; only that block is covered, edge-clipped text is tolerated, and the file workbench reuses the same fallback.
+- 修复 PowerShell 封装把代理与证书变量留到调用终端、导致后续命令全部走本地通道的问题：退出后自动恢复原值并清理重复的 NO_PROXY 项。
+- Fixed PowerShell wrappers leaking proxy and CA variables into the calling terminal; values restore on exit and duplicate NO_PROXY entries are cleaned up.
+- 修复命令行通道在控制面或只读路径收到 WebSocket 握手时被提前放行的问题，未声明协议一律阻断，并按客户端配置档隔离路径。
+- Fixed WebSocket handshakes on control or read-only paths being passed through on the command-line channel; undeclared protocols are blocked and paths are scoped per client profile.
+- 修复含 WebSocket 推理的客户端在开启 HTTP/2 时可能握手失败，以及中文 Windows 上执行策略探测的编码报错；macOS/Linux 图形启动补上 Node.js 探测路径。
+- Fixed handshake failures for WebSocket clients with HTTP/2 enabled, made the execution-policy probe encoding-safe on Chinese Windows, and added Node.js lookup fallbacks for GUI launches.
+- 修复 Windows 版发布的校验和文件把所有行挤在同一行、常见校验工具无法解析的问题。
+- Fixed Windows checksum files collapsing every line into one, which left common checksum tools unable to parse them.
 - 修复 Windows 关机时客户端弹出 taskkill.exe 应用程序错误（0xc0000142）的问题，退出清理不再调用外部命令。
 - Fixed the taskkill.exe application error (0xc0000142) shown when Windows shuts down with the app running; exit cleanup no longer spawns external commands.
 - 语义模型下载失败时现在会说明具体原因并提供手动安装步骤；下载超时与重试更快更稳，中断残留的半成品目录会在下次安装时自动清理。
@@ -70,6 +98,8 @@
 
 ### 优化 / Improved
 
+- 桌面安装包不再携带本地语义模型与图片文字识别的本地依赖，安装与更新体积显著变小；容器镜像仍保持全量内置。
+- Desktop installers no longer bundle the semantic model or the image-text recognition dependencies, making downloads and updates far smaller; container images stay all-in-one.
 - 语义识别在高核机器上按核数适当增加推理线程（同一段长文本实测快 15%~25%），并在空闲时补算被预算截断的历史片段，长对话越用越快、越少漏码；1~4 核机器保持原有表现。
 - Semantic recognition now scales inference threads on high-core machines (15-25% faster on long text) and backfills budget-truncated history while idle, so long chats get faster with fewer gaps; 1-4 core machines behave as before.
 - 图片打码的实体复核改为直传像素数组，省掉每处一次的图片编解码；低内存容器下语义识别缓存按内存档位封顶，减少长期占用。
