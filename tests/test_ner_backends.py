@@ -1,5 +1,7 @@
 """NER 后端注册与切换的最小门禁：不依赖模型文件/推理依赖。"""
+import errno
 import hashlib
+import io
 import os
 import shutil
 import sys
@@ -7,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -326,6 +329,188 @@ class NerInstallTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": "", "MASKIT_NER_GH_MIRROR": ""}):
             self.assertEqual(ner_engine._download_candidates(hf),
                              [hf, hf.replace("https://huggingface.co", "https://hf-mirror.com", 1)])
+
+    # ── 失败原因归类、重试策略、进度单调、临时目录清理、手动安装元数据 ──────────
+
+    class _FakeResponse:
+        """可编排的 urlopen 返回值：按 chunk 吐出数据，可在中途抛读取异常。"""
+
+        def __init__(self, chunks, total, fail_after=None, fail_exc=None):
+            self._chunks = list(chunks)
+            self._idx = 0
+            self._total = total
+            self._fail_after = fail_after
+            self._fail_exc = fail_exc
+            self.headers = {"Content-Length": str(total)} if total else {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, _n=-1):
+            if self._fail_after is not None and self._idx >= self._fail_after:
+                raise self._fail_exc
+            if self._idx >= len(self._chunks):
+                return b""
+            chunk = self._chunks[self._idx]
+            self._idx += 1
+            return chunk
+
+    def _download_with_mock(self, side_effect):
+        """在清空调候选环境变量的前提下，用 mock 替换 urlopen 调 `_download_file`。"""
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.bin"
+            with _mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": "",
+                                               "MASKIT_NER_GH_MIRROR": "",
+                                               "MASKIT_NER_DISABLE_MIRROR": "1"}), \
+                 _mock.patch.object(ner_engine.urllib.request, "urlopen", side_effect=side_effect) as m:
+                url = ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN]["source"]["url"]
+                try:
+                    ner_engine._download_file(url, dest)
+                except Exception as exc:  # noqa: BLE001 —— 由调用方断言类型与文案
+                    return exc, m.call_count, dest
+                return None, m.call_count, dest
+
+    @staticmethod
+    def _http_error(code):
+        return urllib.error.HTTPError("https://example.invalid/x.zip", code, "err",
+                                      hdrs={}, fp=io.BytesIO(b""))
+
+    def test_404_is_classified_and_not_retried(self):
+        exc, calls, _ = self._download_with_mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(self._http_error(404)))
+        self.assertIsInstance(exc, ner_engine.ModelInstallError)
+        self.assertIsInstance(exc, ValueError)  # 兼容既有按 ValueError 捕获的调用方
+        self.assertEqual(calls, 1, "4xx 不应重试同一地址")
+        self.assertIn("HTTP 404", str(exc))
+        self.assertIn("手动安装", str(exc))
+
+    def test_5xx_is_retried_then_classified(self):
+        exc, calls, _ = self._download_with_mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(self._http_error(503)))
+        self.assertIsInstance(exc, ner_engine.ModelInstallError)
+        self.assertEqual(calls, 2, "5xx 应按每地址 2 次重试")
+        self.assertIn("HTTP 503", str(exc))
+        self.assertIn("暂时不可用", str(exc))
+
+    def test_timeout_and_ssl_errors_are_classified(self):
+        import ssl
+
+        exc, calls, _ = self._download_with_mock(
+            side_effect=lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError(TimeoutError("timed out"))))
+        self.assertIn("超时", str(exc))
+        self.assertEqual(calls, 2)
+
+        cert_err = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        exc_ssl, _, _ = self._download_with_mock(
+            side_effect=lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError(cert_err)))
+        self.assertIn("证书校验失败", str(exc_ssl))
+
+    def test_connection_reset_mid_download_is_classified(self):
+        def fake_urlopen(*_a, **_k):
+            raise ConnectionResetError("connection reset by peer")
+
+        exc, calls, _ = self._download_with_mock(side_effect=fake_urlopen)
+        self.assertIsInstance(exc, ner_engine.ModelInstallError)
+        self.assertEqual(calls, 2, "连接中断属于可重试的网络错误")
+        self.assertIn("连接中断", str(exc))
+
+    def test_disk_full_aborts_without_retry(self):
+        exc, calls, _ = self._download_with_mock(
+            side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+        self.assertIsInstance(exc, ner_engine.ModelInstallError)
+        self.assertEqual(calls, 1, "本地写盘失败换镜像重试无意义")
+        self.assertIn("磁盘空间不足", str(exc))
+
+    def test_partial_progress_is_monotonic_across_retry(self):
+        chunk = b"x" * 1024 * 1024
+        first = self._FakeResponse([chunk, chunk], 5 * 1024 * 1024,
+                                   fail_after=2, fail_exc=ConnectionResetError("reset"))
+        second = self._FakeResponse([chunk] * 5, 5 * 1024 * 1024)
+        responses = [first, second]
+
+        def fake_urlopen(*_a, **_k):
+            return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "model.bin"
+            seen = []
+            with mock.patch.dict(os.environ, {"MASKIT_NER_MODEL_URL": "",
+                                              "MASKIT_NER_GH_MIRROR": "",
+                                              "MASKIT_NER_DISABLE_MIRROR": "1"}), \
+                 mock.patch.object(ner_engine.urllib.request, "urlopen", side_effect=fake_urlopen):
+                url = ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN]["source"]["url"]
+                ner_engine._download_file(url, dest, progress=lambda read, total: seen.append(read))
+            self.assertEqual(dest.stat().st_size, 5 * 1024 * 1024)
+        self.assertTrue(seen)
+        self.assertEqual(seen, sorted(seen), "重试后进度条不得回跳")
+        self.assertEqual(seen[-1], 5 * 1024 * 1024)
+
+    def test_stale_temp_dirs_cleaned_on_install_begin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install_root = Path(tmp) / "ner-models"
+            old_dir = install_root / ".download-builtin-old"
+            fresh_dir = install_root / ".download-builtin-fresh"
+            migrate_old = install_root / ".migrate-ner_mini_zh-old"
+            keep = install_root / "ner_mini_zh"
+            for p in (old_dir, fresh_dir, migrate_old, keep):
+                p.mkdir(parents=True)
+            (old_dir / "half.zip").write_bytes(b"partial")
+            old_ts = time.time() - 7200
+            os.utime(old_dir, (old_ts, old_ts))
+            os.utime(migrate_old, (old_ts, old_ts))
+
+            with mock.patch.object(ner_engine, "_INSTALL_ROOT", install_root):
+                ner_engine._install_begin("builtin", ner_engine.NER_BACKENDS[ner_engine.BACKEND_BUILTIN])
+                try:
+                    self.assertFalse(old_dir.exists(), "过期下载临时目录应被清理")
+                    self.assertFalse(migrate_old.exists(), "过期迁移临时目录应被清理")
+                    self.assertTrue(fresh_dir.exists(), "新近的临时目录不得误删")
+                    self.assertTrue(keep.exists(), "正式模型目录不得误删")
+                finally:
+                    ner_engine._install_finish(True)
+
+    def test_list_backends_exposes_manual_install_metadata(self):
+        by_id = {b["id"]: b for b in ner_engine.list_backends()}
+        builtin = by_id["builtin"]
+        self.assertEqual(builtin["download_kind"], "zip")
+        self.assertEqual(len(builtin["download_files"]), 1)
+        bf = builtin["download_files"][0]
+        self.assertEqual(bf["name"], "ner_mini_zh.zip")
+        self.assertTrue(bf["url"].endswith("/ner_mini_zh.zip"))
+        self.assertEqual(bf["size"], 77076064)
+        self.assertEqual(bf["sha256"], ner_engine.NER_BACKENDS["builtin"]["source"]["sha256"])
+
+        astr = by_id["astrlink"]
+        self.assertEqual(astr["download_kind"], "files")
+        self.assertEqual([f["name"] for f in astr["download_files"]], list(astr["files"]))
+        base = ner_engine.NER_BACKENDS["astrlink"]["source"]["base"]
+        for f in astr["download_files"]:
+            self.assertTrue(f["url"].startswith(base))
+            self.assertEqual(len(f["sha256"]), 64)
+            self.assertGreater(f["size"], 0)
+
+    def test_install_failure_state_carries_readable_reason(self):
+        err = ner_engine.ModelInstallError("连接下载服务器超时，请检查网络或代理设置后重试",
+                                           "TimeoutError: timed out")
+
+        def fake_download(url, dest, timeout=30, progress=None):
+            raise err
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install_root = Path(tmp) / "ner-models"
+            with mock.patch.object(ner_engine, "_INSTALL_ROOT", install_root), \
+                 mock.patch.object(ner_engine, "_REQUESTED_BACKEND", "astrlink"), \
+                 mock.patch.object(ner_engine, "_download_file", side_effect=fake_download):
+                with self.assertRaises(ner_engine.ModelInstallError):
+                    ner_engine.install_backend(ner_engine.BACKEND_BUILTIN)
+                st = ner_engine.install_status()
+                self.assertFalse(st["active"])
+                self.assertFalse(st["ok"])
+                self.assertIn("连接下载服务器超时", st["error"])
+                self.assertIn("TimeoutError", st["error"], "技术细节应保留在括号里可追查")
 
 
 if __name__ == "__main__":

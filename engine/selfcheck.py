@@ -399,14 +399,15 @@ def _s21(ctx):
                    "available=%s initialized=%s failed=%s last_error=%s"
                    % (available, initialized, failed,
                       _en_detail(str(_dig(ctx, "ner.last_error", "") or "")[:160])),
-                   "Verify models/ner_mini_zh has all three files and onnxruntime/tokenizers are installed; "
-                   "container images must be built with the model (local builds ship no model)")
+                   "Verify the model directory (e.g. ner-models/ner_mini_zh under the Maskit data directory, "
+                   "or the legacy engine models/ner_mini_zh) has all three files and onnxruntime/tokenizers "
+                   "are installed; on the Semantic NER page, download the model (about 77MB, on demand)")
     return _finding("S21", "high",
                     "语义识别「看起来开了、其实没做」：模型不可用",
                     "available=%s initialized=%s failed=%s last_error=%s"
                     % (available, initialized, failed, str(_dig(ctx, "ner.last_error", "") or "")[:160]),
-                    "确认引擎目录下 models/ner_mini_zh 三个文件齐全、onnxruntime/tokenizers 已安装；"
-                    "容器镜像需使用带模型的构建（本地构建默认不含模型）")
+                    "确认模型目录（数据目录下的 ner-models/ner_mini_zh，或旧版引擎目录 models/ner_mini_zh）三个文件齐全、"
+                    "onnxruntime/tokenizers 已安装；模型不再随包分发，可在「语义识别」页按需下载（约 77MB）")
 
 
 def _s22(ctx):

@@ -110,6 +110,17 @@ export default function NerPage() {
     if (!install.total || install.total <= 0) return null
     return Math.max(0, Math.min(100, Math.round((install.bytes / install.total) * 100)))
   })()
+  // 引擎保留最近一次安装结果（含失败原因）；刷新/重进页面后也要把原因显示出来，
+  // 不能只认「本页观察到 active→终态」的那一次跳变，否则失败原因会静默消失。
+  const lastInstallFailed = !!install && !install.active && install.ok === false
+  const lastFailedBackend = lastInstallFailed ? (install?.backend || '') : ''
+  const shownInstallError = startingInstall
+    ? ''
+    : (installError || (lastInstallFailed && (!downloadTarget || lastFailedBackend === downloadTarget)
+      ? (install?.error || '')
+      : ''))
+  // 手动安装指引用：优先当前弹窗目标，其次上次失败的/正在用的后端。
+  const manualBackend = backends.find((b) => b.id === (downloadTarget || lastFailedBackend || active))
 
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ['config'] })
@@ -543,10 +554,52 @@ export default function NerPage() {
               </div>
               <p className="text-2xs leading-snug text-muted-foreground">{t('ner.download.backgroundHint')}</p>
             </div>
-          ) : installError ? (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="break-all">{tf('ner.download.failed', { error: installError })}</span>
+          ) : shownInstallError ? (
+            <div className="space-y-2">
+              <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span className="break-all">{tf('ner.download.failed', { error: shownInstallError })}</span>
+              </div>
+              {manualBackend && (manualBackend.download_files?.length ?? 0) > 0 && (
+                <details className="rounded-md border border-border bg-muted/20 px-3 py-2 text-2xs text-muted-foreground">
+                  <summary className="cursor-pointer select-none text-xs font-medium text-foreground/80">
+                    {t('ner.download.manualTitle')}
+                  </summary>
+                  <div className="mt-2 space-y-2 leading-snug">
+                    <p>{t('ner.download.manualIntro')}</p>
+                    <div>
+                      <p className="text-foreground/80">{t('ner.download.manualFiles')}</p>
+                      <ul className="mt-1 space-y-1.5">
+                        {(manualBackend.download_files ?? []).map((f) => (
+                          <li key={f.name} className="break-all">
+                            <a className="text-primary underline underline-offset-2" href={f.url} target="_blank" rel="noreferrer">
+                              {f.name || f.url}
+                            </a>
+                            {f.size > 0 && (
+                              <span className="ml-1 text-muted-foreground">({(f.size / 1048576).toFixed(1)} MB)</span>
+                            )}
+                            {f.sha256 && (
+                              <span className="block font-mono text-2xs text-muted-foreground/90">
+                                {tf('ner.download.manualSha', { sha: f.sha256 })}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <p className="text-foreground/80">
+                        {manualBackend.download_kind === 'zip' ? t('ner.download.manualExtract') : t('ner.download.manualPlace')}
+                      </p>
+                      <p className="mt-1 break-all rounded bg-background/60 px-2 py-1 font-mono text-2xs text-foreground/90">
+                        {manualBackend.dir}
+                      </p>
+                    </div>
+                    <p>{tf('ner.download.manualFilesHint', { files: (manualBackend.files ?? []).join(', ') })}</p>
+                    <p>{t('ner.download.manualDone')}</p>
+                  </div>
+                </details>
+              )}
             </div>
           ) : anotherInstalling ? (
             <p className="text-xs text-warning-ink">{t('ner.download.anotherRunning')}</p>
@@ -570,7 +623,7 @@ export default function NerPage() {
                   onClick={() => void startInstall(downloadTarget, enableAfterInstall)}
                 >
                   {!startingInstall && <Download className="h-3.5 w-3.5" />}
-                  {installError ? t('ner.download.retry') : t('ner.download.confirm')}
+                  {shownInstallError ? t('ner.download.retry') : t('ner.download.confirm')}
                 </Button>
               </>
             )}

@@ -32,6 +32,14 @@ export function saveConfig(cfg: Partial<ShieldConfig>): Promise<SaveConfigRespon
   })
 }
 
+/** 手动安装指引中的单个下载文件（官方地址 + 大小 + SHA256 校验值）。 */
+export interface NerDownloadFile {
+  name: string
+  url: string
+  size: number
+  sha256: string
+}
+
 export interface NerBackendInfo {
   id: string
   name: string
@@ -39,6 +47,9 @@ export interface NerBackendInfo {
   dir?: string
   files?: string[]
   download?: string
+  /** zip：下载单个压缩包解压到 dir；files：逐文件下载放到 dir */
+  download_kind?: 'zip' | 'files' | string
+  download_files?: NerDownloadFile[]
   desc?: string
   desc_en?: string
   languages?: string

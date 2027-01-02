@@ -34,6 +34,10 @@
 
 ### 修复 / Fixed
 
+- 修复 Windows 关机时客户端弹出 taskkill.exe 应用程序错误（0xc0000142）的问题，退出清理不再调用外部命令。
+- Fixed the taskkill.exe application error (0xc0000142) shown when Windows shuts down with the app running; exit cleanup no longer spawns external commands.
+- 语义模型下载失败时现在会说明具体原因并提供手动安装步骤；下载超时与重试更快更稳，中断残留的半成品目录会在下次安装时自动清理。
+- Model download failures now explain the cause and offer manual installation steps; timeouts and retries are faster and steadier, and partial downloads left by interrupted installs are cleaned up on the next attempt.
 - 修复已确认已知词按前缀重叠时部分词条漏补遮的问题，并治理长对话冻结历史定向复核在高度重复文本下的卡顿。
 - Fixed missed known-word re-masking when learned terms overlap by prefix, and eliminated multi-second stalls when rechecking frozen history on repetitive text.
 

@@ -12,13 +12,17 @@ Data Maskit - 本地高精度 ONNX 实体识别（NER）引擎
 
 from __future__ import annotations
 import contextlib
+import errno
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 
 # OpenBLAS 默认按核数预分配线程内存池（实测 import numpy 后单进程 Private Bytes 增加约 480MB），
 # 本模块推理由 onnxruntime 自带 MLAS 完成、numpy 仅做数组容器，限制为 1 可大幅省内存且不慢。
@@ -33,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections import OrderedDict, deque
@@ -570,10 +575,48 @@ def _backend_installed(backend):
     return False
 
 
+def _download_file_entries(backend, info):
+    """手动安装指引用：列出该后端需要下载的文件（名称/官方地址/大小/SHA256）。
+
+    只做展示，不参与任何校验或下载决策；信任根仍是本地硬编码的 pin，
+    手工放置后的文件在重新校验/安装时同样按它核对。
+    """
+    src = info.get("source") or {}
+
+    def _int_or_zero(value):
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    if src.get("type") == "zip":
+        url = str(src.get("url") or "")
+        name = url.rstrip("/").rsplit("/", 1)[-1] or (str(info.get("dir") or backend) + ".zip")
+        return [{
+            "name": name,
+            "url": url,
+            "size": _int_or_zero(src.get("size")),
+            "sha256": str(src.get("sha256") or "").strip().lower(),
+        }]
+    base = str(src.get("base") or "")
+    pinned = info.get("pinned_files") or {}
+    out = []
+    for filename in info.get("files") or ():
+        meta = pinned.get(filename) or {}
+        out.append({
+            "name": filename,
+            "url": base + filename,
+            "size": _int_or_zero(meta.get("size")),
+            "sha256": str(meta.get("sha256") or "").strip().lower(),
+        })
+    return out
+
+
 def list_backends():
     """面板/API 用：列出后端、安装状态与来源，不加载模型。"""
     out = []
     for backend, info in NER_BACKENDS.items():
+        src = info.get("source") or {}
         out.append({
             "id": backend,
             "name": info["name"],
@@ -581,6 +624,9 @@ def list_backends():
             "dir": str(_backend_dir(backend)),
             "files": list(info["files"]),
             "download": "HF int8 ≈36 MiB" if backend == BACKEND_ASTR else "首次下载 ≈77 MiB",
+            # 手动安装指引（自动下载失败时的兜底）：kind=zip 解压到 dir；kind=files 逐文件放入 dir。
+            "download_kind": "zip" if src.get("type") == "zip" else "files",
+            "download_files": _download_file_entries(backend, info),
             # 展示元数据（语义识别页卡片）：未登记的后端回退为空串/False，前端有兜底。
             "desc": info.get("desc", ""),
             "desc_en": info.get("desc_en", ""),
@@ -667,12 +713,58 @@ def install_status():
     return st
 
 
+class ModelInstallError(ValueError):
+    """模型安装失败：message 面向用户（中文原因 + 可行动建议），detail 保留技术细节。
+
+    继承 ValueError 以兼容既有按 `ValueError` 捕获校验失败（SHA256/大小不符）的调用方与测试。
+    """
+
+    def __init__(self, message, detail=""):
+        self.message = str(message or "模型安装失败")
+        self.detail = str(detail or "").strip()[:180]
+        text = self.message if not self.detail else "%s（%s）" % (self.message, self.detail)
+        super().__init__(text[:400])
+
+
+# 上次中断/崩溃遗留的临时目录前缀（下载期 `.download-*`、迁移期 `.migrate-*`）。
+_TEMP_DIR_PREFIXES = (".download-", ".migrate-")
+
+
+def _cleanup_stale_temp_dirs(max_age_s=3600):
+    """清理超过 `max_age_s` 的下载/迁移临时目录。
+
+    进程被杀或断电时 `finally` 不会执行，`.download-*` 会留下整包大小的半成品
+    （最大约 77MB）且永不回收。只清陈旧的目录，避免误删另一进程正在用的临时区。
+    """
+    try:
+        entries = list(_INSTALL_ROOT.iterdir())
+    except OSError:
+        return 0
+    now = time.time()
+    removed = 0
+    for entry in entries:
+        if not entry.name.startswith(_TEMP_DIR_PREFIXES):
+            continue
+        try:
+            if now - entry.stat().st_mtime < max_age_s:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except Exception:  # noqa: BLE001 —— 清理失败不影响安装主流程
+            pass
+    return removed
+
+
 def _install_begin(name, info):
     with _INSTALL_STATE_LOCK:
         if _INSTALL_STATE["active"]:
             raise RuntimeError("已有 NER 模型下载任务在进行中")
         if _MIGRATING_LOCAL.get("active"):
             raise RuntimeError("正在迁移旧版内置模型，请稍后重试")
+        _cleanup_stale_temp_dirs()
         pinned = (info or {}).get("pinned_files") or {}
         total_size = 0
         if pinned:
@@ -696,7 +788,7 @@ def _install_finish(ok, error=""):
     with _INSTALL_STATE_LOCK:
         _INSTALL_STATE.update({
             "active": False, "ok": bool(ok),
-            "error": str(error or "")[:300],
+            "error": str(error or "")[:400],
             "phase": "done" if ok else "error",
             "finished_at": time.time(),
         })
@@ -726,9 +818,70 @@ def _download_candidates(url):
     return urls
 
 
-def _download_file(url, dest, timeout=180, progress=None):
-    """下载模型文件；失败按候选地址依次重试（每地址 2 次），并回报字节进度。"""
-    last = None
+# 下载连接与单次读取的空闲超时（秒）。旧值 180s × 每地址 2 次：连不上 GitHub 时要
+# 干等约 6 分钟才报错；socket 超时按单次阻塞计，慢速但持续有数据的下载不会因此中断。
+_DOWNLOAD_TIMEOUT_S = 30
+
+
+def _is_local_write_error(exc):
+    """本地写盘失败（磁盘满/只读/无权限）：换镜像重试也没用，应立即给出原因。"""
+    if isinstance(exc, urllib.error.URLError):
+        return False
+    return isinstance(exc, OSError) and getattr(exc, "errno", None) in (
+        errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS,
+    )
+
+
+def _should_retry_download(exc):
+    """4xx（除 408/429）重试同址无意义；其余网络错误/服务端 5xx 允许重试。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        return not (400 <= code < 500 and code not in (408, 429))
+    return True
+
+
+def _friendly_download_error(exc):
+    """把底层网络/IO 异常归类成（面向用户的原因与建议, 技术细节）。"""
+    detail = ("%s: %s" % (type(exc).__name__, exc)).strip()[:180]
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        if code in (401, 403):
+            return ("下载服务器拒绝访问（HTTP %d），可能触发限流或有地区/代理限制，请稍后重试或手动安装" % code, detail)
+        if code in (404, 410):
+            return ("下载地址无效（HTTP %d），模型文件可能已迁移，请更新客户端或手动安装" % code, detail)
+        if code == 429:
+            return ("下载请求过于频繁（HTTP 429），请稍后重试", detail)
+        if 500 <= code < 600:
+            return ("下载服务器暂时不可用（HTTP %d），请稍后重试" % code, detail)
+        return ("下载失败（HTTP %d），请稍后重试或手动安装" % code, detail)
+    inner = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(inner, (TimeoutError, socket.timeout)) or "timed out" in str(inner).lower():
+        return ("连接下载服务器超时，请检查网络或代理设置后重试", detail)
+    if isinstance(inner, ssl.SSLCertVerificationError):
+        return ("下载服务器证书校验失败，请检查系统时间或代理/证书设置后重试", detail)
+    if isinstance(inner, ssl.SSLError):
+        return ("与下载服务器建立安全连接失败，请检查网络或代理设置后重试", detail)
+    if isinstance(inner, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.HTTPException)):
+        return ("下载过程中连接中断，请检查网络后重试", detail)
+    if isinstance(inner, OSError) and getattr(inner, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+        return ("磁盘空间不足，无法保存模型文件，请清理磁盘后重试", detail)
+    if isinstance(inner, OSError) and getattr(inner, "errno", None) in (errno.EACCES, errno.EROFS):
+        return ("没有权限写入模型目录，请检查目录权限后重试", detail)
+    if isinstance(inner, OSError):
+        return ("无法连接下载服务器，请检查网络或代理设置后重试", detail)
+    return ("模型下载失败，请检查网络后重试", detail)
+
+
+def _download_file(url, dest, timeout=_DOWNLOAD_TIMEOUT_S, progress=None):
+    """下载模型文件并回报字节进度；失败按候选地址依次重试（每地址 2 次）。
+
+    - 进度只增不减：换地址重试从 0 开始时沿用已上报的峰值，界面进度条不回跳；
+    - 4xx（除 408/429）立即放弃当前地址；本地写盘错误立即终止重试；
+    - 最终失败统一抛 `ModelInstallError`（可读原因 + 技术细节），不再把裸异常
+      （`<urlopen error timed out>` 这类）直接展示给用户。
+    """
+    last_exc = None
+    best = 0
     for candidate in _download_candidates(url):
         for _attempt in range(2):
             try:
@@ -745,12 +898,20 @@ def _download_file(url, dest, timeout=180, progress=None):
                             break
                         f.write(chunk)
                         read += len(chunk)
+                        if read > best:
+                            best = read
                         if progress:
-                            progress(read, total)
+                            progress(best, total)
                 return
-            except Exception as e:
-                last = e
-    raise last
+            except Exception as e:  # noqa: BLE001 —— 分类后统一转成 ModelInstallError
+                last_exc = e
+                if _is_local_write_error(e):
+                    msg, detail = _friendly_download_error(e)
+                    raise ModelInstallError(msg, detail) from e
+                if not _should_retry_download(e):
+                    break
+    msg, detail = _friendly_download_error(last_exc)
+    raise ModelInstallError(msg, detail) from last_exc
 
 
 def _safe_extract_zip(zip_path, target):
@@ -813,11 +974,25 @@ def _install_backend_inner(name, info):
             _download_file(src["url"], archive, progress=_on_bytes)
             _install_update(phase="verify")
             if expected_size and archive.stat().st_size != expected_size:
-                raise ValueError("模型包校验失败：大小不符")
-            if expected_sha and _file_sha256(archive).lower() != expected_sha:
-                raise ValueError("模型包校验失败：SHA256 不符")
+                raise ModelInstallError(
+                    "模型包校验失败：大小不符（下载内容可能被代理或网络拦截），请重试或手动安装",
+                    "期望 %d 字节，实际 %d 字节" % (expected_size, archive.stat().st_size),
+                )
+            if expected_sha:
+                digest = _file_sha256(archive).lower()
+                if digest != expected_sha:
+                    raise ModelInstallError(
+                        "模型包校验失败：SHA256 不符（下载内容可能被代理或网络拦截），请重试或手动安装",
+                        "期望 %s…，实际 %s…" % (expected_sha[:12], digest[:12]),
+                    )
             _install_update(phase="extract")
-            _safe_extract_zip(archive, stage)
+            try:
+                _safe_extract_zip(archive, stage)
+            except zipfile.BadZipFile as e:
+                raise ModelInstallError("模型包解压失败：压缩包损坏或不是有效的模型包，请重试或手动安装", str(e)) from e
+            except OSError as e:
+                msg, detail = _friendly_download_error(e)
+                raise ModelInstallError("模型包解压失败：%s" % msg, detail) from e
         elif info.get("pinned_files"):
             # 信任根在本地代码：不下载、不信任远端 CHECKSUMS.json（避免同源自证与 TOCTOU），
             # 直接按钉死 commit 拉取 5 个必需文件并按本地 pin 逐一校验。
@@ -835,7 +1010,10 @@ def _install_backend_inner(name, info):
                     _install_update(phase="download", bytes=min(total_bytes or _base + read, _base + read),
                                     total=total_bytes)
 
-                _download_file(src["base"] + filename, dest, progress=_on_file_progress)
+                try:
+                    _download_file(src["base"] + filename, dest, progress=_on_file_progress)
+                except ModelInstallError as e:
+                    raise ModelInstallError("模型文件 %s 下载失败：%s" % (filename, e.message), e.detail) from e
                 _install_update(phase="verify", bytes=base_done, total=total_bytes)
                 meta = pinned.get(filename) or {}
                 expected_size = int(meta.get("size") or 0)
@@ -871,9 +1049,16 @@ def _install_backend_inner(name, info):
             raise ValueError("模型包缺少文件：%s" % "、".join(missing))
         _install_update(phase="replace")
         # 跨进程安装互斥锁：与旧版模型迁移共用同一把排他锁，避免迁移/安装并发改名目标目录。
-        with _model_dir_file_lock(_INSTALL_ROOT / _INSTALL_LOCK_FILE, exclusive=True, timeout_s=30):
-            with _SWAP_THREAD_LOCK:
-                _swap_directory_in_place(stage, target)
+        try:
+            with _model_dir_file_lock(_INSTALL_ROOT / _INSTALL_LOCK_FILE, exclusive=True, timeout_s=30):
+                with _SWAP_THREAD_LOCK:
+                    _swap_directory_in_place(stage, target)
+        except TimeoutError as e:
+            raise ModelInstallError("另一个模型安装或迁移任务正在进行，请稍后重试", str(e)) from e
+        except OSError as e:
+            raise ModelInstallError(
+                "模型文件替换失败（文件可能被其他程序占用），请关闭占用后重试", str(e)
+            ) from e
         # 装完立即解除「模型文件缺失」的失败态（否则用户装完不重启永远看不到效果）。
         if name == _REQUESTED_BACKEND:
             _INIT_FAILED = False

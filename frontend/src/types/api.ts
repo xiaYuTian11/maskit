@@ -302,7 +302,7 @@ export interface ProxyStatus {
     requested_backend?: string
     /** 请求的后端不可用时的可读原因（空字符串 = 两者一致） */
     backend_fallback?: string
-    backends?: Array<{ id: string; name: string; installed: boolean; dir?: string; files?: string[]; download?: string; desc?: string; desc_en?: string; languages?: string; languages_en?: string; name_en?: string; size?: string; recommended?: boolean }>
+    backends?: Array<{ id: string; name: string; installed: boolean; dir?: string; files?: string[]; download?: string; download_kind?: string; download_files?: Array<{ name: string; url: string; size: number; sha256: string }>; desc?: string; desc_en?: string; languages?: string; languages_en?: string; name_en?: string; size?: string; recommended?: boolean }>
     /** 按需模型下载状态：active=true 时前端可据此加快轮询显示进度 */
     install?: {
       active: boolean

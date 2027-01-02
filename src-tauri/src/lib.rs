@@ -181,21 +181,164 @@ fn engine_process_identity(pid: u32) -> Option<bool> {
     Some(name == "maskitengine" || name == "llmshieldengine")
 }
 
+/// Windows 当前会话是否正在关机/注销（`SM_SHUTTINGDOWN`）。
+///
+/// 系统关机时窗口先收到 `WM_QUERYENDSESSION`，放行后进入 `WM_ENDSESSION` 阶段，
+/// 用户会话开始销毁：此时**新派生任何外部进程**都可能因 DLL 初始化失败弹
+/// 「应用程序无法正常启动 (0xc0000142)」系统错误框（issue #60 现场的 taskkill.exe），
+/// 而真正的优雅清理也来不及完成——整个会话的进程很快会被系统回收。
+#[cfg(target_os = "windows")]
+fn session_is_shutting_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+    const SM_SHUTTINGDOWN: i32 = 0x2000;
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn session_is_shutting_down() -> bool {
+    false
+}
+
+/// Windows 原生进程树终止：只用内核调用枚举与结束进程，**不派生任何外部进程**。
+///
+/// 为什么不用 `taskkill /F /T /PID`（issue #60）：
+/// - 系统关机（WM_ENDSESSION）期间会话正在销毁，新起控制台进程会在 DLL 初始化阶段失败
+///   （STATUS_DLL_INIT_FAILED = 0xc0000142），系统弹出「taskkill.exe - 应用程序错误」
+///   对话框，且父进程显示为 Maskit.exe；
+/// - 正常运行时每次调用也会闪一个控制台窗口，并被安全软件当作可疑子进程行为。
+///
+/// 实现：Toolhelp32 快照拿到 (pid, ppid) 表 → BFS 收集全部子孙 → 自底向上
+/// `OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE)` + `TerminateProcess` + 短暂等待退出。
+/// 任何一步失败都不 panic：调用方仍有 `Child::kill` 作为最后一道兜底。
+#[cfg(target_os = "windows")]
+mod win_process_tree {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    fn is_invalid_handle(h: Handle) -> bool {
+        h.is_null() || h == (-1isize as Handle)
+    }
+
+    /// (pid, ppid) 快照；失败返回空表（调用方仍有 Child::kill 兜底）。
+    fn snapshot() -> Vec<(u32, u32)> {
+        let mut rows = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if is_invalid_handle(snap) {
+                return rows;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    rows.push((entry.th32_process_id, entry.th32_parent_process_id));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        rows
+    }
+
+    fn terminate_pid(pid: u32) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(handle, 1) != 0;
+            if ok {
+                // 等进程真正退出再返回（最多 2s），避免再拉起引擎时端口/文件仍被占着。
+                let _ = WaitForSingleObject(handle, 2000);
+            }
+            CloseHandle(handle);
+            ok
+        }
+    }
+
+    /// 终止 `root` 及其全部子孙进程（先子后父），不派生任何外部进程。
+    pub(super) fn terminate_tree(root: u32) {
+        if root == 0 || root == std::process::id() {
+            return;
+        }
+        let rows = snapshot();
+        let mut descendants: Vec<u32> = Vec::new();
+        let mut queue: Vec<u32> = vec![root];
+        while let Some(parent) = queue.pop() {
+            for &(pid, ppid) in &rows {
+                if ppid == parent
+                    && pid != root
+                    && pid != 0
+                    && pid != parent
+                    && !descendants.contains(&pid)
+                {
+                    descendants.push(pid);
+                    queue.push(pid);
+                }
+            }
+        }
+        // 先结束子进程再结束父进程：父进程先消失会把子进程重新挂到别的父名下，
+        // 甚至触发守护逻辑补拉新子进程，导致漏杀。
+        for pid in descendants.iter().rev() {
+            terminate_pid(*pid);
+        }
+        terminate_pid(root);
+    }
+}
+
 /// 终止由壳层自己拉起的引擎及其代理子进程。
 ///
-/// Windows 用 taskkill 递归终止进程树；Unix 没有等价的跨发行版 Rust 标准库 API，
-/// 因此用系统自带的 `pgrep -P` 递归收集子孙进程，再自底向上发送 TERM/KILL，最后由
-/// Child::wait 回收僵尸。命令不存在时仍由调用方的 Child::kill 兜底，不把清理失败
-/// 静默成成功。
+/// Windows：原生 Win32 快照 + TerminateProcess（见 `win_process_tree`），不派生
+/// `taskkill.exe`；Unix 没有等价的跨发行版 Rust 标准库 API，因此用系统自带的
+/// `pgrep -P` 递归收集子孙进程，再自底向上发送 TERM/KILL，最后由 Child::wait 回收僵尸。
+/// 两条路径失败时都由调用方的 Child::kill 兜底，不把清理失败静默成成功。
 fn terminate_process_tree(pid: u32) {
+    // 防御：pid=0（在 POSIX 上 kill(0,...) 会波及整个进程组）与自身 pid 一律不动。
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        let _ = no_window(&mut Command::new("taskkill"))
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        win_process_tree::terminate_tree(pid);
     }
 
     #[cfg(unix)]
@@ -246,7 +389,7 @@ fn terminate_process_tree(pid: u32) {
 fn kill_owned_child(child: &mut Child) {
     let pid = child.id();
     terminate_process_tree(pid);
-    // taskkill/kill 可能因权限或命令缺失失败，Child::kill 是最后一道兜底。
+    // terminate_process_tree 可能因权限等问题漏掉个别进程，Child::kill 是最后一道兜底。
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -831,6 +974,7 @@ impl EngineManager {
     /// 三段式退出：HTTP /api/proxy/stop（skip_fallback=1，退出不挂兜底直连）→ 3s 超时 → 终止自己持有的进程树。
     /// 退出不挂兜底：兜底监听活不过随后的强杀，只会把未脱敏明文放出去 3 秒；
     /// 用户语义是「退出脱敏网关」，端口释放、客户端断连才是诚实行为。
+    /// Windows 系统关机/注销（`SM_SHUTTINGDOWN`）走快速路径：跳过 1/2 步，直接原生终止进程树。
     fn shutdown(&self) {
         let owned = self
             .child
@@ -839,6 +983,24 @@ impl EngineManager {
             .and_then(|c| c.as_ref().map(|_| ()))
             .is_some();
         if !owned {
+            return;
+        }
+        // 0) Windows 关机/注销快速路径：会话已在销毁（WM_ENDSESSION → RunEvent::Exit）。
+        //    此时不能等 3 秒（拖慢关机、可能触发「此应用正在阻止关机」），也不能再调
+        //    HTTP 优雅停或派生任何外部进程（issue #60：期间起 taskkill.exe 会因 DLL
+        //    初始化失败弹 0xc0000142 错误框）。直接原生终止自己持有的进程树；会话结束
+        //    本身也会回收其余进程，不存在明文泄漏窗口。
+        if session_is_shutting_down() {
+            if let Ok(mut child) = self.child.lock() {
+                if let Some(process) = child.as_mut() {
+                    kill_owned_child(process);
+                }
+                *child = None;
+            }
+            if let Ok(mut state) = self.state.lock() {
+                state.pid = None;
+                state.ready = false;
+            }
             return;
         }
         // 1) 优雅停：带 token 调引擎 stop（stop_mode 语义 + env 还原）
@@ -3321,6 +3483,21 @@ mod engine_identity_tests {
     fn missing_pid_is_definitely_not_engine() {
         // 4194303 是 Windows 允许的 PID 上限附近，几乎不可能存在
         assert_eq!(engine_process_identity(4194303), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod process_tree_tests {
+    use super::{session_is_shutting_down, terminate_process_tree};
+
+    /// pid=0 与自身 pid 必须是安全 no-op：POSIX 上 kill(0, ...) 会波及整个进程组，
+    /// Windows 上误杀自身等于测试进程自杀。两个平台都不允许真的执行终止。
+    #[test]
+    fn terminating_zero_or_self_is_safe_noop() {
+        terminate_process_tree(0);
+        terminate_process_tree(std::process::id());
+        // 关机检测必须可无副作用调用（Windows 走 GetSystemMetrics，其他平台恒 false）。
+        let _ = session_is_shutting_down();
     }
 }
 
